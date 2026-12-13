@@ -92,9 +92,9 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 - **Selection feedback**: Distinct row highlight for all selected items plus status bar summary (e.g., item count and total size).
 - **Batch file operations**: Extend cross-pane copy (`F5`), cross-pane move (`F6`), Move to Trash (`F8` / `⌘⌫`), and clipboard operations (`⌘C` / `⌘V` / `⌥⌘V`) to handle multiple selected items asynchronously with batch conflict handling (`Keep Both` / `Overwrite` / `Skip` / `Cancel`, plus optional apply-to-remaining) and consolidated error reporting.
 
-#### Change 11: `context-menu-mouse-actions` *(Priority 2.5 — Mouse Ergonomics)*
+#### Change 11: `context-menu-mouse-actions` *(Priority 2.5 — Mouse Ergonomics — Completed & Archived)*
 **Goal**: Native macOS right-click context menus covering single-item, multi-selection, and empty-area actions.
-- **Native macOS context menu via Rune `.system_context_menu(...)`**: Zero extra dependencies and headless-testable via Rune's system context menu runtime hooks.
+- **Native macOS context menu via Rune `El::on_secondary_press` + `Tx::popup_menu` (`NSMenu`)**: Zero extra dependencies and headless-testable via Rune's `secondary_down`/`secondary_up`, `popup_menu()`, and `resolve_popup(...)` runtime hooks.
 - **Context-aware actions**:
   - Single entry right-click: Open, Quick Look, Rename, Copy/Move to Opposite Pane, Copy (`⌘C`), Move to Trash.
   - Multi-selection right-click: Preserves current multi-selection when right-clicking a selected item and offers batch actions (`Copy N Items to Opposite Pane`, `Move N Items to Opposite Pane`, `Copy N Items`, `Move N Items to Trash`).

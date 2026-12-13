@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
+#[cfg(test)]
+use crate::fs::SortColumn;
+use crate::fs::{self, DirEntry, EntryKind, SortSpec};
 
 /// Fixed row height in logical points for virtualized pane listings.
 pub const ROW_HEIGHT: f32 = 28.0;
@@ -285,6 +287,7 @@ impl PaneState {
     /// Switches or reverses this pane's sort column in memory without disk I/O.
     ///
     /// Preserves selection on the currently selected entry when present.
+    #[cfg(test)]
     pub fn toggle_sort_column(&mut self, column: SortColumn) -> bool {
         self.set_sort(self.sort.toggled(column))
     }

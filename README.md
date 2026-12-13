@@ -16,7 +16,7 @@
 
 - **Midnight Commander-style dual panes** — Browse two independent directories side by side, switch focus with `Tab` or mouse click, and copy/move files directly across panes.
 - **Opposite-pane Quick Look (`Space`)** — Preview source code with syntax highlighting, scaled images, or concise file/folder metadata in the opposite pane without losing its directory state.
-- **Native macOS file workflows & batch operations** — Per-pane multi-selection (`⇧↑` / `⇧↓`, `⌘+Click`, `⇧+Click`, `⌘A`), recursive single or batch copy (`F5`) and move (`F6`), inline new folder creation (`⇧⌘N` / `F7`), Finder-compatible clipboard copy/paste/move (`⌘C` / `⌘V` / `⌥⌘V`), inline destination conflict resolution (`Keep Both` / `Overwrite` / `Skip` / `Apply to All` / `Cancel`), and safe `NSFileManager` Trash deletion (`F8` / `⌘⌫`).
+- **Native macOS file workflows, context menus & batch operations** — Per-pane multi-selection (`⇧↑` / `⇧↓`, `⌘+Click`, `⇧+Click`, `⌘A`), native macOS right-click / `⌃+Click` context menus (single entry, multi-selection batch, and pane empty-area actions with `Sort By` submenu), recursive single or batch copy (`F5`) and move (`F6`), inline new folder creation (`⇧⌘N` / `F7`), Finder-compatible clipboard copy/paste/move (`⌘C` / `⌘V` / `⌥⌘V`), inline destination conflict resolution (`Keep Both` / `Overwrite` / `Skip` / `Apply to All` / `Cancel`), and safe `NSFileManager` Trash deletion (`F8` / `⌘⌫`).
 - **Fast keyboard navigation & per-pane sorting** — Inline filename rename (`F2`) with Finder-style base-name pre-selection and APFS case-only rename support, Go to Folder (`⇧⌘G` / `⌘L`), independent per-pane sorting by Name/Size/Date Modified (`⌃⌘1` / `⌃⌘2` / `⌃⌘3` or column header clicks), dotfiles visibility toggle (`⇧⌘.`), manual pane refresh (`⌘R` / `⇧⌘R`), and timer-free type-ahead filename selection.
 - **Lightweight by design** — Pure Rust (`#![forbid(unsafe_code)]`), GPU-rendered via Apple Metal with virtualized directory rows, off-thread filesystem I/O, and zero idle redraws when settled.
 - **macOS-only native integration** — Launches `.app` bundles and documents natively, respects standard macOS shortcuts (`⌘Q`, `⌘W`, `⌘M`, `⌘H`), and integrates with the macOS menu bar and standard About panel.
@@ -37,6 +37,7 @@
 | `↑` / `↓` / `Home` / `End` / `PageUp` / `PageDown` | Move selection cursor (clears multi-selection) |
 | `⇧↑` / `⇧↓` | Extend or contract contiguous multi-selection |
 | `⌘+Click` / `⇧+Click` | Toggle individual item or select contiguous range |
+| Right-click / `⌃+Click` | Open native macOS context menu (single entry, multi-selection batch, or pane background) |
 | `⌘A` | Select all visible entries in the active pane (excluding `..`) |
 | `Return` | Enter selected directory or launch file / `.app` natively |
 | `Backspace` / `⌘↑` | Navigate to parent directory |

@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
-    AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, TextEdit, Tx,
-    Waker,
+    AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, PointerPress,
+    PopupItem, PopupMenu, Shortcut, TextEdit, Tx, Waker,
 };
 
-use crate::fs::{self, DirEntry, EntryKind, JumpTarget, SortColumn, SortDirection};
+use crate::fs::{self, DirEntry, EntryKind, JumpTarget, SortColumn, SortDirection, SortSpec};
 use crate::ops::{self, ConflictInfo, ConflictResolution, OpOutcome, TransferItem, TransferKind};
 use crate::pane::{PaneLoadState, PaneSide, PaneState};
 use crate::preview::{
@@ -38,6 +38,26 @@ pub const RENAME_INPUT_KEY: &str = "inline-rename-input";
 
 /// Stable element key for the inline new-folder creation text input inside the active pane.
 pub const NEW_FOLDER_INPUT_KEY: &str = "new-folder-input";
+
+const CTX_OPEN: &str = "open";
+const CTX_OPEN_PARENT: &str = "open-parent";
+const CTX_QUICK_LOOK: &str = "quick-look";
+const CTX_RENAME: &str = "rename";
+const CTX_COPY_OPPOSITE: &str = "copy-opposite";
+const CTX_MOVE_OPPOSITE: &str = "move-opposite";
+const CTX_COPY_CLIPBOARD: &str = "copy-clipboard";
+const CTX_TRASH: &str = "trash";
+const CTX_CLEAR_SELECTION: &str = "clear-selection";
+const CTX_NEW_FOLDER: &str = "new-folder";
+const CTX_PASTE_COPY: &str = "paste-copy";
+const CTX_PASTE_MOVE: &str = "paste-move";
+const CTX_REFRESH: &str = "refresh";
+const CTX_TOGGLE_HIDDEN: &str = "toggle-hidden";
+const CTX_SORT_NAME: &str = "sort-name";
+const CTX_SORT_SIZE: &str = "sort-size";
+const CTX_SORT_MODIFIED: &str = "sort-modified";
+const CTX_SORT_ASC: &str = "sort-asc";
+const CTX_SORT_DESC: &str = "sort-desc";
 
 /// Active direct path navigation session shown in the top bar (`⇧⌘G` / `⌘L`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -621,6 +641,12 @@ impl AppState {
 
     /// Changes or reverses the sort order of `side` independently in memory without disk I/O.
     pub fn toggle_sort_column(&mut self, side: PaneSide, column: SortColumn, tx: &mut Tx) {
+        let next_sort = self.pane(side).sort.toggled(column);
+        self.set_pane_sort(side, next_sort, tx);
+    }
+
+    /// Applies an explicit `SortSpec` to `side` independently in memory without disk I/O.
+    pub fn set_pane_sort(&mut self, side: PaneSide, sort: SortSpec, tx: &mut Tx) {
         self.clear_type_ahead();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
@@ -628,7 +654,7 @@ impl AppState {
         self.set_active_pane(side);
 
         let prev_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
-        if self.pane_mut(side).toggle_sort_column(column) {
+        if self.pane_mut(side).set_sort(sort) {
             self.sync_active_scroll(tx);
             if self.preview.is_some() {
                 let next_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
@@ -643,6 +669,13 @@ impl AppState {
             };
             self.status_notice = Some(format!("Sorted by {} ({direction})", spec.column.label()));
         }
+    }
+
+    fn select_sort_column_for_menu(&mut self, side: PaneSide, column: SortColumn, tx: &mut Tx) {
+        if self.pane(side).sort.column == column {
+            return;
+        }
+        self.set_pane_sort(side, SortSpec::new(column, column.default_direction()), tx);
     }
 
     /// Navigates `side` up to its parent directory, scheduling the exited folder to be reselected.
@@ -1762,6 +1795,300 @@ impl AppState {
         }
     }
 
+    /// Returns `true` when file-mutating actions are allowed (no busy operation or conflict banner).
+    #[must_use]
+    pub const fn can_mutate(&self) -> bool {
+        self.active_op.is_none() && self.pending_conflict.is_none()
+    }
+
+    /// Builds a native macOS context menu for a single non-parent entry row.
+    #[must_use]
+    pub fn build_entry_context_menu(&self, entry: &DirEntry) -> PopupMenu {
+        let can_mutate = self.can_mutate();
+        let quick_look_open = self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.source_path == entry.path);
+        let quick_look_title = if quick_look_open {
+            "Close Quick Look"
+        } else {
+            "Quick Look"
+        };
+
+        PopupMenu::new()
+            .item(popup_item(CTX_OPEN, "Open", Some("enter")))
+            .item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")))
+            .separator()
+            .item(popup_item(CTX_RENAME, "Rename", Some("f2")).enabled(can_mutate))
+            .item(
+                popup_item(CTX_COPY_OPPOSITE, "Copy to Opposite Pane", Some("f5"))
+                    .enabled(can_mutate),
+            )
+            .item(
+                popup_item(CTX_MOVE_OPPOSITE, "Move to Opposite Pane", Some("f6"))
+                    .enabled(can_mutate),
+            )
+            .item(popup_item(CTX_COPY_CLIPBOARD, "Copy", Some("cmd+c")))
+            .separator()
+            .item(
+                popup_item(CTX_TRASH, "Move to Trash", Some("cmd+backspace"))
+                    .enabled(can_mutate)
+                    .destructive(true),
+            )
+    }
+
+    /// Builds a native macOS context menu for an active multi-selection of `count` entries.
+    #[must_use]
+    pub fn build_batch_context_menu(&self, count: usize) -> PopupMenu {
+        let can_mutate = self.can_mutate();
+        PopupMenu::new()
+            .item(
+                popup_item(
+                    CTX_COPY_OPPOSITE,
+                    format!("Copy {count} Items to Opposite Pane"),
+                    Some("f5"),
+                )
+                .enabled(can_mutate),
+            )
+            .item(
+                popup_item(
+                    CTX_MOVE_OPPOSITE,
+                    format!("Move {count} Items to Opposite Pane"),
+                    Some("f6"),
+                )
+                .enabled(can_mutate),
+            )
+            .item(popup_item(
+                CTX_COPY_CLIPBOARD,
+                format!("Copy {count} Items"),
+                Some("cmd+c"),
+            ))
+            .separator()
+            .item(
+                popup_item(
+                    CTX_TRASH,
+                    format!("Move {count} Items to Trash"),
+                    Some("cmd+backspace"),
+                )
+                .enabled(can_mutate)
+                .destructive(true),
+            )
+            .separator()
+            .item(popup_item(
+                CTX_CLEAR_SELECTION,
+                "Clear Selection",
+                Some("escape"),
+            ))
+    }
+
+    /// Builds a minimal safe context menu for the synthetic `..` parent directory row.
+    #[must_use]
+    pub fn build_parent_context_menu(&self, side: PaneSide) -> PopupMenu {
+        let can_create =
+            self.can_mutate() && !matches!(self.pane(side).load_state, PaneLoadState::Error(_));
+        PopupMenu::new()
+            .item(popup_item(
+                CTX_OPEN_PARENT,
+                "Open Parent Folder",
+                Some("enter"),
+            ))
+            .separator()
+            .item(
+                popup_item(CTX_NEW_FOLDER, "New Folder…", Some("cmd+shift+n")).enabled(can_create),
+            )
+            .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
+    }
+
+    /// Builds a native macOS context menu for empty pane background space.
+    #[must_use]
+    pub fn build_pane_context_menu(
+        &self,
+        side: PaneSide,
+        clipboard_file_count: usize,
+    ) -> PopupMenu {
+        let readable = !matches!(self.pane(side).load_state, PaneLoadState::Error(_));
+        let can_mutate = self.can_mutate();
+        let can_create = can_mutate && readable;
+        let can_paste = can_create && clipboard_file_count > 0;
+        let (paste_title, move_here_title) = match clipboard_file_count {
+            0 => ("Paste".to_owned(), "Move Items Here".to_owned()),
+            1 => ("Paste Item".to_owned(), "Move Item Here".to_owned()),
+            n => (format!("Paste {n} Items"), format!("Move {n} Items Here")),
+        };
+
+        let sort = self.pane(side).sort;
+        let sort_submenu = PopupMenu::new()
+            .item(PopupItem::new(CTX_SORT_NAME, "Name").checked(sort.column == SortColumn::Name))
+            .item(PopupItem::new(CTX_SORT_SIZE, "Size").checked(sort.column == SortColumn::Size))
+            .item(
+                PopupItem::new(CTX_SORT_MODIFIED, "Date Modified")
+                    .checked(sort.column == SortColumn::Modified),
+            )
+            .separator()
+            .item(
+                PopupItem::new(CTX_SORT_ASC, "Ascending")
+                    .checked(sort.direction == SortDirection::Ascending),
+            )
+            .item(
+                PopupItem::new(CTX_SORT_DESC, "Descending")
+                    .checked(sort.direction == SortDirection::Descending),
+            );
+
+        PopupMenu::new()
+            .item(
+                popup_item(CTX_NEW_FOLDER, "New Folder…", Some("cmd+shift+n")).enabled(can_create),
+            )
+            .separator()
+            .item(popup_item(CTX_PASTE_COPY, paste_title, Some("cmd+v")).enabled(can_paste))
+            .item(popup_item(CTX_PASTE_MOVE, move_here_title, Some("alt+cmd+v")).enabled(can_paste))
+            .separator()
+            .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
+            .item(
+                popup_item(CTX_TOGGLE_HIDDEN, "Show Hidden Files", Some("cmd+shift+."))
+                    .checked(self.show_hidden),
+            )
+            .submenu("Sort By", sort_submenu)
+    }
+
+    /// Handles a right-click / `⌃+Click` on entry row `index` in `side` using Finder-familiar
+    /// selection preservation and opens the appropriate native macOS context menu.
+    pub fn open_row_context_menu(
+        &mut self,
+        side: PaneSide,
+        index: usize,
+        press: PointerPress,
+        tx: &mut Tx,
+    ) {
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.set_active_pane(side);
+        self.last_click = None;
+
+        let Some(entry) = self.pane(side).entries.get(index).cloned() else {
+            self.open_pane_context_menu(side, press, tx);
+            return;
+        };
+
+        let menu = if entry.kind == EntryKind::Parent {
+            let changed = self.pane_mut(side).select_index(index);
+            if changed && self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+            self.build_parent_context_menu(side)
+        } else if self.pane(side).is_multi_selected(index)
+            && self.pane(side).action_targets().len() >= 2
+        {
+            let count = self.pane(side).action_targets().len();
+            self.build_batch_context_menu(count)
+        } else {
+            let changed = self.pane_mut(side).select_index(index);
+            if changed && self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+            self.build_entry_context_menu(&entry)
+        };
+
+        tx.popup_menu(menu, press, move |s: &mut AppState, picked, tx: &mut Tx| {
+            if let Some(action_id) = picked {
+                s.handle_context_menu_action(side, action_id, tx);
+            }
+        });
+    }
+
+    /// Handles a right-click / `⌃+Click` on empty pane space in `side`, inspecting the macOS
+    /// clipboard on demand (no background polling) before presenting the pane context menu.
+    pub fn open_pane_context_menu(&mut self, side: PaneSide, press: PointerPress, tx: &mut Tx) {
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.set_active_pane(side);
+        self.last_click = None;
+
+        tx.read_clipboard(
+            move |state: &mut AppState, content: &ClipboardContent, tx: &mut Tx| {
+                let clipboard_file_count = content.files().len();
+                let menu = state.build_pane_context_menu(side, clipboard_file_count);
+                tx.popup_menu(menu, press, move |s: &mut AppState, picked, tx: &mut Tx| {
+                    if let Some(action_id) = picked {
+                        s.handle_context_menu_action(side, action_id, tx);
+                    }
+                });
+            },
+        );
+    }
+
+    /// Dispatches a picked native context menu action ID against `side`.
+    pub fn handle_context_menu_action(&mut self, side: PaneSide, action_id: &str, tx: &mut Tx) {
+        self.set_active_pane(side);
+        match action_id {
+            CTX_OPEN => {
+                let _ = self.activate_selected(side, tx);
+            }
+            CTX_OPEN_PARENT => {
+                let _ = self.navigate_parent(side);
+            }
+            CTX_QUICK_LOOK => {
+                self.toggle_preview(tx);
+            }
+            CTX_RENAME => {
+                let _ = self.start_rename(tx);
+            }
+            CTX_COPY_OPPOSITE => {
+                self.trigger_cross_pane_transfer(TransferKind::Copy, tx);
+            }
+            CTX_MOVE_OPPOSITE => {
+                self.trigger_cross_pane_transfer(TransferKind::Move, tx);
+            }
+            CTX_COPY_CLIPBOARD => {
+                self.copy_selected_to_clipboard(tx);
+            }
+            CTX_TRASH => {
+                self.trigger_trash_selected();
+            }
+            CTX_CLEAR_SELECTION => {
+                if self.pane_mut(side).clear_selection() {
+                    self.status_notice = None;
+                }
+            }
+            CTX_NEW_FOLDER => {
+                let _ = self.start_new_folder(tx);
+            }
+            CTX_PASTE_COPY => {
+                self.paste_from_clipboard(TransferKind::Copy, tx);
+            }
+            CTX_PASTE_MOVE => {
+                self.paste_from_clipboard(TransferKind::Move, tx);
+            }
+            CTX_REFRESH => {
+                self.refresh_active_pane(tx);
+            }
+            CTX_TOGGLE_HIDDEN => {
+                self.toggle_show_hidden(tx);
+            }
+            CTX_SORT_NAME => {
+                self.select_sort_column_for_menu(side, SortColumn::Name, tx);
+            }
+            CTX_SORT_SIZE => {
+                self.select_sort_column_for_menu(side, SortColumn::Size, tx);
+            }
+            CTX_SORT_MODIFIED => {
+                self.select_sort_column_for_menu(side, SortColumn::Modified, tx);
+            }
+            CTX_SORT_ASC => {
+                let col = self.pane(side).sort.column;
+                self.set_pane_sort(side, SortSpec::new(col, SortDirection::Ascending), tx);
+            }
+            CTX_SORT_DESC => {
+                let col = self.pane(side).sort.column;
+                self.set_pane_sort(side, SortSpec::new(col, SortDirection::Descending), tx);
+            }
+            _ => {}
+        }
+    }
+
     /// Extends or contracts contiguous multi-selection upward by one row (`⇧↑`).
     pub fn extend_selection_up(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
@@ -2120,6 +2447,16 @@ impl AppState {
     pub fn display_path(&self, side: PaneSide) -> String {
         fs::abbreviate_home(&self.pane(side).cwd, self.home_dir.as_deref())
     }
+}
+
+fn popup_item(id: &str, title: impl Into<String>, shortcut: Option<&str>) -> PopupItem {
+    let mut item = PopupItem::new(id, title);
+    if let Some(accel) = shortcut
+        && let Ok(parsed) = accel.parse::<Shortcut>()
+    {
+        item = item.key_equivalent(parsed);
+    }
+    item
 }
 
 fn format_batch_transfer_summary(progress: &BatchProgress, last_dst_name: Option<&str>) -> String {
@@ -4060,6 +4397,271 @@ mod tests {
                 .as_ref()
                 .is_some_and(|p| !p.info.allow_overwrite && p.progress.apply_all.is_none())
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_menu_builders_set_labels_shortcuts_destructive_checkmarks_and_guards() {
+        let mut state = fixture_state();
+        let entry = state.left.entries[2].clone(); // Cargo.toml
+
+        // 1. Single entry menu in normal state.
+        let single = state.build_entry_context_menu(&entry);
+        assert_eq!(single.find(CTX_OPEN).map(|i| i.title()), Some("Open"));
+        assert_eq!(
+            single.find(CTX_QUICK_LOOK).map(|i| i.title()),
+            Some("Quick Look")
+        );
+        assert!(single.find(CTX_RENAME).is_some_and(|i| i.is_enabled()));
+        assert!(
+            single
+                .find(CTX_COPY_CLIPBOARD)
+                .and_then(|i| i.key_equivalent_shortcut())
+                .is_some()
+        );
+        assert!(
+            single
+                .find(CTX_TRASH)
+                .is_some_and(|i| i.is_enabled() && i.is_destructive())
+        );
+
+        // When Quick Look is open on the same path, title flips to "Close Quick Look".
+        state.preview = Some(PreviewState::loading_for_entry(PaneSide::Right, &entry, 1));
+        let single_ql = state.build_entry_context_menu(&entry);
+        assert_eq!(
+            single_ql.find(CTX_QUICK_LOOK).map(|i| i.title()),
+            Some("Close Quick Look")
+        );
+
+        // Busy active_op disables mutating items in both single and batch menus.
+        state.active_op = Some(ActiveOp {
+            label: "Copying…".to_owned(),
+            remaining: VecDeque::new(),
+            progress: None,
+        });
+        let busy_single = state.build_entry_context_menu(&entry);
+        assert!(
+            busy_single
+                .find(CTX_RENAME)
+                .is_some_and(|i| !i.is_enabled())
+        );
+        assert!(
+            busy_single
+                .find(CTX_COPY_OPPOSITE)
+                .is_some_and(|i| !i.is_enabled())
+        );
+        assert!(busy_single.find(CTX_TRASH).is_some_and(|i| !i.is_enabled()));
+        assert!(busy_single.find(CTX_OPEN).is_some_and(|i| i.is_enabled()));
+
+        let busy_batch = state.build_batch_context_menu(3);
+        assert_eq!(
+            busy_batch.find(CTX_COPY_OPPOSITE).map(|i| i.title()),
+            Some("Copy 3 Items to Opposite Pane")
+        );
+        assert_eq!(
+            busy_batch.find(CTX_TRASH).map(|i| i.title()),
+            Some("Move 3 Items to Trash")
+        );
+        assert!(
+            busy_batch
+                .find(CTX_TRASH)
+                .is_some_and(|i| !i.is_enabled() && i.is_destructive())
+        );
+        assert!(
+            busy_batch
+                .find(CTX_CLEAR_SELECTION)
+                .is_some_and(|i| i.is_enabled())
+        );
+        state.active_op = None;
+
+        // 2. Parent `..` menu exposes only safe navigation/pane actions.
+        let parent_menu = state.build_parent_context_menu(PaneSide::Left);
+        assert!(parent_menu.find(CTX_OPEN_PARENT).is_some());
+        assert!(parent_menu.find(CTX_NEW_FOLDER).is_some());
+        assert!(parent_menu.find(CTX_REFRESH).is_some());
+        assert!(parent_menu.find(CTX_RENAME).is_none());
+        assert!(parent_menu.find(CTX_TRASH).is_none());
+        assert!(parent_menu.find(CTX_COPY_OPPOSITE).is_none());
+
+        // 3. Pane background menu reflects clipboard count, hidden toggle, sort submenu, and errors.
+        let pane_empty = state.build_pane_context_menu(PaneSide::Left, 0);
+        assert!(
+            pane_empty
+                .find(CTX_NEW_FOLDER)
+                .is_some_and(|i| i.is_enabled())
+        );
+        assert!(
+            pane_empty
+                .find(CTX_PASTE_COPY)
+                .is_some_and(|i| !i.is_enabled())
+        );
+        assert!(
+            pane_empty
+                .find(CTX_PASTE_MOVE)
+                .is_some_and(|i| !i.is_enabled())
+        );
+        assert!(
+            pane_empty
+                .find(CTX_TOGGLE_HIDDEN)
+                .is_some_and(|i| i.is_checked())
+        );
+        assert!(
+            pane_empty
+                .find(CTX_SORT_NAME)
+                .is_some_and(|i| i.is_checked())
+        );
+        assert!(
+            pane_empty
+                .find(CTX_SORT_ASC)
+                .is_some_and(|i| i.is_checked())
+        );
+        assert!(
+            pane_empty
+                .find(CTX_SORT_DESC)
+                .is_some_and(|i| !i.is_checked())
+        );
+
+        let pane_clip = state.build_pane_context_menu(PaneSide::Left, 2);
+        assert_eq!(
+            pane_clip
+                .find(CTX_PASTE_COPY)
+                .map(|i| (i.title(), i.is_enabled())),
+            Some(("Paste 2 Items", true))
+        );
+        assert_eq!(
+            pane_clip
+                .find(CTX_PASTE_MOVE)
+                .map(|i| (i.title(), i.is_enabled())),
+            Some(("Move 2 Items Here", true))
+        );
+
+        state.left.load_state = PaneLoadState::Error("Permission denied".to_owned());
+        let pane_err = state.build_pane_context_menu(PaneSide::Left, 2);
+        assert!(
+            pane_err
+                .find(CTX_NEW_FOLDER)
+                .is_some_and(|i| !i.is_enabled())
+        );
+        assert!(
+            pane_err
+                .find(CTX_PASTE_COPY)
+                .is_some_and(|i| !i.is_enabled())
+        );
+    }
+
+    #[test]
+    fn context_menu_row_selection_preservation_and_action_dispatch() {
+        let (root, left, right) = temp_workspace("ctx-menu");
+        std::fs::write(left.join("alpha.txt"), b"alpha").expect("write alpha");
+        std::fs::write(left.join("beta.txt"), b"beta").expect("write beta");
+        std::fs::write(left.join("gamma.txt"), b"gamma").expect("write gamma");
+        std::fs::write(right.join("other.txt"), b"other").expect("write other");
+
+        let mem_clip = rune::clipboard::memory();
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        rt.use_clipboard(&mem_clip);
+        let press = PointerPress { x: 120.0, y: 120.0 };
+
+        // 1. Multi-select alpha & beta; right-clicking beta preserves multi-selection and opens batch menu.
+        let _ = rt.state.left.select_index(1);
+        assert!(rt.state.left.select_range_to(2));
+        rt.update(|s, tx| s.open_row_context_menu(PaneSide::Left, 2, press, tx));
+        rt.frame(0.0);
+        assert_eq!(rt.state.left.action_targets().len(), 2);
+        let menu = rt.popup_menu().expect("batch popup menu");
+        assert_eq!(
+            menu.find(CTX_COPY_OPPOSITE).map(|i| i.title()),
+            Some("Copy 2 Items to Opposite Pane")
+        );
+        rt.resolve_popup(Some(CTX_COPY_OPPOSITE))
+            .expect("resolve batch copy");
+        rt.frame(0.0);
+        assert!(right.join("alpha.txt").is_file());
+        assert!(right.join("beta.txt").is_file());
+        assert!(!rt.state.left.has_multi_selection());
+
+        // 2. Right-clicking an unselected row (gamma) replaces prior multi-selection and opens single menu.
+        assert!(rt.state.left.select_all());
+        assert!(rt.state.left.select_range_to(2));
+        rt.update(|s, tx| s.open_row_context_menu(PaneSide::Left, 3, press, tx));
+        rt.frame(0.0);
+        assert!(!rt.state.left.has_multi_selection());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("gamma.txt")
+        );
+        assert_eq!(
+            rt.popup_menu()
+                .and_then(|m| m.find(CTX_RENAME))
+                .map(|i| i.title()),
+            Some("Rename")
+        );
+        rt.resolve_popup(Some(CTX_QUICK_LOOK))
+            .expect("resolve quick look");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some("gamma.txt")
+        );
+        rt.update(|s, tx| s.close_preview(tx));
+        rt.frame(0.0);
+
+        // 3. Right-clicking `..` opens safe parent menu without Trash/Rename.
+        rt.update(|s, tx| s.open_row_context_menu(PaneSide::Left, 0, press, tx));
+        rt.frame(0.0);
+        let parent_menu = rt.popup_menu().expect("parent popup menu");
+        assert!(parent_menu.find(CTX_OPEN_PARENT).is_some());
+        assert!(parent_menu.find(CTX_TRASH).is_none());
+        rt.resolve_popup(None).expect("dismiss parent menu");
+        rt.frame(0.0);
+
+        // 4. Pane background menu checks clipboard on demand and runs Paste + Sort By cleanly.
+        let paste_dst = root.join("paste-dst");
+        std::fs::create_dir(&paste_dst).expect("create paste dst");
+        rt.state.right = PaneState::with_entries(
+            paste_dst.clone(),
+            fs::read_directory_entries(&paste_dst, SystemTime::now()).expect("read paste dst"),
+            0,
+        );
+        // Empty clipboard -> Paste disabled.
+        rt.update(|s, tx| s.open_pane_context_menu(PaneSide::Right, press, tx));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(
+            rt.popup_menu()
+                .and_then(|m| m.find(CTX_PASTE_COPY))
+                .is_some_and(|i| !i.is_enabled())
+        );
+        rt.resolve_popup(Some(CTX_SORT_SIZE))
+            .expect("resolve sort size");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.right.sort,
+            SortSpec::new(SortColumn::Size, SortDirection::Descending)
+        );
+        assert_eq!(rt.state.left.sort, SortSpec::default());
+
+        // Populate clipboard with 2 files -> Paste 2 Items enabled and copies into right pane.
+        let clip_content = ClipboardContent::new("alpha.txt\ngamma.txt")
+            .with_files([left.join("alpha.txt"), left.join("gamma.txt")]);
+        rt.update(move |_, tx| tx.copy_rich(clip_content));
+        rt.frame(0.0);
+        rt.update(|s, tx| s.open_pane_context_menu(PaneSide::Right, press, tx));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.popup_menu()
+                .and_then(|m| m.find(CTX_PASTE_COPY))
+                .map(|i| (i.title(), i.is_enabled())),
+            Some(("Paste 2 Items", true))
+        );
+        rt.resolve_popup(Some(CTX_PASTE_COPY))
+            .expect("resolve paste copy");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(paste_dst.join("alpha.txt").is_file());
+        assert!(paste_dst.join("gamma.txt").is_file());
 
         let _ = std::fs::remove_dir_all(&root);
     }

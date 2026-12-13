@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rune::{
-    Cx, El, GrowthSpec, Key, Mods, ScrollPos, ScrollSpec, SurfaceFit, col, el, rich, row, text,
-    text_input,
+    Cx, El, GrowthSpec, Key, Mods, PointerPress, ScrollPos, ScrollSpec, SurfaceFit, col, el, rich,
+    row, text, text_input,
 };
 
 use crate::app::{
@@ -1063,6 +1063,11 @@ fn virtual_entry_list(p: Palette, state: &AppState, side: PaneSide, is_active: b
             let height = (rect[3] - 8.0).max(ROW_HEIGHT);
             s.pane_mut(side).viewport_height = height;
         })
+        .on_secondary_press(
+            move |s: &mut AppState, press: PointerPress, tx: &mut rune::Tx| {
+                s.open_pane_context_menu(side, press, tx);
+            },
+        )
         .child(
             col()
                 .w_full()
@@ -1196,7 +1201,12 @@ fn entry_row(
             })
             .on_press_with(Mods::SHIFT, move |s: &mut AppState, tx: &mut rune::Tx| {
                 s.shift_click_row(side, index, tx);
-            });
+            })
+            .on_secondary_press(
+                move |s: &mut AppState, press: PointerPress, tx: &mut rune::Tx| {
+                    s.open_row_context_menu(side, index, press, tx);
+                },
+            );
     }
 
     if !selected {
@@ -1320,6 +1330,11 @@ fn error_state(p: Palette, side: PaneSide, message: &str) -> El {
         .center()
         .gap(12.0)
         .on_press(move |s: &mut AppState| s.set_active_pane(side))
+        .on_secondary_press(
+            move |s: &mut AppState, press: PointerPress, tx: &mut rune::Tx| {
+                s.open_pane_context_menu(side, press, tx);
+            },
+        )
         .child(
             col()
                 .max_w(420.0)
@@ -1381,6 +1396,11 @@ fn empty_or_loading_state(
         .min_h(0.0)
         .center()
         .on_press(move |s: &mut AppState| s.set_active_pane(side))
+        .on_secondary_press(
+            move |s: &mut AppState, press: PointerPress, tx: &mut rune::Tx| {
+                s.open_pane_context_menu(side, press, tx);
+            },
+        )
         .child(
             text(label)
                 .font(theme::FONT_META)
@@ -2529,5 +2549,98 @@ mod tests {
         rt.click("conflict-skip");
         rt.frame(0.0);
         assert!(rt.state.pending_conflict.is_none());
+    }
+
+    #[test]
+    fn secondary_press_hits_rows_multi_selection_parent_and_empty_pane_background() {
+        let mut state = sample_state();
+        let mem_clip = rune::clipboard::memory();
+        state.left.selected = 1;
+        let mut rt = runtime(state);
+        rt.use_clipboard(&mem_clip);
+
+        let right_click = |rt: &mut Runtime<AppState>, x: f32, y: f32| {
+            rt.pointer_move(x, y);
+            rt.secondary_down(x, y);
+            rt.secondary_up(x, y);
+            rt.frame(0.0);
+            rt.frame(0.0);
+        };
+
+        // 1. Right-click on unselected row in Right pane activates Right pane and opens single menu.
+        let (rx1, ry1) = rt.find("r-1").expect("right row 1");
+        right_click(&mut rt, rx1, ry1);
+        assert_eq!(rt.state.active, PaneSide::Right);
+        assert_eq!(rt.state.right.selected, 1);
+        assert_eq!(
+            rt.popup_menu()
+                .and_then(|m| m.find("rename"))
+                .map(|i| i.title()),
+            Some("Rename")
+        );
+        rt.resolve_popup(None).expect("dismiss right row menu");
+        rt.frame(0.0);
+
+        // 2. Right-click on multi-selected row in Left pane preserves multi-selection and opens batch menu.
+        rt.update(|s, _| {
+            s.set_active_pane(PaneSide::Left);
+            let _ = s.left.select_index(1);
+            let _ = s.left.select_range_to(2);
+        });
+        rt.frame(0.0);
+        let (lx2, ly2) = rt.find("l-2").expect("left row 2");
+        right_click(&mut rt, lx2, ly2);
+        assert_eq!(rt.state.left.action_targets().len(), 2);
+        assert_eq!(
+            rt.popup_menu()
+                .and_then(|m| m.find("copy-opposite"))
+                .map(|i| i.title()),
+            Some("Copy 2 Items to Opposite Pane")
+        );
+        rt.resolve_popup(Some("clear-selection"))
+            .expect("clear selection from context menu");
+        rt.frame(0.0);
+        assert!(!rt.state.left.has_multi_selection());
+
+        // 3. Right-click on `..` row opens safe parent menu without Trash.
+        let (lx0, ly0) = rt.find("l-0").expect("left parent row");
+        right_click(&mut rt, lx0, ly0);
+        let parent_menu = rt.popup_menu().expect("parent menu");
+        assert!(parent_menu.find("open-parent").is_some());
+        assert!(parent_menu.find("trash").is_none());
+        rt.resolve_popup(None).expect("dismiss parent menu");
+        rt.frame(0.0);
+
+        // 4. Right-click empty background below rows in Right pane opens pane menu (not row menu).
+        let (sx, sy) = rt.find("pane-right-scroll").expect("right scroll area");
+        // Scroll area center is well below the 2 short rows in sample_state.
+        right_click(&mut rt, sx, sy + 120.0);
+        assert_eq!(rt.state.active, PaneSide::Right);
+        let pane_menu = rt.popup_menu().expect("pane background menu");
+        assert!(pane_menu.find("new-folder").is_some());
+        assert!(pane_menu.find("sort-size").is_some());
+        assert!(pane_menu.find("rename").is_none());
+        rt.resolve_popup(Some("new-folder"))
+            .expect("open new folder from pane context menu");
+        rt.frame(0.0);
+        assert!(rt.state.new_folder.is_some());
+        assert!(rt.find("new-folder-bar").is_some());
+
+        // 5. While inline rename is active on a row, row context menu is not attached to that row.
+        rt.update(|s, tx| {
+            s.cancel_new_folder(tx);
+            s.set_active_pane(PaneSide::Left);
+            let _ = s.left.select_index(1);
+            assert!(s.start_rename(tx));
+        });
+        rt.frame(0.0);
+        let (ix, iy) = rt.find(RENAME_INPUT_KEY).expect("rename text input");
+        right_click(&mut rt, ix, iy);
+        // Any popup opened on the rename input must be Rune's field menu, NOT our row menu.
+        assert!(
+            rt.popup_menu()
+                .and_then(|m| m.find("copy-opposite"))
+                .is_none()
+        );
     }
 }
