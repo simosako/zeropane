@@ -1,8 +1,104 @@
 //! Filesystem enumeration, macOS `.app` bundle detection, and metadata formatting.
 
+use std::cmp::Ordering;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Active column used to sort entries within a pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SortColumn {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+
+impl SortColumn {
+    /// Returns the intuitive initial direction when switching from another column.
+    #[must_use]
+    pub const fn default_direction(self) -> SortDirection {
+        match self {
+            Self::Name => SortDirection::Ascending,
+            Self::Size | Self::Modified => SortDirection::Descending,
+        }
+    }
+
+    /// Human-readable column title for status notices and accessibility labels.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Size => "Size",
+            Self::Modified => "Date Modified",
+        }
+    }
+}
+
+/// Direction for per-pane entry sorting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SortDirection {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    /// Reverses the sort direction.
+    #[must_use]
+    pub const fn reversed(self) -> Self {
+        match self {
+            Self::Ascending => Self::Descending,
+            Self::Descending => Self::Ascending,
+        }
+    }
+
+    /// Compact column-header indicator matching zeropane's minimal chrome.
+    #[must_use]
+    pub const fn indicator(self) -> &'static str {
+        match self {
+            Self::Ascending => "^",
+            Self::Descending => "v",
+        }
+    }
+}
+
+/// Complete per-pane sort configuration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SortSpec {
+    pub column: SortColumn,
+    pub direction: SortDirection,
+}
+
+impl SortSpec {
+    /// Constructs a sort specification for `column` and `direction`.
+    #[must_use]
+    pub const fn new(column: SortColumn, direction: SortDirection) -> Self {
+        Self { column, direction }
+    }
+
+    /// Applies a click or shortcut for `column`: reverses direction if already active,
+    /// otherwise switches to `column` with its intuitive default direction.
+    #[must_use]
+    pub const fn toggled(self, column: SortColumn) -> Self {
+        if matches!(
+            (self.column, column),
+            (SortColumn::Name, SortColumn::Name)
+                | (SortColumn::Size, SortColumn::Size)
+                | (SortColumn::Modified, SortColumn::Modified)
+        ) {
+            Self {
+                column,
+                direction: self.direction.reversed(),
+            }
+        } else {
+            Self {
+                column,
+                direction: column.default_direction(),
+            }
+        }
+    }
+}
 
 /// Classification of a directory entry shown in a file pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +137,8 @@ pub struct DirEntry {
     pub size_bytes: Option<u64>,
     /// Pre-formatted size label (e.g., `2.6 KB`, `--`).
     pub size_label: String,
+    /// Raw modification timestamp used for accurate `Date Modified` sorting.
+    pub modified_at: Option<SystemTime>,
     /// Pre-formatted modification timestamp label (e.g., `2m ago`, `2026-12-13`).
     pub modified_label: String,
 }
@@ -55,6 +153,7 @@ impl DirEntry {
             kind: EntryKind::Parent,
             size_bytes: None,
             size_label: String::new(),
+            modified_at: None,
             modified_label: String::new(),
         }
     }
@@ -79,9 +178,63 @@ impl DirEntry {
             kind,
             size_bytes: effective_size,
             size_label,
+            modified_at: None,
             modified_label,
         }
     }
+
+    /// Attaches a raw modification timestamp for `Date Modified` sorting.
+    #[must_use]
+    pub const fn with_modified_at(mut self, modified_at: Option<SystemTime>) -> Self {
+        self.modified_at = modified_at;
+        self
+    }
+}
+
+/// Returns `true` for Unix dotfiles (names starting with `.`), excluding the synthetic `..` row.
+#[must_use]
+pub fn is_hidden_entry(entry: &DirEntry) -> bool {
+    entry.kind != EntryKind::Parent && entry.name.starts_with('.')
+}
+
+/// Sorts `entries` in place according to `spec`, keeping `..` first, regular directories grouped
+/// before files and `.app` bundles, and breaking ties deterministically by `Name` ascending.
+pub fn sort_entries(entries: &mut [DirEntry], spec: SortSpec) {
+    entries.sort_by(|a, b| compare_entries_with_spec(a, b, spec));
+}
+
+fn compare_entries_with_spec(a: &DirEntry, b: &DirEntry, spec: SortSpec) -> Ordering {
+    let group_ord = a.kind.sort_group().cmp(&b.kind.sort_group());
+    if group_ord != Ordering::Equal {
+        return group_ord;
+    }
+
+    let primary = match spec.column {
+        SortColumn::Name => compare_names_case_insensitive(&a.name, &b.name),
+        SortColumn::Size => a.size_bytes.cmp(&b.size_bytes),
+        SortColumn::Modified => a.modified_at.cmp(&b.modified_at),
+    };
+    let directed = match spec.direction {
+        SortDirection::Ascending => primary,
+        SortDirection::Descending => primary.reverse(),
+    };
+    if directed != Ordering::Equal {
+        return directed;
+    }
+
+    compare_names_case_insensitive(&a.name, &b.name)
+}
+
+/// Case-insensitive name comparison with zero allocations on ASCII filenames.
+fn compare_names_case_insensitive(a: &str, b: &str) -> Ordering {
+    let ci = if a.is_ascii() && b.is_ascii() {
+        a.bytes()
+            .map(|byte| byte.to_ascii_lowercase())
+            .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    };
+    ci.then_with(|| a.cmp(b))
 }
 
 /// Returns the user's home directory from `HOME`, if set and non-empty.
@@ -247,7 +400,10 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 pub fn read_directory_entries(dir: &Path, now: SystemTime) -> Result<Vec<DirEntry>, String> {
     let read_dir = fs::read_dir(dir).map_err(|err| format_io_error(dir, &err))?;
 
-    let mut keyed_entries: Vec<(u8, String, DirEntry)> = Vec::new();
+    let mut entries: Vec<DirEntry> = Vec::new();
+    if let Some(parent) = dir.parent() {
+        entries.push(DirEntry::parent_row(parent.to_path_buf()));
+    }
 
     for item in read_dir {
         let Ok(raw) = item else {
@@ -270,23 +426,12 @@ pub fn read_directory_entries(dir: &Path, now: SystemTime) -> Result<Vec<DirEntr
         };
         let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
         let modified_label = format_modified(modified, now);
-        let sort_key = name.to_lowercase();
-        let entry = DirEntry::from_parts(name, path, kind, size_bytes, modified_label);
-        keyed_entries.push((kind.sort_group(), sort_key, entry));
+        let entry = DirEntry::from_parts(name, path, kind, size_bytes, modified_label)
+            .with_modified_at(modified);
+        entries.push(entry);
     }
 
-    keyed_entries.sort_by(|(group_a, key_a, entry_a), (group_b, key_b, entry_b)| {
-        group_a
-            .cmp(group_b)
-            .then_with(|| key_a.cmp(key_b))
-            .then_with(|| entry_a.name.cmp(&entry_b.name))
-    });
-
-    let mut entries = Vec::with_capacity(keyed_entries.len() + usize::from(dir.parent().is_some()));
-    if let Some(parent) = dir.parent() {
-        entries.push(DirEntry::parent_row(parent.to_path_buf()));
-    }
-    entries.extend(keyed_entries.into_iter().map(|(_, _, entry)| entry));
+    sort_entries(&mut entries, SortSpec::default());
     Ok(entries)
 }
 
@@ -393,18 +538,13 @@ fn format_io_error(dir: &Path, err: &std::io::Error) -> String {
 
 /// Compares two directory entries using the standard directories-first, case-insensitive ordering.
 #[cfg(test)]
-fn compare_entries(a: &DirEntry, b: &DirEntry) -> std::cmp::Ordering {
-    a.kind
-        .sort_group()
-        .cmp(&b.kind.sort_group())
-        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        .then_with(|| a.name.cmp(&b.name))
+fn compare_entries(a: &DirEntry, b: &DirEntry) -> Ordering {
+    compare_entries_with_spec(a, b, SortSpec::default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cmp::Ordering;
     use std::time::Duration;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
@@ -618,5 +758,163 @@ mod tests {
         assert!(no_home.contains("Home directory is unavailable"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_hidden_entry_matches_dotfiles_and_excludes_parent_row() {
+        assert!(!is_hidden_entry(&DirEntry::parent_row(PathBuf::from("/"))));
+        assert!(is_hidden_entry(&DirEntry::from_parts(
+            ".gitignore".to_owned(),
+            PathBuf::from("/work/.gitignore"),
+            EntryKind::File,
+            Some(12),
+            "1m ago".to_owned(),
+        )));
+        assert!(is_hidden_entry(&DirEntry::from_parts(
+            ".git".to_owned(),
+            PathBuf::from("/work/.git"),
+            EntryKind::Directory,
+            None,
+            "1m ago".to_owned(),
+        )));
+        assert!(!is_hidden_entry(&DirEntry::from_parts(
+            "README.md".to_owned(),
+            PathBuf::from("/work/README.md"),
+            EntryKind::File,
+            Some(12),
+            "1m ago".to_owned(),
+        )));
+    }
+
+    #[test]
+    fn sort_entries_orders_name_size_and_modified_keeping_parent_and_dirs_first() {
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let t2 = UNIX_EPOCH + Duration::from_secs(2_000);
+        let t3 = UNIX_EPOCH + Duration::from_secs(3_000);
+
+        let mut entries = vec![
+            DirEntry::from_parts(
+                "small.txt".to_owned(),
+                PathBuf::from("/w/small.txt"),
+                EntryKind::File,
+                Some(10),
+                "old".to_owned(),
+            )
+            .with_modified_at(Some(t1)),
+            DirEntry::from_parts(
+                "zeta".to_owned(),
+                PathBuf::from("/w/zeta"),
+                EntryKind::Directory,
+                None,
+                "mid".to_owned(),
+            )
+            .with_modified_at(Some(t2)),
+            DirEntry::parent_row(PathBuf::from("/")),
+            DirEntry::from_parts(
+                "Alpha".to_owned(),
+                PathBuf::from("/w/Alpha"),
+                EntryKind::Directory,
+                None,
+                "new".to_owned(),
+            )
+            .with_modified_at(Some(t3)),
+            DirEntry::from_parts(
+                "big.bin".to_owned(),
+                PathBuf::from("/w/big.bin"),
+                EntryKind::File,
+                Some(5_000),
+                "mid".to_owned(),
+            )
+            .with_modified_at(Some(t2)),
+            DirEntry::from_parts(
+                "Notes.app".to_owned(),
+                PathBuf::from("/w/Notes.app"),
+                EntryKind::AppBundle,
+                None,
+                "new".to_owned(),
+            )
+            .with_modified_at(Some(t3)),
+        ];
+
+        // Name descending: ".." stays first, dirs reversed, files reversed.
+        sort_entries(
+            &mut entries,
+            SortSpec::new(SortColumn::Name, SortDirection::Descending),
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["..", "zeta", "Alpha", "small.txt", "Notes.app", "big.bin"]
+        );
+
+        // Size descending: dirs tie-break by Name ascending; largest file first, None last.
+        sort_entries(
+            &mut entries,
+            SortSpec::new(SortColumn::Size, SortDirection::Descending),
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["..", "Alpha", "zeta", "big.bin", "small.txt", "Notes.app"]
+        );
+
+        // Size ascending: None first among files/apps, then smallest to largest.
+        sort_entries(
+            &mut entries,
+            SortSpec::new(SortColumn::Size, SortDirection::Ascending),
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["..", "Alpha", "zeta", "Notes.app", "small.txt", "big.bin"]
+        );
+
+        // Modified descending: newest directories first, newest files/apps first.
+        sort_entries(
+            &mut entries,
+            SortSpec::new(SortColumn::Modified, SortDirection::Descending),
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["..", "Alpha", "zeta", "Notes.app", "big.bin", "small.txt"]
+        );
+
+        // Modified ascending: oldest first within each group.
+        sort_entries(
+            &mut entries,
+            SortSpec::new(SortColumn::Modified, SortDirection::Ascending),
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["..", "zeta", "Alpha", "small.txt", "big.bin", "Notes.app"]
+        );
+    }
+
+    #[test]
+    fn sort_spec_toggled_switches_default_direction_or_reverses() {
+        let name_asc = SortSpec::default();
+        assert_eq!(
+            name_asc.toggled(SortColumn::Name),
+            SortSpec::new(SortColumn::Name, SortDirection::Descending)
+        );
+        let size_desc = name_asc.toggled(SortColumn::Size);
+        assert_eq!(
+            size_desc,
+            SortSpec::new(SortColumn::Size, SortDirection::Descending)
+        );
+        assert_eq!(
+            size_desc.toggled(SortColumn::Size),
+            SortSpec::new(SortColumn::Size, SortDirection::Ascending)
+        );
+        assert_eq!(
+            size_desc.toggled(SortColumn::Modified),
+            SortSpec::new(SortColumn::Modified, SortDirection::Descending)
+        );
+        assert_eq!(
+            size_desc.toggled(SortColumn::Name),
+            SortSpec::new(SortColumn::Name, SortDirection::Ascending)
+        );
     }
 }

@@ -105,6 +105,8 @@ pub enum OpOutcome {
         old_path: PathBuf,
         new_path: PathBuf,
     },
+    /// New directory was created cleanly at `path`.
+    CreatedFolder { path: PathBuf },
     /// Operation was a safe no-op with a concise user-facing message.
     NoOp(String),
     /// Destination conflict detected (or appeared concurrently before write).
@@ -257,8 +259,9 @@ pub fn rename_selection_end(name: &str, kind: EntryKind) -> usize {
     }
 }
 
-/// Validates a candidate filename for inline renaming, returning the trimmed name on success.
-pub fn validate_rename_name(raw: &str) -> Result<&str, String> {
+/// Validates a candidate entry name (used by inline rename and new folder creation),
+/// returning the trimmed name on success.
+pub fn validate_entry_name(raw: &str) -> Result<&str, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Name cannot be empty".to_owned());
@@ -270,6 +273,56 @@ pub fn validate_rename_name(raw: &str) -> Result<&str, String> {
         return Err("Name cannot contain '/' or NUL".to_owned());
     }
     Ok(trimmed)
+}
+
+/// Validates a candidate filename for inline renaming, returning the trimmed name on success.
+pub fn validate_rename_name(raw: &str) -> Result<&str, String> {
+    validate_entry_name(raw)
+}
+
+/// Computes a unique macOS Finder-style default new-folder name inside `parent_dir`
+/// (`"untitled folder"`, `"untitled folder 2"`, ...).
+#[must_use]
+pub fn default_new_folder_name(parent_dir: &Path) -> String {
+    const BASE: &str = "untitled folder";
+    if fs::symlink_metadata(parent_dir.join(BASE)).is_err() {
+        return BASE.to_owned();
+    }
+    unique_sibling_path(parent_dir, BASE, true)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| BASE.to_owned())
+}
+
+/// Returns `true` when an entry with `name` already exists inside `parent_dir`.
+#[must_use]
+pub fn folder_name_exists(parent_dir: &Path, name: &str) -> bool {
+    fs::symlink_metadata(parent_dir.join(name)).is_ok()
+}
+
+/// Creates a new directory `raw_name` inside `parent_dir` off the UI thread.
+#[must_use]
+pub fn execute_create_folder(parent_dir: &Path, raw_name: &str) -> OpOutcome {
+    let trimmed = match validate_entry_name(raw_name) {
+        Ok(name) => name,
+        Err(msg) => return OpOutcome::Error(msg),
+    };
+
+    if folder_name_exists(parent_dir, trimmed) {
+        return OpOutcome::Error(format!("\"{trimmed}\" already exists"));
+    }
+
+    let target = parent_dir.join(trimmed);
+    match fs::create_dir(&target) {
+        Ok(()) => OpOutcome::CreatedFolder { path: target },
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            OpOutcome::Error(format!("\"{trimmed}\" already exists"))
+        }
+        Err(err) => OpOutcome::Error(format!(
+            "Could not create \"{trimmed}\": {}",
+            concise_io_error(&err)
+        )),
+    }
 }
 
 /// Returns `true` when renaming `src` to `new_name` in its parent directory would collide with a
@@ -920,6 +973,78 @@ mod tests {
             }
         );
         assert_eq!(fs::read(&renamed).expect("read renamed"), b"alpha");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_new_folder_name_increments_mac_style_suffix() {
+        let root = temp_dir("default-folder");
+        assert_eq!(default_new_folder_name(&root), "untitled folder");
+
+        fs::create_dir(root.join("untitled folder")).expect("create base");
+        assert_eq!(default_new_folder_name(&root), "untitled folder 2");
+
+        fs::create_dir(root.join("untitled folder 2")).expect("create 2");
+        assert_eq!(default_new_folder_name(&root), "untitled folder 3");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execute_create_folder_validates_rejects_collisions_and_creates_directory() {
+        let root = temp_dir("create-folder");
+        fs::write(root.join("existing.txt"), b"x").expect("write existing");
+
+        assert!(matches!(
+            execute_create_folder(&root, "   "),
+            OpOutcome::Error(msg) if msg.contains("empty")
+        ));
+        assert!(matches!(
+            execute_create_folder(&root, "."),
+            OpOutcome::Error(msg) if msg.contains("Invalid")
+        ));
+        assert!(matches!(
+            execute_create_folder(&root, ".."),
+            OpOutcome::Error(msg) if msg.contains("Invalid")
+        ));
+        assert!(matches!(
+            execute_create_folder(&root, "nested/dir"),
+            OpOutcome::Error(msg) if msg.contains('/')
+        ));
+        assert!(matches!(
+            execute_create_folder(&root, "bad\0dir"),
+            OpOutcome::Error(msg) if msg.contains("NUL")
+        ));
+        assert!(matches!(
+            execute_create_folder(&root, "existing.txt"),
+            OpOutcome::Error(msg) if msg.contains("already exists")
+        ));
+
+        let created = root.join("assets");
+        assert_eq!(
+            execute_create_folder(&root, "  assets  "),
+            OpOutcome::CreatedFolder {
+                path: created.clone()
+            }
+        );
+        assert!(created.is_dir());
+
+        // Dotfile folder is also valid to create.
+        let dot_dir = root.join(".config");
+        assert_eq!(
+            execute_create_folder(&root, ".config"),
+            OpOutcome::CreatedFolder {
+                path: dot_dir.clone()
+            }
+        );
+        assert!(dot_dir.is_dir());
+
+        // Creating the same folder a second time reports a collision without overwriting.
+        assert!(matches!(
+            execute_create_folder(&root, "assets"),
+            OpOutcome::Error(msg) if msg.contains("already exists")
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

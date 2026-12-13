@@ -10,9 +10,9 @@ use rune::{
     Waker,
 };
 
-use crate::fs::{self, DirEntry, EntryKind, JumpTarget};
+use crate::fs::{self, DirEntry, EntryKind, JumpTarget, SortColumn, SortDirection};
 use crate::ops::{self, ConflictInfo, ConflictResolution, OpOutcome, TransferItem, TransferKind};
-use crate::pane::{PaneSide, PaneState};
+use crate::pane::{PaneLoadState, PaneSide, PaneState};
 use crate::preview::{
     self, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus, PreviewContent, PreviewOutcome,
     PreviewPayload, PreviewState,
@@ -36,6 +36,9 @@ pub const PATH_JUMP_INPUT_KEY: &str = "path-jump-input";
 /// Stable element key for the inline filename rename text input inside the active selected row.
 pub const RENAME_INPUT_KEY: &str = "inline-rename-input";
 
+/// Stable element key for the inline new-folder creation text input inside the active pane.
+pub const NEW_FOLDER_INPUT_KEY: &str = "new-folder-input";
+
 /// Active direct path navigation session shown in the top bar (`⇧⌘G` / `⌘L`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathJumpMeta {
@@ -50,6 +53,14 @@ pub struct RenameMeta {
     pub index: usize,
     pub src_path: PathBuf,
     pub original_name: String,
+    pub error: Option<String>,
+}
+
+/// Active inline new-folder creation session shown beneath the active pane's column headers (`⇧⌘N` / `F7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewFolderMeta {
+    pub side: PaneSide,
+    pub parent_dir: PathBuf,
     pub error: Option<String>,
 }
 
@@ -92,6 +103,8 @@ pub struct AppState {
     pub left: PaneState,
     pub right: PaneState,
     pub active: PaneSide,
+    /// Whether Unix dotfiles (entries starting with `.`, excluding `..`) are displayed. Defaults to `true`.
+    pub show_hidden: bool,
     pub home_dir: Option<PathBuf>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub status_notice: Option<String>,
@@ -109,6 +122,10 @@ pub struct AppState {
     pub rename: Option<RenameMeta>,
     /// Owned single-line text editor state bound to `rename` so `on_edit` never panics.
     pub rename_edit: TextEdit,
+    /// Active inline new-folder creation session metadata (when open via `⇧⌘N` / `F7`).
+    pub new_folder: Option<NewFolderMeta>,
+    /// Owned single-line text editor state bound to `new_folder` so `on_edit` never panics.
+    pub new_folder_edit: TextEdit,
     preview_loader: Latest<PreviewOutcome>,
     preview_rev: u64,
     image_cache: Option<ImageCache>,
@@ -128,6 +145,7 @@ impl AppState {
             left: PaneState::new(start_dir.clone()),
             right: PaneState::new(start_dir),
             active: PaneSide::Left,
+            show_hidden: true,
             home_dir,
             app_handle,
             status_notice: None,
@@ -138,6 +156,8 @@ impl AppState {
             path_jump_edit: TextEdit::default(),
             rename: None,
             rename_edit: TextEdit::default(),
+            new_folder: None,
+            new_folder_edit: TextEdit::default(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             preview_rev: 0,
             image_cache: None,
@@ -159,6 +179,7 @@ impl AppState {
             left,
             right,
             active,
+            show_hidden: true,
             home_dir,
             app_handle: None,
             status_notice: None,
@@ -169,6 +190,8 @@ impl AppState {
             path_jump_edit: TextEdit::default(),
             rename: None,
             rename_edit: TextEdit::default(),
+            new_folder: None,
+            new_folder_edit: TextEdit::default(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             preview_rev: 0,
             image_cache: None,
@@ -244,6 +267,7 @@ impl AppState {
         self.clear_type_ahead();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
         if self.preview.is_some() {
             self.close_preview(tx);
         }
@@ -259,6 +283,9 @@ impl AppState {
             }
             if self.rename.take().is_some() {
                 self.rename_edit = TextEdit::default();
+            }
+            if self.new_folder.take().is_some() {
+                self.new_folder_edit = TextEdit::default();
             }
             if self.preview.as_ref().is_some_and(|p| p.target_pane == side) {
                 self.preview_loader.cancel();
@@ -471,7 +498,66 @@ impl AppState {
         generation: u64,
         result: Result<Vec<DirEntry>, String>,
     ) -> bool {
-        self.pane_mut(side).apply_load_result(generation, result)
+        let show_hidden = self.show_hidden;
+        self.pane_mut(side)
+            .apply_load_result(generation, result, show_hidden)
+    }
+
+    /// Toggles visibility of dotfiles across both panes in memory without disk I/O (`⇧⌘.`).
+    pub fn toggle_show_hidden(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        let prev_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
+
+        self.show_hidden = !self.show_hidden;
+        let show = self.show_hidden;
+
+        for side in [PaneSide::Left, PaneSide::Right] {
+            if self.pane_mut(side).set_show_hidden(show) {
+                let scroll_y = self.pane(side).current_scroll_y();
+                tx.scroll_to_instant(side.scroll_key(), 0.0, scroll_y);
+            }
+        }
+
+        self.sync_active_scroll(tx);
+
+        if self.preview.is_some() {
+            let next_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
+            if prev_active_path != next_active_path {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+
+        self.status_notice = Some(if show {
+            "Showing hidden files".to_owned()
+        } else {
+            "Hiding hidden files".to_owned()
+        });
+    }
+
+    /// Changes or reverses the sort order of `side` independently in memory without disk I/O.
+    pub fn toggle_sort_column(&mut self, side: PaneSide, column: SortColumn, tx: &mut Tx) {
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.set_active_pane(side);
+
+        let prev_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
+        if self.pane_mut(side).toggle_sort_column(column) {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() {
+                let next_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
+                if prev_active_path != next_active_path {
+                    self.refresh_preview_for_active(tx);
+                }
+            }
+            let spec = self.pane(side).sort;
+            let direction = match spec.direction {
+                SortDirection::Ascending => "ascending",
+                SortDirection::Descending => "descending",
+            };
+            self.status_notice = Some(format!("Sorted by {} ({direction})", spec.column.label()));
+        }
     }
 
     /// Navigates `side` up to its parent directory, scheduling the exited folder to be reselected.
@@ -621,6 +707,7 @@ impl AppState {
         }
         self.clear_type_ahead();
         self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
         let side = self.active;
         let initial = self.display_path(side);
         let mut edit = TextEdit::new(initial);
@@ -692,6 +779,7 @@ impl AppState {
             return false;
         }
         self.cancel_path_jump(tx);
+        self.cancel_new_folder(tx);
 
         let side = self.active;
         let index = self.pane(side).selected;
@@ -804,6 +892,121 @@ impl AppState {
 
         let _ = rune::task::spawn("zeropane rename", move || {
             let outcome = ops::execute_rename(&src_path, &trimmed);
+            handle.update_if(move |state, tx| {
+                state.finish_op_outcome(outcome, tx);
+                true
+            });
+        });
+        true
+    }
+
+    /// Starts inline new-folder creation (`⇧⌘N` / `F7`) inside the active pane with a unique
+    /// macOS-style default name pre-selected for immediate replacement.
+    pub fn start_new_folder(&mut self, tx: &mut Tx) -> bool {
+        self.clear_type_ahead();
+        if !self.ensure_not_busy() {
+            return false;
+        }
+        if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
+            return false;
+        }
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+
+        let side = self.active;
+        let parent_dir = self.pane(side).cwd.clone();
+        let initial = ops::default_new_folder_name(&parent_dir);
+        let mut edit = TextEdit::new(initial);
+        edit.anchor = 0;
+        edit.focus = edit.text.len();
+
+        self.new_folder_edit = edit;
+        self.new_folder = Some(NewFolderMeta {
+            side,
+            parent_dir,
+            error: None,
+        });
+        self.status_notice = None;
+        tx.focus(NEW_FOLDER_INPUT_KEY, true);
+        true
+    }
+
+    /// Clears any inline new-folder validation error once the user edits the folder name text.
+    pub fn clear_new_folder_error(&mut self) {
+        if let Some(meta) = self.new_folder.as_mut()
+            && meta.error.take().is_some()
+        {
+            self.status_notice = None;
+        }
+    }
+
+    /// Cancels inline new-folder creation without mutating the filesystem and restores focus.
+    pub fn cancel_new_folder(&mut self, tx: &mut Tx) {
+        if let Some(meta) = self.new_folder.take() {
+            self.new_folder_edit = TextEdit::default();
+            if meta.error.is_some() {
+                self.status_notice = None;
+            }
+            tx.blur();
+        }
+    }
+
+    /// Validates and creates the requested folder off the UI thread.
+    ///
+    /// Returns `true` when creation was dispatched and the editor closed; returns `false` when
+    /// validation or collision checks fail, preserving the user's input text.
+    pub fn submit_new_folder(&mut self, tx: &mut Tx) -> bool {
+        let Some(meta) = self.new_folder.as_ref() else {
+            return false;
+        };
+        let parent_dir = meta.parent_dir.clone();
+        let raw = self.new_folder_edit.text.clone();
+
+        let trimmed = match ops::validate_entry_name(&raw) {
+            Ok(name) => name.to_owned(),
+            Err(msg) => {
+                if let Some(meta_mut) = self.new_folder.as_mut() {
+                    meta_mut.error = Some(msg.clone());
+                }
+                self.status_notice = Some(msg);
+                tx.focus(NEW_FOLDER_INPUT_KEY, true);
+                return false;
+            }
+        };
+
+        if ops::folder_name_exists(&parent_dir, &trimmed) {
+            let msg = format!("\"{trimmed}\" already exists");
+            if let Some(meta_mut) = self.new_folder.as_mut() {
+                meta_mut.error = Some(msg.clone());
+            }
+            self.status_notice = Some(msg);
+            tx.focus(NEW_FOLDER_INPUT_KEY, true);
+            return false;
+        }
+
+        if !self.ensure_not_busy() {
+            return false;
+        }
+
+        self.new_folder = None;
+        self.new_folder_edit = TextEdit::default();
+        tx.blur();
+
+        let label = format!("Creating folder \"{trimmed}\"…");
+        self.status_notice = Some(label.clone());
+        self.active_op = Some(ActiveOp {
+            label,
+            remaining: VecDeque::new(),
+        });
+
+        let Some(handle) = self.app_handle.clone() else {
+            let outcome = ops::execute_create_folder(&parent_dir, &trimmed);
+            self.finish_op_outcome(outcome, tx);
+            return true;
+        };
+
+        let _ = rune::task::spawn("zeropane create folder", move || {
+            let outcome = ops::execute_create_folder(&parent_dir, &trimmed);
             handle.update_if(move |state, tx| {
                 state.finish_op_outcome(outcome, tx);
                 true
@@ -968,6 +1171,7 @@ impl AppState {
                 self.clear_type_ahead();
                 self.cancel_path_jump(tx);
                 self.cancel_rename(tx);
+                self.cancel_new_folder(tx);
                 self.pending_conflict = Some(ConflictPrompt { info, remaining });
                 self.status_notice = None;
             }
@@ -998,6 +1202,20 @@ impl AppState {
                     .unwrap_or_else(|| new_path.display().to_string());
                 self.refresh_panes_after_rename(&old_path, &new_path, &new_name, tx);
                 self.status_notice = Some(format!("Renamed to \"{new_name}\""));
+            }
+            OpOutcome::CreatedFolder { path } => {
+                let folder_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.refresh_panes_after_create(&path, &folder_name, tx);
+                if folder_name.starts_with('.') && !self.show_hidden {
+                    self.status_notice = Some(format!(
+                        "Created \"{folder_name}\" (hidden — press ⇧⌘. to show)"
+                    ));
+                } else {
+                    self.status_notice = Some(format!("Created folder \"{folder_name}\""));
+                }
             }
             OpOutcome::NoOp(msg) => {
                 if let Some(next) = remaining.pop_front() {
@@ -1124,6 +1342,21 @@ impl AppState {
         }
     }
 
+    fn refresh_panes_after_create(&mut self, created_path: &Path, folder_name: &str, tx: &mut Tx) {
+        let parent = created_path.parent();
+        for side in [PaneSide::Left, PaneSide::Right] {
+            let cwd = self.pane(side).cwd.clone();
+            if parent.is_some_and(|dir| same_directory(&cwd, dir)) {
+                let select_name = if side == self.active {
+                    Some(folder_name.to_owned())
+                } else {
+                    None
+                };
+                self.refresh_pane(side, select_name, tx);
+            }
+        }
+    }
+
     /// Activates the currently selected row in `side` (enter directory or launch file/`.app` natively).
     pub fn activate_selected(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
         let Some(entry) = self.pane(side).selected_entry().cloned() else {
@@ -1155,6 +1388,7 @@ impl AppState {
         self.clear_type_ahead();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
         self.set_active_pane(side);
         self.status_notice = None;
 
@@ -1263,6 +1497,7 @@ impl AppState {
         let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
         let cmd_shift_only = ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt;
         let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
+        let cmd_ctrl_only = ev.mods.cmd && ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
 
         // When the inline conflict confirmation banner is open, route resolution keys directly
         // while keeping standard macOS Command window/app shortcuts passing through.
@@ -1307,6 +1542,26 @@ impl AppState {
             self.open_path_jump(tx);
             return true;
         }
+        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'n') {
+            self.start_new_folder(tx);
+            return true;
+        }
+        if cmd_shift_only && is_period_key(&ev.key, tx.key_base()) {
+            self.toggle_show_hidden(tx);
+            return true;
+        }
+        if cmd_ctrl_only && is_digit_key(&ev.key, tx.key_base(), '1') {
+            self.toggle_sort_column(self.active, SortColumn::Name, tx);
+            return true;
+        }
+        if cmd_ctrl_only && is_digit_key(&ev.key, tx.key_base(), '2') {
+            self.toggle_sort_column(self.active, SortColumn::Size, tx);
+            return true;
+        }
+        if cmd_ctrl_only && is_digit_key(&ev.key, tx.key_base(), '3') {
+            self.toggle_sort_column(self.active, SortColumn::Modified, tx);
+            return true;
+        }
         if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'r') {
             self.refresh_active_pane(tx);
             return true;
@@ -1327,6 +1582,10 @@ impl AppState {
             }
             Key::Function(6) if no_mods => {
                 self.trigger_cross_pane_transfer(TransferKind::Move, tx);
+                true
+            }
+            Key::Function(7) if no_mods => {
+                self.start_new_folder(tx);
                 true
             }
             Key::Function(8) if no_mods => {
@@ -1456,6 +1715,22 @@ fn is_letter_key(key: &Key, key_base: Option<char>, target: char) -> bool {
         return true;
     }
     matches!(key, Key::Command(c) if c.eq_ignore_ascii_case(&target))
+}
+
+fn is_period_key(key: &Key, key_base: Option<char>) -> bool {
+    if key_base == Some('.') {
+        return true;
+    }
+    matches!(key, Key::Command('.') | Key::Command('>'))
+        || matches!(key, Key::Text(s) if s == "." || s == ">")
+}
+
+fn is_digit_key(key: &Key, key_base: Option<char>, digit: char) -> bool {
+    if key_base == Some(digit) {
+        return true;
+    }
+    matches!(key, Key::Command(c) if *c == digit)
+        || matches!(key, Key::Text(s) if s.len() == 1 && s.starts_with(digit))
 }
 
 fn same_directory(a: &Path, b: &Path) -> bool {
@@ -2726,6 +3001,224 @@ mod tests {
         assert!(rt.state.pending_conflict.is_some());
         send_key(&mut rt, Key::Function(2), Mods::default());
         assert!(rt.state.rename.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_folder_creates_directory_handles_validation_hidden_dotfiles_and_cancellation() {
+        let (root, left, right) = temp_workspace("new-folder");
+        std::fs::write(left.join("existing.txt"), b"hello").expect("write existing");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+
+        // 1. Shift+Cmd+N opens new folder editor with unique default name selected.
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+        send_key(&mut rt, Key::Command('n'), cmd_shift);
+        assert!(rt.state.new_folder.is_some());
+        assert_eq!(rt.state.new_folder_edit.text, "untitled folder");
+        assert_eq!(rt.state.new_folder_edit.anchor, 0);
+        assert_eq!(rt.state.new_folder_edit.focus, "untitled folder".len());
+
+        // Validation errors keep the editor open with user text intact.
+        let mut ok = true;
+        rt.update(|s, tx| {
+            s.new_folder_edit.text = "bad/name".to_owned();
+            ok = s.submit_new_folder(tx);
+        });
+        assert!(!ok);
+        assert!(rt.state.new_folder.is_some());
+        assert_eq!(rt.state.new_folder_edit.text, "bad/name");
+        assert!(
+            rt.state
+                .new_folder
+                .as_ref()
+                .and_then(|m| m.error.as_deref())
+                .is_some_and(|e| e.contains('/'))
+        );
+
+        // Editing clears the error notice.
+        rt.update(|s, _| s.clear_new_folder_error());
+        assert!(
+            rt.state
+                .new_folder
+                .as_ref()
+                .is_some_and(|m| m.error.is_none())
+        );
+
+        // Collision with existing entry keeps editor open.
+        rt.update(|s, tx| {
+            s.new_folder_edit.text = "existing.txt".to_owned();
+            ok = s.submit_new_folder(tx);
+        });
+        assert!(!ok);
+        assert!(rt.state.new_folder.is_some());
+        assert!(
+            rt.state
+                .new_folder
+                .as_ref()
+                .and_then(|m| m.error.as_deref())
+                .is_some_and(|e| e.contains("already exists"))
+        );
+
+        // Submitting default name creates directory on disk and selects it in active pane.
+        rt.update(|s, tx| {
+            s.new_folder_edit.text = "untitled folder".to_owned();
+            ok = s.submit_new_folder(tx);
+        });
+        assert!(ok);
+        assert!(rt.state.new_folder.is_none());
+        assert!(left.join("untitled folder").is_dir());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("untitled folder")
+        );
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Created folder \"untitled folder\"")
+        );
+
+        // 2. Pressing F7 now prefills "untitled folder 2" and Escape/cancel closes cleanly.
+        send_key(&mut rt, Key::Function(7), Mods::default());
+        assert_eq!(rt.state.new_folder_edit.text, "untitled folder 2");
+        rt.update(|s, tx| s.cancel_new_folder(tx));
+        assert!(rt.state.new_folder.is_none());
+
+        // 3. Creating a dotfile folder while hidden files are off succeeds and warns clearly.
+        send_key(&mut rt, Key::Command('.'), cmd_shift);
+        assert!(!rt.state.show_hidden);
+        send_key(&mut rt, Key::Function(7), Mods::default());
+        rt.update(|s, tx| {
+            s.new_folder_edit.text = ".config".to_owned();
+            ok = s.submit_new_folder(tx);
+        });
+        assert!(ok);
+        assert!(left.join(".config").is_dir());
+        assert!(rt.state.left.entries.iter().all(|e| e.name != ".config"));
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|m| m.contains(".config") && m.contains("hidden"))
+        );
+
+        // 4. Mutual exclusion & error-state guard.
+        send_key(&mut rt, Key::Function(7), Mods::default());
+        assert!(rt.state.new_folder.is_some());
+        rt.update(|s, tx| s.open_path_jump(tx));
+        assert!(rt.state.new_folder.is_none());
+        assert!(rt.state.path_jump.is_some());
+        rt.update(|s, tx| {
+            assert!(s.start_new_folder(tx));
+        });
+        assert!(rt.state.path_jump.is_none());
+        assert!(rt.state.new_folder.is_some());
+        rt.update(|s, tx| s.click_row(PaneSide::Left, 0, Instant::now(), tx));
+        assert!(rt.state.new_folder.is_none());
+
+        // Pane in error state cannot open new folder bar.
+        rt.state.left.load_state = PaneLoadState::Error("Permission denied".to_owned());
+        send_key(&mut rt, Key::Function(7), Mods::default());
+        assert!(rt.state.new_folder.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toggle_show_hidden_and_per_pane_sorting_shortcuts_work_independently() {
+        use crate::fs::SortSpec;
+
+        let (root, left, right) = temp_workspace("hidden-sort");
+        std::fs::write(left.join(".env"), b"SECRET=1").expect("write .env");
+        std::fs::write(left.join("small.txt"), b"a").expect("write small");
+        std::fs::write(left.join("large.bin"), vec![0u8; 4096]).expect("write large");
+        std::fs::write(right.join(".hidden"), b"h").expect("write .hidden");
+        std::fs::write(right.join("alpha.txt"), b"123").expect("write alpha");
+        std::fs::write(right.join("zeta.txt"), b"1234567890").expect("write zeta");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+
+        // Dotfiles are visible by default.
+        assert!(rt.state.show_hidden);
+        assert!(rt.state.left.entries.iter().any(|e| e.name == ".env"));
+        assert!(rt.state.right.entries.iter().any(|e| e.name == ".hidden"));
+
+        // Select ".env" and open Quick Look, then toggle hidden files off via shifted ">".
+        assert!(rt.state.left.select_by_prefix(".env"));
+        send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some(".env")
+        );
+
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+        send_key(&mut rt, Key::Text(">".to_owned()), cmd_shift);
+        assert!(!rt.state.show_hidden);
+        assert!(rt.state.left.entries.iter().all(|e| e.name != ".env"));
+        assert!(rt.state.right.entries.iter().all(|e| e.name != ".hidden"));
+        // Quick Look synchronized to the newly clamped visible selection.
+        assert_ne!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some(".env")
+        );
+
+        // Toggle back on via Key::Command('.').
+        send_key(&mut rt, Key::Command('.'), cmd_shift);
+        assert!(rt.state.show_hidden);
+        assert!(rt.state.left.entries.iter().any(|e| e.name == ".env"));
+        assert!(rt.state.right.entries.iter().any(|e| e.name == ".hidden"));
+
+        // Close Quick Look, then sort Left pane by Size (Ctrl+Cmd+2) -> Descending.
+        send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+        let cmd_ctrl = Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        };
+        send_key(&mut rt, Key::Text("2".to_owned()), cmd_ctrl);
+        assert_eq!(
+            rt.state.left.sort,
+            SortSpec::new(SortColumn::Size, SortDirection::Descending)
+        );
+        // Right pane sort stays independent (default Name ascending).
+        assert_eq!(rt.state.right.sort, SortSpec::default());
+        let left_files: Vec<&str> = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::File)
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(left_files[0], "large.bin");
+
+        // Pressing Ctrl+Cmd+2 again reverses Left pane to Size ascending.
+        send_key(&mut rt, Key::Text("2".to_owned()), cmd_ctrl);
+        assert_eq!(
+            rt.state.left.sort,
+            SortSpec::new(SortColumn::Size, SortDirection::Ascending)
+        );
+
+        // Switch to Name (Ctrl+Cmd+1) -> Ascending; Modified (Ctrl+Cmd+3) -> Descending.
+        send_key(&mut rt, Key::Text("1".to_owned()), cmd_ctrl);
+        assert_eq!(
+            rt.state.left.sort,
+            SortSpec::new(SortColumn::Name, SortDirection::Ascending)
+        );
+        send_key(&mut rt, Key::Text("3".to_owned()), cmd_ctrl);
+        assert_eq!(
+            rt.state.left.sort,
+            SortSpec::new(SortColumn::Modified, SortDirection::Descending)
+        );
+        assert_eq!(rt.state.right.sort, SortSpec::default());
 
         let _ = std::fs::remove_dir_all(&root);
     }

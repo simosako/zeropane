@@ -16,8 +16,8 @@
 
 - **Midnight Commander-style dual panes** — Browse two independent directories side by side, switch focus with `Tab` or mouse click, and copy/move files directly across panes.
 - **Opposite-pane Quick Look (`Space`)** — Preview source code with syntax highlighting, scaled images, or concise file/folder metadata in the opposite pane without losing its directory state.
-- **Native macOS file workflows** — Recursive copy (`F5`) and move (`F6`), Finder-compatible clipboard copy/paste/move (`⌘C` / `⌘V` / `⌥⌘V`), inline destination conflict resolution (`Keep Both` / `Overwrite` / `Cancel`), and safe `NSFileManager` Trash deletion (`F8` / `⌘⌫`).
-- **Fast keyboard navigation** — Inline filename rename (`F2`) with Finder-style base-name pre-selection and APFS case-only rename support, Go to Folder (`⇧⌘G` / `⌘L`), manual pane refresh (`⌘R` / `⇧⌘R`), and timer-free type-ahead filename selection.
+- **Native macOS file workflows** — Recursive copy (`F5`), move (`F6`), inline new folder creation (`⇧⌘N` / `F7`), Finder-compatible clipboard copy/paste/move (`⌘C` / `⌘V` / `⌥⌘V`), inline destination conflict resolution (`Keep Both` / `Overwrite` / `Cancel`), and safe `NSFileManager` Trash deletion (`F8` / `⌘⌫`).
+- **Fast keyboard navigation & per-pane sorting** — Inline filename rename (`F2`) with Finder-style base-name pre-selection and APFS case-only rename support, Go to Folder (`⇧⌘G` / `⌘L`), independent per-pane sorting by Name/Size/Date Modified (`⌃⌘1` / `⌃⌘2` / `⌃⌘3` or column header clicks), dotfiles visibility toggle (`⇧⌘.`), manual pane refresh (`⌘R` / `⇧⌘R`), and timer-free type-ahead filename selection.
 - **Lightweight by design** — Pure Rust (`#![forbid(unsafe_code)]`), GPU-rendered via Apple Metal with virtualized directory rows, off-thread filesystem I/O, and zero idle redraws when settled.
 - **macOS-only native integration** — Launches `.app` bundles and documents natively, respects standard macOS shortcuts (`⌘Q`, `⌘W`, `⌘M`, `⌘H`), and integrates with the macOS menu bar and standard About panel.
 
@@ -39,14 +39,17 @@
 | `Backspace` / `⌘↑` | Navigate to parent directory |
 | Type letters | Type-ahead filename jump (case-insensitive, repeated letter cycles) |
 | `Space` | Toggle opposite-pane Quick Look preview |
-| `Esc` | Close Quick Look, cancel inline rename / path jump, or dismiss conflict banner |
+| `Esc` | Close Quick Look, cancel inline rename / new folder / path jump, or dismiss conflict banner |
 | `F2` | Inline rename selected file, folder, or `.app` bundle |
 | `F5` | Copy selected item to the opposite pane |
 | `F6` | Move selected item to the opposite pane |
+| `⇧⌘N` / `F7` | Create a new folder in the active pane |
 | `F8` / `⌘⌫` | Move selected item to the macOS Trash |
 | `⌘C` | Copy selected item to the macOS clipboard |
 | `⌘V` | Paste-copy clipboard files into the active pane |
 | `⌥⌘V` | Paste-move clipboard files into the active pane |
+| `⇧⌘.` | Toggle dotfiles (hidden files) visibility across both panes |
+| `⌃⌘1` / `⌃⌘2` / `⌃⌘3` | Sort active pane by Name / Size / Date Modified (press again to reverse) |
 | `⌘R` | Refresh active pane in place (and reload open Quick Look) |
 | `⇧⌘R` | Refresh both panes simultaneously |
 | `⇧⌘G` / `⌘L` | Focus inline Go to Folder path bar (`~`, absolute, or relative paths) |

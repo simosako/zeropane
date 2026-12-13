@@ -13,11 +13,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MenuItem, TextEdit};
+use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MenuItem, Shortcut, TextEdit};
 use rune_highlights::Lang;
 
-use crate::app::{AppState, ConflictPrompt, PathJumpMeta, RenameMeta};
-use crate::fs::{DirEntry, EntryKind};
+use crate::app::{AppState, ConflictPrompt, NewFolderMeta, PathJumpMeta, RenameMeta};
+use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
 use crate::ops::{ConflictInfo, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState};
@@ -193,7 +193,21 @@ fn scene_preview_code(state: &mut AppState) {
         "use std::path::PathBuf;\n",
         "\n",
         "/// Launches the lightweight dual-pane macOS file manager.\n",
-        "fn main() {\n",
+        "fn menu_item_with_shortcut(
+    title: &str,
+    id: &str,
+    menu: &str,
+    accelerator: &str,
+    action: fn(&mut AppState, &mut rune::Tx),
+) -> MenuItem<AppState> {
+    let mut item = MenuItem::new(title, action).id(id).menu(menu);
+    if let Ok(shortcut) = accelerator.parse::<Shortcut>() {
+        item = item.key_equivalent(shortcut).keys_first();
+    }
+    item
+}
+
+fn main() {\n",
         "    rune::prewarm_gpu();\n",
         "    let start_dir = PathBuf::from(\"/Users/demo/Projects/zeropane\");\n",
         "    let spec = AppSpec::new(\"zeropane\", (1200.0, 760.0), init, view);\n",
@@ -356,8 +370,47 @@ fn scene_inline_rename(state: &mut AppState) {
     }
 }
 
+fn scene_new_folder(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let mut edit = TextEdit::new("untitled folder");
+    edit.anchor = 0;
+    edit.focus = edit.text.len();
+    edit.focused = true;
+    state.new_folder_edit = edit;
+    state.new_folder = Some(NewFolderMeta {
+        side: PaneSide::Left,
+        parent_dir: state.left.cwd.clone(),
+        error: None,
+    });
+}
+
+fn scene_sorted_hidden(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    state.show_hidden = false;
+    state
+        .left
+        .set_sort(SortSpec::new(SortColumn::Size, SortDirection::Descending));
+    state
+        .right
+        .set_sort(SortSpec::new(SortColumn::Name, SortDirection::Descending));
+}
+
 fn fallback_state() -> AppState {
     AppState::new(fs::default_start_dir(), fs::home_dir(), None)
+}
+
+fn menu_item_with_shortcut(
+    title: &str,
+    id: &str,
+    menu: &str,
+    accelerator: &str,
+    action: fn(&mut AppState, &mut rune::Tx),
+) -> MenuItem<AppState> {
+    let mut item = MenuItem::new(title, action).id(id).menu(menu);
+    if let Ok(shortcut) = accelerator.parse::<Shortcut>() {
+        item = item.key_equivalent(shortcut).keys_first();
+    }
+    item
 }
 
 fn main() {
@@ -379,6 +432,8 @@ fn main() {
             ("conflict-same-dir", scene_conflict_same_dir),
             ("path-jump", scene_path_jump),
             ("inline-rename", scene_inline_rename),
+            ("new-folder", scene_new_folder),
+            ("sorted-hidden", scene_sorted_hidden),
         ],
         ..AppSpec::new("zeropane", DEFAULT_WINDOW_SIZE, fallback_state, ui::view)
     };
@@ -391,6 +446,26 @@ fn main() {
         .menu_item(MenuItem::about("About zeropane", |_, _| {
             branding::show_about_panel();
         }))
+        .menu_item(menu_item_with_shortcut(
+            "New Folder",
+            "file-new-folder",
+            "File",
+            "cmd+shift+n",
+            |state, tx| {
+                let _ = state.start_new_folder(tx);
+                tx.instant();
+            },
+        ))
+        .menu_item(menu_item_with_shortcut(
+            "Toggle Hidden Files",
+            "view-toggle-hidden",
+            "View",
+            "cmd+shift+.",
+            |state, tx| {
+                state.toggle_show_hidden(tx);
+                tx.instant();
+            },
+        ))
         .on_key_capture(AppState::on_key_capture);
 
     let handle = app.handle();
@@ -404,4 +479,44 @@ fn main() {
             });
         })
         .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_items_attach_expected_keys_first_shortcuts() {
+        let new_folder = menu_item_with_shortcut(
+            "New Folder",
+            "file-new-folder",
+            "File",
+            "cmd+shift+n",
+            |_, _| {},
+        );
+        assert_eq!(
+            new_folder
+                .key_equivalent_shortcut()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("shift+super+n")
+        );
+        assert!(new_folder.is_keys_first());
+
+        let toggle_hidden = menu_item_with_shortcut(
+            "Toggle Hidden Files",
+            "view-toggle-hidden",
+            "View",
+            "cmd+shift+.",
+            |_, _| {},
+        );
+        assert_eq!(
+            toggle_hidden
+                .key_equivalent_shortcut()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("shift+super+period")
+        );
+        assert!(toggle_hidden.is_keys_first());
+    }
 }

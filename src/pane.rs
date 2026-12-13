@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::fs::{DirEntry, EntryKind};
+use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
 
 /// Fixed row height in logical points for virtualized pane listings.
 pub const ROW_HEIGHT: f32 = 28.0;
@@ -61,6 +61,10 @@ pub enum PaneLoadState {
 pub struct PaneState {
     pub cwd: PathBuf,
     pub entries: Vec<DirEntry>,
+    /// Dotfiles moved out of `entries` when hidden files are toggled off (zero cloning/duplication).
+    hidden_entries: Vec<DirEntry>,
+    /// Independent per-pane sort column and direction (defaults to `Name` ascending).
+    pub sort: SortSpec,
     pub selected: usize,
     /// Latest vertical scroll offset shared lock-free with `El::on_scroll_offset` so manual
     /// scrolling triggers zero view rebuilds while keyboard navigation stays viewport-aware.
@@ -82,6 +86,8 @@ impl PaneState {
         Self {
             cwd,
             entries: Vec::new(),
+            hidden_entries: Vec::new(),
+            sort: SortSpec::default(),
             selected: 0,
             scroll_y: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             viewport_height: DEFAULT_PAGE_ROWS as f32 * ROW_HEIGHT,
@@ -104,6 +110,8 @@ impl PaneState {
         Self {
             cwd,
             entries,
+            hidden_entries: Vec::new(),
+            sort: SortSpec::default(),
             selected: clamped,
             scroll_y: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             viewport_height: DEFAULT_PAGE_ROWS as f32 * ROW_HEIGHT,
@@ -152,26 +160,44 @@ impl PaneState {
         self.load_gen
     }
 
-    /// Applies an asynchronous directory load result if `generation` matches the latest request.
+    /// Applies an asynchronous directory load result if `generation` matches the latest request,
+    /// partitioning hidden dotfiles according to `show_hidden` and sorting by this pane's `sort`.
     ///
     /// Returns `true` when the state changed (stale results are ignored and return `false`).
     pub fn apply_load_result(
         &mut self,
         generation: u64,
         result: Result<Vec<DirEntry>, String>,
+        show_hidden: bool,
     ) -> bool {
         if generation != self.load_gen {
             return false;
         }
         let fallback_index = self.pending_fallback_index.take();
         match result {
-            Ok(entries) => {
+            Ok(raw_entries) => {
+                self.hidden_entries.clear();
+                let mut visible = if show_hidden {
+                    raw_entries
+                } else {
+                    let mut kept = Vec::with_capacity(raw_entries.len());
+                    for entry in raw_entries {
+                        if fs::is_hidden_entry(&entry) {
+                            self.hidden_entries.push(entry);
+                        } else {
+                            kept.push(entry);
+                        }
+                    }
+                    kept
+                };
+                fs::sort_entries(&mut visible, self.sort);
+
                 let desired_name = self.pending_select_name.take();
                 let next_selected = desired_name
                     .as_deref()
-                    .and_then(|name| entries.iter().position(|entry| entry.name == name))
+                    .and_then(|name| visible.iter().position(|entry| entry.name == name))
                     .unwrap_or_else(|| fallback_index.unwrap_or(0));
-                self.entries = entries;
+                self.entries = visible;
                 self.selected = if self.entries.is_empty() {
                     0
                 } else {
@@ -180,16 +206,14 @@ impl PaneState {
                 if fallback_index.is_none() {
                     self.set_scroll_y(0.0);
                 } else {
-                    let max_scroll =
-                        (self.entries.len() as f32 * ROW_HEIGHT - self.viewport_height).max(0.0);
-                    let clamped_y = self.current_scroll_y().min(max_scroll);
-                    self.set_scroll_y(clamped_y);
+                    self.clamp_scroll_to_bounds();
                 }
                 self.load_state = PaneLoadState::Ready;
             }
             Err(message) => {
                 self.pending_select_name = None;
                 self.entries.clear();
+                self.hidden_entries.clear();
                 self.selected = 0;
                 self.set_scroll_y(0.0);
                 self.load_state = PaneLoadState::Error(message);
@@ -197,6 +221,80 @@ impl PaneState {
         }
         self.bump_revision();
         true
+    }
+
+    /// Shows or hides dotfiles in memory without disk I/O or entry cloning.
+    ///
+    /// Preserves selection on the same entry when still visible (or clamps to the nearest surviving
+    /// row when the selected entry becomes hidden). Returns `true` if visible rows changed.
+    pub fn set_show_hidden(&mut self, show_hidden: bool) -> bool {
+        let selected_name = self.selected_entry().map(|entry| entry.name.clone());
+        let prev_index = self.selected;
+
+        if show_hidden {
+            if self.hidden_entries.is_empty() {
+                return false;
+            }
+            self.entries.append(&mut self.hidden_entries);
+            fs::sort_entries(&mut self.entries, self.sort);
+        } else {
+            if !self.entries.iter().any(fs::is_hidden_entry) {
+                return false;
+            }
+            let existing = std::mem::take(&mut self.entries);
+            let mut visible = Vec::with_capacity(existing.len());
+            for entry in existing {
+                if fs::is_hidden_entry(&entry) {
+                    self.hidden_entries.push(entry);
+                } else {
+                    visible.push(entry);
+                }
+            }
+            self.entries = visible;
+        }
+
+        self.restore_selection_after_transform(selected_name.as_deref(), prev_index);
+        self.clamp_scroll_to_bounds();
+        self.bump_revision();
+        true
+    }
+
+    /// Switches or reverses this pane's sort column in memory without disk I/O.
+    ///
+    /// Preserves selection on the currently selected entry when present.
+    pub fn toggle_sort_column(&mut self, column: SortColumn) -> bool {
+        self.set_sort(self.sort.toggled(column))
+    }
+
+    /// Applies an explicit `SortSpec` to this pane in memory, preserving the selected entry.
+    pub fn set_sort(&mut self, sort: SortSpec) -> bool {
+        if self.sort == sort {
+            return false;
+        }
+        let selected_name = self.selected_entry().map(|entry| entry.name.clone());
+        let prev_index = self.selected;
+        self.sort = sort;
+        fs::sort_entries(&mut self.entries, self.sort);
+        self.restore_selection_after_transform(selected_name.as_deref(), prev_index);
+        self.bump_revision();
+        true
+    }
+
+    fn restore_selection_after_transform(&mut self, selected_name: Option<&str>, fallback: usize) {
+        if self.entries.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let next = selected_name
+            .and_then(|name| self.entries.iter().position(|entry| entry.name == name))
+            .unwrap_or(fallback);
+        self.selected = next.min(self.entries.len() - 1);
+    }
+
+    fn clamp_scroll_to_bounds(&self) {
+        let max_scroll = (self.entries.len() as f32 * ROW_HEIGHT - self.viewport_height).max(0.0);
+        let clamped_y = self.current_scroll_y().min(max_scroll);
+        self.set_scroll_y(clamped_y);
     }
 
     /// Returns the currently selected entry, if any.
@@ -385,10 +483,10 @@ mod tests {
         let active_gen =
             pane.begin_navigation(PathBuf::from("/work"), Some("file-02.rs".to_owned()));
 
-        assert!(!pane.apply_load_result(stale_gen, Ok(sample_entries(5))));
+        assert!(!pane.apply_load_result(stale_gen, Ok(sample_entries(5)), true));
         assert_eq!(pane.load_state, PaneLoadState::Loading);
 
-        assert!(pane.apply_load_result(active_gen, Ok(sample_entries(5))));
+        assert!(pane.apply_load_result(active_gen, Ok(sample_entries(5)), true));
         assert_eq!(pane.load_state, PaneLoadState::Ready);
         assert_eq!(
             pane.selected_entry().map(|e| e.name.as_str()),
@@ -426,13 +524,13 @@ mod tests {
         assert_eq!(pane.entries.len(), 11);
 
         let shorter = sample_entries(2); // length 3 ("..", file-00, file-01)
-        assert!(pane.apply_load_result(gen_id, Ok(shorter)));
+        assert!(pane.apply_load_result(gen_id, Ok(shorter), true));
         assert_eq!(pane.selected, 2); // clamped to last surviving row
         assert_eq!(pane.current_scroll_y(), 0.0); // clamped to max scroll for 3 rows
 
         // Refresh selecting a newly created name jumps to that entry.
         let gen2 = pane.begin_refresh(Some("file-04.rs".to_owned()), 1);
-        assert!(pane.apply_load_result(gen2, Ok(sample_entries(6))));
+        assert!(pane.apply_load_result(gen2, Ok(sample_entries(6)), true));
         assert_eq!(
             pane.selected_entry().map(|e| e.name.as_str()),
             Some("file-04.rs")
@@ -544,5 +642,155 @@ mod tests {
             pane.selected_entry().map(|e| e.name.as_str()),
             Some("zebra.txt")
         );
+    }
+
+    #[test]
+    fn set_show_hidden_moves_dotfiles_without_io_and_preserves_or_clamps_selection() {
+        let entries = named_entries(&[
+            (".git", EntryKind::Directory),
+            ("src", EntryKind::Directory),
+            (".env", EntryKind::File),
+            ("Cargo.toml", EntryKind::File),
+        ]);
+        let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 0);
+        // Select Cargo.toml (index 4).
+        assert!(pane.select_index(4));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("Cargo.toml")
+        );
+
+        // Hide dotfiles: ".." stays, ".git" and ".env" move to hidden_entries, Cargo.toml stays selected.
+        assert!(pane.set_show_hidden(false));
+        let visible_names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(visible_names, vec!["..", "src", "Cargo.toml"]);
+        assert_eq!(pane.hidden_entries.len(), 2);
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("Cargo.toml")
+        );
+
+        // Calling hide again is a no-op.
+        assert!(!pane.set_show_hidden(false));
+
+        // Reveal dotfiles: hidden_entries drains back into entries in sorted order.
+        assert!(pane.set_show_hidden(true));
+        let all_names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(all_names, vec!["..", ".git", "src", ".env", "Cargo.toml"]);
+        assert!(pane.hidden_entries.is_empty());
+
+        // Select a dotfile (".env"), then hide dotfiles: selection clamps cleanly to surviving row.
+        assert!(pane.select_by_prefix(".env"));
+        assert!(pane.set_show_hidden(false));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn toggle_sort_column_sorts_in_memory_and_tracks_selected_entry() {
+        use crate::fs::SortDirection;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let t1 = UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = UNIX_EPOCH + Duration::from_secs(200);
+        let entries = vec![
+            DirEntry::parent_row(PathBuf::from("/")),
+            DirEntry::from_parts(
+                "alpha.txt".to_owned(),
+                PathBuf::from("/work/alpha.txt"),
+                EntryKind::File,
+                Some(50),
+                "old".to_owned(),
+            )
+            .with_modified_at(Some(t1)),
+            DirEntry::from_parts(
+                "zeta.bin".to_owned(),
+                PathBuf::from("/work/zeta.bin"),
+                EntryKind::File,
+                Some(5_000),
+                "new".to_owned(),
+            )
+            .with_modified_at(Some(t2)),
+        ];
+
+        let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 1);
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("alpha.txt")
+        );
+
+        // Switch to Size -> defaults to Descending (zeta.bin first), alpha.txt stays selected.
+        assert!(pane.toggle_sort_column(SortColumn::Size));
+        assert_eq!(
+            pane.sort,
+            SortSpec::new(SortColumn::Size, SortDirection::Descending)
+        );
+        assert_eq!(
+            pane.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["..", "zeta.bin", "alpha.txt"]
+        );
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("alpha.txt")
+        );
+
+        // Toggle Size again -> Ascending.
+        assert!(pane.toggle_sort_column(SortColumn::Size));
+        assert_eq!(
+            pane.sort,
+            SortSpec::new(SortColumn::Size, SortDirection::Ascending)
+        );
+        assert_eq!(
+            pane.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["..", "alpha.txt", "zeta.bin"]
+        );
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("alpha.txt")
+        );
+
+        // Apply load result with show_hidden = false keeps sort and partitions dotfiles.
+        let gen_id = pane.begin_navigation(PathBuf::from("/work"), None);
+        let incoming = vec![
+            DirEntry::parent_row(PathBuf::from("/")),
+            DirEntry::from_parts(
+                ".secret".to_owned(),
+                PathBuf::from("/work/.secret"),
+                EntryKind::File,
+                Some(9_999),
+                "new".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "b.txt".to_owned(),
+                PathBuf::from("/work/b.txt"),
+                EntryKind::File,
+                Some(300),
+                "new".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "a.txt".to_owned(),
+                PathBuf::from("/work/a.txt"),
+                EntryKind::File,
+                Some(100),
+                "old".to_owned(),
+            ),
+        ];
+        assert!(pane.apply_load_result(gen_id, Ok(incoming), false));
+        assert_eq!(
+            pane.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["..", "a.txt", "b.txt"]
+        );
+        assert_eq!(pane.hidden_entries.len(), 1);
     }
 }

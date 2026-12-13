@@ -10,9 +10,10 @@ use rune::{
 };
 
 use crate::app::{
-    AppState, ConflictPrompt, PATH_JUMP_INPUT_KEY, PathJumpMeta, RENAME_INPUT_KEY, RenameMeta,
+    AppState, ConflictPrompt, NEW_FOLDER_INPUT_KEY, NewFolderMeta, PATH_JUMP_INPUT_KEY,
+    PathJumpMeta, RENAME_INPUT_KEY, RenameMeta,
 };
-use crate::fs::{self, DirEntry, EntryKind};
+use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
 use crate::ops::ConflictResolution;
 use crate::pane::{PaneLoadState, PaneSide, ROW_HEIGHT};
 use crate::preview::{
@@ -21,7 +22,7 @@ use crate::preview::{
 use crate::theme::{self, Palette};
 
 /// Bottom status bar shortcut hint text.
-pub const STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane   [Space] Quick Look   [F2] Rename   [F5] Copy   [F6] Move   [F8 / ⌘⌫] Trash";
+pub const STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane  [Space] Quick Look  [F2] Rename  [F5] Copy  [F6] Move  [F7] New Folder  [F8 / ⌘⌫] Trash";
 
 /// Root view for the zeropane window.
 #[must_use]
@@ -108,6 +109,51 @@ fn top_bar(p: Palette, state: &AppState, hair: f32) -> El {
             )
     };
 
+    let mut trailing = row().key("top-bar-trailing").center_y().gap(8.0);
+    if !state.show_hidden {
+        trailing = trailing.child(
+            el().key("hidden-files-indicator")
+                .role("button")
+                .label("Hidden files off — click or press Shift+Command+Period to show")
+                .focusable(true)
+                .h(22.0)
+                .px(8.0)
+                .center()
+                .radius(5.0)
+                .fill(p.row_selected_inactive)
+                .hover(p.row_hover)
+                .press(p.row_press)
+                .border_sides([hair, hair, hair, hair], p.border)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.toggle_show_hidden(tx);
+                })
+                .child(
+                    text("Hidden Off")
+                        .key("hidden-files-indicator-text")
+                        .font(theme::FONT_META)
+                        .color(p.text_secondary)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+    trailing = trailing.child(
+        el().key("active-pane-badge")
+            .role("status")
+            .label(format!("Active: {pane_badge}"))
+            .h(22.0)
+            .px(8.0)
+            .center()
+            .radius(5.0)
+            .fill(p.row_selected_inactive)
+            .child(
+                text(pane_badge)
+                    .key("active-pane-badge-text")
+                    .font(theme::FONT_META)
+                    .color(p.text_secondary)
+                    .a11y_hidden(),
+            ),
+    );
+
     row()
         .key("top-bar")
         .w_full()
@@ -119,23 +165,7 @@ fn top_bar(p: Palette, state: &AppState, hair: f32) -> El {
         .fill(p.toolbar_bg)
         .border_sides([0.0, 0.0, hair, 0.0], p.border)
         .child(left_content)
-        .child(
-            el().key("active-pane-badge")
-                .role("status")
-                .label(format!("Active: {pane_badge}"))
-                .h(22.0)
-                .px(8.0)
-                .center()
-                .radius(5.0)
-                .fill(p.row_selected_inactive)
-                .child(
-                    text(pane_badge)
-                        .key("active-pane-badge-text")
-                        .font(theme::FONT_META)
-                        .color(p.text_secondary)
-                        .a11y_hidden(),
-                ),
-        )
+        .child(trailing)
 }
 
 fn top_bar_path_jump(p: Palette, state: &AppState, jump: &PathJumpMeta) -> El {
@@ -733,7 +763,8 @@ fn pane_header(
 /// Separated from `pane_shell` so Change 2 (`quick-look-preview`) can swap the opposite pane
 /// body into a Quick Look preview without disturbing pane chrome or retained directory state.
 fn pane_body(p: Palette, state: &AppState, side: PaneSide, is_active: bool, hair: f32) -> El {
-    col()
+    let sort = state.pane(side).sort;
+    let mut body = col()
         .key(match side {
             PaneSide::Left => "pane-left-body",
             PaneSide::Right => "pane-right-body",
@@ -741,11 +772,151 @@ fn pane_body(p: Palette, state: &AppState, side: PaneSide, is_active: bool, hair
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(column_headers(p, side, hair))
-        .child(pane_content(p, state, side, is_active))
+        .child(column_headers(p, side, sort, hair));
+
+    if let Some(meta) = state.new_folder.as_ref().filter(|nf| nf.side == side) {
+        body = body.child(new_folder_bar(p, state, meta, hair));
+    }
+
+    body.child(pane_content(p, state, side, is_active))
 }
 
-fn column_headers(p: Palette, side: PaneSide, hair: f32) -> El {
+fn column_headers(p: Palette, side: PaneSide, sort: SortSpec, hair: f32) -> El {
+    let (name_key, size_key, date_key) = match side {
+        PaneSide::Left => (
+            "pane-left-col-name",
+            "pane-left-col-size",
+            "pane-left-col-date",
+        ),
+        PaneSide::Right => (
+            "pane-right-col-name",
+            "pane-right-col-size",
+            "pane-right-col-date",
+        ),
+    };
+
+    let name_active = sort.column == SortColumn::Name;
+    let size_active = sort.column == SortColumn::Size;
+    let date_active = sort.column == SortColumn::Modified;
+    let arrow = sort.direction.indicator();
+
+    let mut name_col = row()
+        .key(name_key)
+        .role("button")
+        .label("Sort by Name")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(22.0)
+        .px(4.0)
+        .center_y()
+        .justify_between()
+        .radius(4.0)
+        .hover(p.row_hover)
+        .press(p.row_press)
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            s.toggle_sort_column(side, SortColumn::Name, tx);
+        })
+        .child(
+            text("Name")
+                .font(theme::FONT_HEADER)
+                .color(if name_active {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })
+                .a11y_hidden(),
+        );
+    if name_active {
+        name_col = name_col.child(
+            text(arrow)
+                .key(match side {
+                    PaneSide::Left => "pane-left-sort-indicator",
+                    PaneSide::Right => "pane-right-sort-indicator",
+                })
+                .font(theme::FONT_META)
+                .color(p.text_muted)
+                .a11y_hidden(),
+        );
+    }
+
+    let mut size_col = row()
+        .key(size_key)
+        .role("button")
+        .label("Sort by Size")
+        .w(theme::SIZE_COL_WIDTH)
+        .h(22.0)
+        .px(4.0)
+        .center_y()
+        .justify_end()
+        .gap(4.0)
+        .radius(4.0)
+        .hover(p.row_hover)
+        .press(p.row_press)
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            s.toggle_sort_column(side, SortColumn::Size, tx);
+        })
+        .child(
+            text("Size")
+                .font(theme::FONT_HEADER)
+                .color(if size_active {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })
+                .a11y_hidden(),
+        );
+    if size_active {
+        size_col = size_col.child(
+            text(arrow)
+                .key(match side {
+                    PaneSide::Left => "pane-left-sort-indicator",
+                    PaneSide::Right => "pane-right-sort-indicator",
+                })
+                .font(theme::FONT_META)
+                .color(p.text_muted)
+                .a11y_hidden(),
+        );
+    }
+
+    let mut date_col = row()
+        .key(date_key)
+        .role("button")
+        .label("Sort by Date Modified")
+        .w(theme::DATE_COL_WIDTH)
+        .h(22.0)
+        .px(4.0)
+        .center_y()
+        .justify_end()
+        .gap(4.0)
+        .radius(4.0)
+        .hover(p.row_hover)
+        .press(p.row_press)
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            s.toggle_sort_column(side, SortColumn::Modified, tx);
+        })
+        .child(
+            text("Date Modified")
+                .font(theme::FONT_HEADER)
+                .color(if date_active {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })
+                .a11y_hidden(),
+        );
+    if date_active {
+        date_col = date_col.child(
+            text(arrow)
+                .key(match side {
+                    PaneSide::Left => "pane-left-sort-indicator",
+                    PaneSide::Right => "pane-right-sort-indicator",
+                })
+                .font(theme::FONT_META)
+                .color(p.text_muted)
+                .a11y_hidden(),
+        );
+    }
+
     row()
         .key(match side {
             PaneSide::Left => "pane-left-columns",
@@ -753,56 +924,87 @@ fn column_headers(p: Palette, side: PaneSide, hair: f32) -> El {
         })
         .w_full()
         .h(theme::COLUMN_HEADER_HEIGHT)
-        .px(18.0)
+        .px(14.0)
         .center_y()
         .gap(8.0)
         .fill(p.pane_bg)
         .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
-        .on_press(move |s: &mut AppState| s.set_active_pane(side))
+        .child(name_col)
+        .child(size_col)
+        .child(date_col)
+}
+
+fn new_folder_bar(p: Palette, state: &AppState, meta: &NewFolderMeta, hair: f32) -> El {
+    let border_color = if meta.error.is_some() {
+        p.error_border
+    } else {
+        p.active_accent
+    };
+
+    let mut input_box = row()
+        .key("new-folder-box")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(24.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(5.0)
+        .fill(p.pane_bg)
+        .border(1.0, border_color)
+        .child(theme::folder_icon(p.icon_folder))
         .child(
-            row()
-                .key("col-name")
+            text_input(&state.new_folder_edit, theme::FONT_BODY)
+                .key(NEW_FOLDER_INPUT_KEY)
+                .label("New folder name")
+                .single_line()
+                .select_all_on_focus(true)
+                .placeholder("New folder name", p.text_muted)
+                .color(p.text_primary)
+                .caret(p.active_accent, p.row_selected_active.alpha(0.45))
                 .grow(1.0)
                 .min_w(0.0)
-                .center_y()
-                .justify_between()
-                .pr(6.0)
-                .child(
-                    text("Name")
-                        .font(theme::FONT_HEADER)
-                        .color(p.text_secondary),
-                )
-                .child(
-                    text("^")
-                        .font(theme::FONT_META)
-                        .color(p.text_muted)
-                        .a11y_hidden(),
-                ),
-        )
-        .child(
-            row()
-                .key("col-size")
-                .w(theme::SIZE_COL_WIDTH)
-                .center_y()
-                .justify_end()
-                .child(
-                    text("Size")
-                        .font(theme::FONT_HEADER)
-                        .color(p.text_secondary),
-                ),
-        )
-        .child(
-            row()
-                .key("col-date")
-                .w(theme::DATE_COL_WIDTH)
-                .center_y()
-                .justify_end()
-                .child(
-                    text("Date Modified")
-                        .font(theme::FONT_HEADER)
-                        .color(p.text_secondary),
-                ),
-        )
+                .on_edit(|s: &mut AppState| &mut s.new_folder_edit)
+                .on_input_change(|s: &mut AppState, _| s.clear_new_folder_error())
+                .on_submit(|s: &mut AppState, tx| {
+                    let _ = s.submit_new_folder(tx);
+                })
+                .on_input_key(|s: &mut AppState, ev, tx| {
+                    if ev.key == Key::Escape {
+                        s.cancel_new_folder(tx);
+                        true
+                    } else {
+                        false
+                    }
+                }),
+        );
+
+    if let Some(err) = &meta.error {
+        input_box = input_box.child(
+            text(err)
+                .key("new-folder-error")
+                .font(theme::FONT_META)
+                .color(p.error_text)
+                .truncate(),
+        );
+    } else {
+        input_box = input_box.child(
+            text("[Return] Create  [Esc] Cancel")
+                .key("new-folder-hints")
+                .font(theme::FONT_META)
+                .color(p.text_muted),
+        );
+    }
+
+    row()
+        .key("new-folder-bar")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .center_y()
+        .fill(p.pane_header_bg)
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .child(input_box)
 }
 
 fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -> El {
@@ -1957,6 +2159,121 @@ mod tests {
         assert!(rt.state.rename.is_none());
         assert!(rt.find(RENAME_INPUT_KEY).is_none());
         assert!(root.join("entry.rs").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn column_header_clicks_hidden_indicator_and_new_folder_bar_work_in_ui() {
+        use crate::fs::SortDirection;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "zeropane-ui-sort-nf-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create root dir");
+        std::fs::write(root.join(".env"), b"SECRET=1").expect("write .env");
+        std::fs::write(root.join("small.txt"), b"a").expect("write small.txt");
+        std::fs::write(root.join("large.bin"), vec![0u8; 2048]).expect("write large.bin");
+
+        let left_entries =
+            fs::read_directory_entries(&root, SystemTime::now()).expect("read left dir");
+        let right_entries =
+            fs::read_directory_entries(&root, SystemTime::now()).expect("read right dir");
+        let left = PaneState::with_entries(root.clone(), left_entries, 1);
+        let right = PaneState::with_entries(root.clone(), right_entries, 1);
+        let mut rt = runtime(AppState::with_panes(
+            left,
+            right,
+            PaneSide::Left,
+            Some(root.clone()),
+        ));
+
+        // Default: dotfiles visible, no hidden indicator, no new-folder bar.
+        assert!(rt.find("hidden-files-indicator").is_none());
+        assert!(rt.find("new-folder-bar").is_none());
+
+        // 1. Clicking Right pane's Size column header activates Right pane and sorts Right by Size descending.
+        assert!(rt.find("pane-right-col-size").is_some());
+        rt.click("pane-right-col-size");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, PaneSide::Right);
+        assert_eq!(
+            rt.state.right.sort,
+            SortSpec::new(SortColumn::Size, SortDirection::Descending)
+        );
+        assert_eq!(rt.state.left.sort, SortSpec::default());
+
+        // Clicking again toggles Right pane to Size ascending.
+        rt.click("pane-right-col-size");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.right.sort,
+            SortSpec::new(SortColumn::Size, SortDirection::Ascending)
+        );
+
+        // 2. Toggle hidden files off -> "Hidden Off" indicator appears and clicking it toggles back on.
+        rt.key(KeyEvent {
+            key: Key::Command('.'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.show_hidden);
+        assert!(rt.find("hidden-files-indicator").is_some());
+        rt.click("hidden-files-indicator");
+        rt.frame(0.0);
+        assert!(rt.state.show_hidden);
+        assert!(rt.find("hidden-files-indicator").is_none());
+
+        // 3. F7 opens inline new-folder bar; typing "docs" + Enter creates folder and closes bar.
+        rt.key(KeyEvent {
+            key: Key::Function(7),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("new-folder-bar").is_some());
+        assert!(rt.find(NEW_FOLDER_INPUT_KEY).is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("docs".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.new_folder_edit.text, "docs");
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("new-folder-bar").is_none());
+        assert!(root.join("docs").is_dir());
+        assert_eq!(
+            rt.state.right.selected_entry().map(|e| e.name.as_str()),
+            Some("docs")
+        );
+
+        // 4. F7 then Escape cancels cleanly.
+        rt.key(KeyEvent {
+            key: Key::Function(7),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("new-folder-bar").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("new-folder-bar").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }
