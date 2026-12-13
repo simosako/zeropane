@@ -5,13 +5,13 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rune::{
-    Cx, El, GrowthSpec, Key, Mods, PointerPress, ScrollPos, ScrollSpec, SurfaceFit, col, el, rich,
-    row, text, text_input,
+    Align, Color, Cx, El, GrowthSpec, Key, Mods, PointerPress, ScrollPos, ScrollSpec, Side,
+    SurfaceFit, col, el, rich, row, text, text_input,
 };
 
 use crate::app::{
-    AppState, ConflictPrompt, NEW_FOLDER_INPUT_KEY, NewFolderMeta, PATH_JUMP_INPUT_KEY,
-    PathJumpMeta, RENAME_INPUT_KEY, RenameMeta,
+    AppState, BookmarksPopoverState, ConflictPrompt, NEW_FOLDER_INPUT_KEY, NewFolderMeta,
+    PATH_JUMP_INPUT_KEY, PathJumpMeta, RENAME_INPUT_KEY, RenameMeta,
 };
 use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
 use crate::ops::ConflictResolution;
@@ -45,7 +45,15 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root.child(conflict_banner(p, state, conflict, hair));
     }
 
-    root.child(status_bar(p, state, hair))
+    root = root.child(status_bar(p, state, hair));
+
+    if let Some(popover) = &state.bookmarks_popover {
+        root = root
+            .child(bookmarks_backdrop())
+            .child(bookmarks_popover_card(p, state, popover, hair));
+    }
+
+    root
 }
 
 fn titlebar(p: Palette, insets: rune::ChromeInsets, hair: f32) -> El {
@@ -110,6 +118,54 @@ fn top_bar(p: Palette, state: &AppState, hair: f32) -> El {
     };
 
     let mut trailing = row().key("top-bar-trailing").center_y().gap(8.0);
+    let popover_open = state.bookmarks_popover.is_some();
+    let active_bookmarked = state.is_active_dir_bookmarked();
+    let trigger_border = if popover_open {
+        p.active_accent
+    } else {
+        p.border
+    };
+    let trigger_fill = if popover_open {
+        p.preview_badge_hover
+    } else {
+        p.row_selected_inactive
+    };
+    let icon_color = if active_bookmarked || popover_open {
+        p.active_accent
+    } else {
+        p.text_secondary
+    };
+    trailing = trailing.child(
+        row()
+            .key("bookmarks-trigger")
+            .role("button")
+            .label("Bookmarks (Command+B)")
+            .focusable(true)
+            .h(22.0)
+            .px(8.0)
+            .gap(5.0)
+            .center_y()
+            .radius(5.0)
+            .fill(trigger_fill)
+            .hover(p.row_hover)
+            .press(p.row_press)
+            .border_sides([hair, hair, hair, hair], trigger_border)
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                let _ = s.toggle_bookmarks_popover(tx);
+            })
+            .child(theme::bookmark_icon(icon_color, active_bookmarked))
+            .child(
+                text("Bookmarks")
+                    .key("bookmarks-trigger-text")
+                    .font(theme::FONT_META)
+                    .color(if popover_open {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .a11y_hidden(),
+            ),
+    );
     if !state.show_hidden {
         trailing = trailing.child(
             el().key("hidden-files-indicator")
@@ -166,6 +222,411 @@ fn top_bar(p: Palette, state: &AppState, hair: f32) -> El {
         .border_sides([0.0, 0.0, hair, 0.0], p.border)
         .child(left_content)
         .child(trailing)
+}
+
+fn bookmarks_backdrop() -> El {
+    el().key("bookmarks-backdrop")
+        .w_full()
+        .h_full()
+        .anchored_backdrop("bookmarks-trigger")
+        .on_press(|s: &mut AppState| {
+            let _ = s.close_bookmarks_popover();
+        })
+}
+
+fn bookmarks_popover_card(
+    p: Palette,
+    state: &AppState,
+    popover: &BookmarksPopoverState,
+    hair: f32,
+) -> El {
+    let pane_target = match state.active {
+        PaneSide::Left => "Left Pane",
+        PaneSide::Right => "Right Pane",
+    };
+
+    let header = row()
+        .key("bookmarks-popover-header")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .center_y()
+        .justify_between()
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("Bookmarks")
+                        .font(theme::FONT_TITLE)
+                        .color(p.text_primary),
+                )
+                .child(text(pane_target).font(theme::FONT_META).color(p.text_muted)),
+        )
+        .child(
+            text("1–9 Jump  [Esc]")
+                .font(theme::FONT_META)
+                .color(p.text_muted),
+        );
+
+    let qa_height = if popover.quick_access.is_empty() {
+        0.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        {
+            24.0 + (popover.quick_access.len() as f32) * 30.0
+        }
+    };
+    let bm_height = if state.bookmarks.is_empty() {
+        34.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        {
+            (state.bookmarks.len() as f32) * 36.0
+        }
+    };
+    let list_height = (qa_height + 36.0 + bm_height + 16.0).min(360.0);
+
+    let mut list = col()
+        .key("bookmarks-popover-scroll")
+        .w_full()
+        .h(list_height)
+        .shrink()
+        .min_h(0.0)
+        .py(6.0)
+        .gap(2.0)
+        .scroll(ScrollSpec::default());
+
+    if !popover.quick_access.is_empty() {
+        list = list.child(popover_section_label(p, "QUICK ACCESS"));
+        for (idx, item) in popover.quick_access.iter().enumerate() {
+            let is_selected = popover.selected == idx;
+            let digit_badge = (idx < 9).then(|| (idx + 1).to_string());
+            let row_bg = if is_selected {
+                p.row_selected_active
+            } else {
+                Color::TRANSPARENT
+            };
+            let title_color = if is_selected {
+                p.text_on_accent
+            } else {
+                p.text_primary
+            };
+            let meta_color = if is_selected {
+                p.text_on_accent.alpha(0.85)
+            } else {
+                p.text_muted
+            };
+            let icon_color = if is_selected {
+                p.text_on_accent
+            } else {
+                p.icon_folder
+            };
+
+            let mut item_row = row()
+                .key(format!("bookmarks-qa-{idx}"))
+                .role("button")
+                .label(format!("Go to {}", item.kind.label()))
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .radius(5.0)
+                .fill(row_bg)
+                .hover(if is_selected {
+                    p.row_selected_active
+                } else {
+                    p.row_hover
+                })
+                .press(p.row_press)
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    let _ = s.activate_popover_index(idx, tx);
+                })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(8.0)
+                        .child(theme::folder_icon(icon_color))
+                        .child(
+                            text(item.kind.label())
+                                .font(theme::FONT_BODY)
+                                .color(title_color)
+                                .truncate(),
+                        ),
+                );
+
+            let mut badges = row().center_y().gap(6.0);
+            if let Some(shortcut) = item.kind.shortcut_hint() {
+                badges = badges.child(
+                    text(shortcut)
+                        .font(theme::FONT_META)
+                        .color(meta_color)
+                        .a11y_hidden(),
+                );
+            }
+            if let Some(digit) = digit_badge {
+                badges = badges.child(popover_digit_badge(p, &digit, is_selected));
+            }
+            item_row = item_row.child(badges);
+
+            list = list.child(el().w_full().px(6.0).child(item_row));
+        }
+    }
+
+    list = list
+        .child(
+            el().w_full()
+                .px(12.0)
+                .py(4.0)
+                .child(el().w_full().h(hair).fill(p.border_subtle))
+                .a11y_hidden(),
+        )
+        .child(popover_section_label(p, "BOOKMARKS"));
+
+    if state.bookmarks.is_empty() {
+        list = list.child(
+            row()
+                .key("bookmarks-empty")
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .child(
+                    text("No bookmarks yet — press ⌘D to add current folder")
+                        .font(theme::FONT_META)
+                        .color(p.text_muted),
+                ),
+        );
+    } else {
+        let qa_len = popover.quick_access.len();
+        for (bm_idx, path) in state.bookmarks.iter().enumerate() {
+            let combined_idx = qa_len + bm_idx;
+            let is_selected = popover.selected == combined_idx;
+            let digit_badge = (combined_idx < 9).then(|| (combined_idx + 1).to_string());
+            let title = fs::dir_title(path);
+            let sub_path = fs::abbreviate_home(path, state.home_dir.as_deref());
+
+            let row_bg = if is_selected {
+                p.row_selected_active
+            } else {
+                Color::TRANSPARENT
+            };
+            let title_color = if is_selected {
+                p.text_on_accent
+            } else {
+                p.text_primary
+            };
+            let sub_color = if is_selected {
+                p.text_on_accent.alpha(0.78)
+            } else {
+                p.text_muted
+            };
+            let icon_color = if is_selected {
+                p.text_on_accent
+            } else {
+                p.active_accent
+            };
+
+            let mut jump_btn = row()
+                .key(format!("bookmarks-jump-{bm_idx}"))
+                .role("button")
+                .label(format!("Open bookmark {title}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h(34.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .radius(5.0)
+                .hover(if is_selected {
+                    p.row_selected_active
+                } else {
+                    p.row_hover
+                })
+                .press(p.row_press)
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    let _ = s.activate_popover_index(combined_idx, tx);
+                })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(8.0)
+                        .child(theme::bookmark_icon(icon_color, true))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(
+                                    text(title)
+                                        .font(theme::FONT_LABEL)
+                                        .color(title_color)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(sub_path)
+                                        .font(theme::FONT_META)
+                                        .color(sub_color)
+                                        .truncate(),
+                                ),
+                        ),
+                );
+            if let Some(digit) = digit_badge {
+                jump_btn = jump_btn.child(popover_digit_badge(p, &digit, is_selected));
+            }
+
+            let remove_btn = el()
+                .key(format!("bookmarks-remove-{bm_idx}"))
+                .role("button")
+                .label(format!("Remove bookmark {}", fs::dir_title(path)))
+                .w(22.0)
+                .h(22.0)
+                .center()
+                .radius(4.0)
+                .hover(if is_selected {
+                    p.text_on_accent.alpha(0.18)
+                } else {
+                    p.row_hover
+                })
+                .press(p.row_press)
+                .on_press(move |s: &mut AppState| {
+                    let _ = s.remove_bookmark_at(bm_idx);
+                })
+                .child(
+                    text("×")
+                        .font(theme::FONT_LABEL)
+                        .color(if is_selected {
+                            p.text_on_accent
+                        } else {
+                            p.text_muted
+                        })
+                        .a11y_hidden(),
+                );
+
+            let outer_row = row()
+                .key(format!("bookmarks-item-{bm_idx}"))
+                .w_full()
+                .px(2.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .fill(row_bg)
+                .child(jump_btn)
+                .child(remove_btn);
+
+            list = list.child(el().w_full().px(6.0).child(outer_row));
+        }
+    }
+
+    let is_bookmarked = state.is_active_dir_bookmarked();
+    let toggle_label = if is_bookmarked {
+        "Remove Current Folder Bookmark"
+    } else {
+        "Bookmark Current Folder"
+    };
+    let footer = el()
+        .key("bookmarks-popover-footer")
+        .w_full()
+        .px(6.0)
+        .py(6.0)
+        .border_sides([hair, 0.0, 0.0, 0.0], p.border_subtle)
+        .child(
+            row()
+                .key("bookmarks-toggle-current")
+                .role("button")
+                .label(toggle_label)
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .center_y()
+                .justify_between()
+                .radius(5.0)
+                .fill(p.pane_bg)
+                .hover(p.row_hover)
+                .press(p.row_press)
+                .border_sides([hair, hair, hair, hair], p.border_subtle)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    let _ = s.toggle_bookmark_active(tx);
+                })
+                .child(
+                    row()
+                        .center_y()
+                        .gap(6.0)
+                        .child(theme::bookmark_icon(p.active_accent, is_bookmarked))
+                        .child(
+                            text(toggle_label)
+                                .font(theme::FONT_META)
+                                .color(p.text_primary),
+                        ),
+                )
+                .child(
+                    text("⌘D")
+                        .font(theme::FONT_META)
+                        .color(p.text_muted)
+                        .a11y_hidden(),
+                ),
+        );
+
+    col()
+        .key("bookmarks-popover")
+        .role("dialog")
+        .label("Bookmarks")
+        .w(340.0)
+        .max_h(440.0)
+        .radius(8.0)
+        .fill(p.toolbar_bg)
+        .border(1.0, p.border)
+        .shadow(12.0, 28.0, Color::srgb(0x000000).alpha(0.45))
+        .anchored_fit("bookmarks-trigger", Side::Bottom, Align::End, 6.0)
+        .child(header)
+        .child(list)
+        .child(footer)
+}
+
+fn popover_section_label(p: Palette, label: &'static str) -> El {
+    row().w_full().px(14.0).pt(4.0).pb(2.0).child(
+        text(label)
+            .font(theme::FONT_HEADER)
+            .color(p.text_muted)
+            .a11y_hidden(),
+    )
+}
+
+fn popover_digit_badge(p: Palette, digit: &str, is_selected: bool) -> El {
+    el().w(18.0)
+        .h(18.0)
+        .center()
+        .radius(4.0)
+        .fill(if is_selected {
+            p.text_on_accent.alpha(0.20)
+        } else {
+            p.pane_bg
+        })
+        .border(
+            1.0,
+            if is_selected {
+                p.text_on_accent.alpha(0.35)
+            } else {
+                p.border_subtle
+            },
+        )
+        .child(
+            text(digit)
+                .font(theme::FONT_META)
+                .color(if is_selected {
+                    p.text_on_accent
+                } else {
+                    p.text_muted
+                })
+                .a11y_hidden(),
+        )
 }
 
 fn top_bar_path_jump(p: Palette, state: &AppState, jump: &PathJumpMeta) -> El {
@@ -2912,5 +3373,80 @@ mod tests {
         );
         assert!(!rt.state.left.has_active_filter());
         assert!(rt.find("pane-left-filter-bar").is_none());
+    }
+
+    #[test]
+    fn bookmarks_popover_trigger_backdrop_jump_remove_and_keyboard_interactions() {
+        use crate::app::{QuickAccessItem, QuickAccessKind};
+
+        let mut state = sample_state();
+        state.bookmarks = vec![
+            PathBuf::from("/Users/sim/Projects/zeropane"),
+            PathBuf::from("/Users/sim/Documents"),
+        ];
+        let mut rt = runtime(state);
+
+        // Popover starts closed; top-bar trigger is visible.
+        assert!(rt.find("bookmarks-trigger").is_some());
+        assert!(rt.find("bookmarks-popover").is_none());
+
+        // Clicking top-bar trigger opens the anchored popover and backdrop.
+        rt.click("bookmarks-trigger");
+        rt.frame(0.0);
+        assert!(rt.state.bookmarks_popover.is_some());
+        assert!(rt.find("bookmarks-popover").is_some());
+        assert!(rt.find("bookmarks-backdrop").is_some());
+        assert!(rt.find("bookmarks-toggle-current").is_some());
+
+        // Clicking outside on backdrop dismisses the popover cleanly.
+        rt.pointer_down(120.0, 400.0);
+        rt.pointer_up(120.0, 400.0);
+        rt.frame(0.0);
+        assert!(rt.state.bookmarks_popover.is_none());
+        assert!(rt.find("bookmarks-popover").is_none());
+
+        // Seed deterministic Quick Access + 2 bookmarks and open popover.
+        rt.update(|s, _| {
+            s.open_bookmarks_popover_with_items(vec![
+                QuickAccessItem {
+                    kind: QuickAccessKind::Home,
+                    path: PathBuf::from("/Users/sim"),
+                },
+                QuickAccessItem {
+                    kind: QuickAccessKind::Applications,
+                    path: PathBuf::from("/Applications"),
+                },
+            ]);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("bookmarks-qa-0").is_some());
+        assert!(rt.find("bookmarks-jump-0").is_some());
+        assert!(rt.find("bookmarks-remove-0").is_some());
+
+        // Clicking remove (×) on bookmark 0 removes it WITHOUT navigating Left pane away.
+        let before_cwd = rt.state.left.cwd.clone();
+        rt.click("bookmarks-remove-0");
+        rt.frame(0.0);
+        assert_eq!(rt.state.left.cwd, before_cwd);
+        assert_eq!(
+            rt.state.bookmarks,
+            vec![PathBuf::from("/Users/sim/Documents")]
+        );
+        assert!(rt.state.bookmarks_popover.is_some());
+
+        // Clicking remaining bookmark jumps Left pane and closes popover.
+        rt.click("bookmarks-jump-0");
+        rt.frame(0.0);
+        assert!(rt.state.bookmarks_popover.is_none());
+        assert_eq!(rt.state.left.cwd, PathBuf::from("/Users/sim/Documents"));
+
+        // Re-open and click footer toggle button to bookmark current folder (`/Users/sim/Documents` is already
+        // bookmarked -> removes it -> shows empty hint).
+        rt.click("bookmarks-trigger");
+        rt.frame(0.0);
+        rt.click("bookmarks-toggle-current");
+        rt.frame(0.0);
+        assert!(rt.state.bookmarks.is_empty());
+        assert!(rt.find("bookmarks-empty").is_some());
     }
 }

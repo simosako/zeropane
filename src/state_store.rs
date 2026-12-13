@@ -1,0 +1,425 @@
+//! Lightweight, zero-dependency atomic persistence for bookmarks and session preferences.
+//!
+//! Stores a human-readable line-oriented `version=1` file at
+//! `~/Library/Application Support/zeropane/state.conf`. All writes go to a unique sibling
+//! temporary file before atomically replacing the target via `std::fs::rename`.
+
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::fs::{SortColumn, SortDirection, SortSpec};
+
+/// Maximum number of user bookmarks persisted and managed in memory.
+pub const MAX_BOOKMARKS: usize = 64;
+
+/// Minimum clamped logical window size restored from persisted state.
+pub const MIN_WINDOW_SIZE: (u32, u32) = (640, 420);
+
+/// Maximum clamped logical window size restored from persisted state.
+pub const MAX_WINDOW_SIZE: (u32, u32) = (4096, 2560);
+
+const FORMAT_VERSION: u32 = 1;
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Lightweight persistent workspace state saved across launches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedState {
+    pub show_hidden: bool,
+    pub left_dir: Option<PathBuf>,
+    pub right_dir: Option<PathBuf>,
+    pub left_sort: SortSpec,
+    pub right_sort: SortSpec,
+    pub window_size: Option<(u32, u32)>,
+    pub bookmarks: Vec<PathBuf>,
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            show_hidden: true,
+            left_dir: None,
+            right_dir: None,
+            left_sort: SortSpec::default(),
+            right_sort: SortSpec::default(),
+            window_size: None,
+            bookmarks: Vec::new(),
+        }
+    }
+}
+
+/// Returns the default macOS Application Support path for zeropane's state file.
+#[must_use]
+pub fn default_state_path(home_dir: Option<&Path>) -> Option<PathBuf> {
+    home_dir.map(|home| {
+        home.join("Library")
+            .join("Application Support")
+            .join("zeropane")
+            .join("state.conf")
+    })
+}
+
+/// Clamps a logical window size to sane desktop bounds.
+#[must_use]
+pub fn clamp_window_size(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.clamp(MIN_WINDOW_SIZE.0, MAX_WINDOW_SIZE.0),
+        height.clamp(MIN_WINDOW_SIZE.1, MAX_WINDOW_SIZE.1),
+    )
+}
+
+/// Loads persisted state from `path`, falling back cleanly to defaults when missing or unreadable.
+#[must_use]
+pub fn load_from_path(path: &Path) -> PersistedState {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return PersistedState::default();
+    };
+    parse_state(&contents)
+}
+
+/// Serializes and writes `state` atomically to `path` via a unique sibling temp file and rename.
+pub fn save_to_path(path: &Path, state: &PersistedState) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "state path has no parent"))?;
+    fs::create_dir_all(parent)?;
+
+    let serialized = serialize_state(state);
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.conf");
+    let temp_path = parent.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_result = (|| -> io::Result<()> {
+        let mut file = File::create(&temp_path)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+/// Serializes `state` into zeropane's human-readable line-oriented `version=1` format.
+#[must_use]
+pub fn serialize_state(state: &PersistedState) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str("# zeropane state v1\n");
+    let _ = writeln!(out, "version={FORMAT_VERSION}");
+    let _ = writeln!(out, "show_hidden={}", state.show_hidden);
+    if let Some((w, h)) = state.window_size {
+        let (cw, ch) = clamp_window_size(w, h);
+        let _ = writeln!(out, "window_size={cw}x{ch}");
+    }
+    if let Some(dir) = &state.left_dir
+        && let Some(raw) = dir.to_str()
+    {
+        let _ = writeln!(out, "left_dir={}", escape_value(raw));
+    }
+    if let Some(dir) = &state.right_dir
+        && let Some(raw) = dir.to_str()
+    {
+        let _ = writeln!(out, "right_dir={}", escape_value(raw));
+    }
+    let _ = writeln!(out, "left_sort={}", format_sort(state.left_sort));
+    let _ = writeln!(out, "right_sort={}", format_sort(state.right_sort));
+
+    let mut written = 0usize;
+    for bookmark in &state.bookmarks {
+        if written >= MAX_BOOKMARKS {
+            break;
+        }
+        if let Some(raw) = bookmark.to_str()
+            && !raw.is_empty()
+        {
+            let _ = writeln!(out, "bookmark={}", escape_value(raw));
+            written += 1;
+        }
+    }
+
+    out
+}
+
+/// Parses `contents` into a `PersistedState`, skipping unknown keys and malformed lines safely.
+#[must_use]
+pub fn parse_state(contents: &str) -> PersistedState {
+    let mut state = PersistedState::default();
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+
+        match key {
+            "version" => {
+                // Keep parsing forward-compatibly even if future versions add extra keys.
+                let _ = value.parse::<u32>();
+            }
+            "show_hidden" => match value {
+                "true" => state.show_hidden = true,
+                "false" => state.show_hidden = false,
+                _ => {}
+            },
+            "window_size" => {
+                if let Some((w, h)) = parse_window_size(value) {
+                    state.window_size = Some(clamp_window_size(w, h));
+                }
+            }
+            "left_dir" => {
+                if let Some(path) = parse_non_empty_path(value) {
+                    state.left_dir = Some(path);
+                }
+            }
+            "right_dir" => {
+                if let Some(path) = parse_non_empty_path(value) {
+                    state.right_dir = Some(path);
+                }
+            }
+            "left_sort" => {
+                if let Some(sort) = parse_sort(value) {
+                    state.left_sort = sort;
+                }
+            }
+            "right_sort" => {
+                if let Some(sort) = parse_sort(value) {
+                    state.right_sort = sort;
+                }
+            }
+            "bookmark" => {
+                if state.bookmarks.len() < MAX_BOOKMARKS
+                    && let Some(path) = parse_non_empty_path(value)
+                    && !state.bookmarks.iter().any(|existing| existing == &path)
+                {
+                    state.bookmarks.push(path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    state
+}
+
+fn format_sort(spec: SortSpec) -> &'static str {
+    match (spec.column, spec.direction) {
+        (SortColumn::Name, SortDirection::Ascending) => "name:asc",
+        (SortColumn::Name, SortDirection::Descending) => "name:desc",
+        (SortColumn::Size, SortDirection::Ascending) => "size:asc",
+        (SortColumn::Size, SortDirection::Descending) => "size:desc",
+        (SortColumn::Modified, SortDirection::Ascending) => "modified:asc",
+        (SortColumn::Modified, SortDirection::Descending) => "modified:desc",
+    }
+}
+
+fn parse_sort(raw: &str) -> Option<SortSpec> {
+    match raw {
+        "name:asc" => Some(SortSpec::new(SortColumn::Name, SortDirection::Ascending)),
+        "name:desc" => Some(SortSpec::new(SortColumn::Name, SortDirection::Descending)),
+        "size:asc" => Some(SortSpec::new(SortColumn::Size, SortDirection::Ascending)),
+        "size:desc" => Some(SortSpec::new(SortColumn::Size, SortDirection::Descending)),
+        "modified:asc" => Some(SortSpec::new(
+            SortColumn::Modified,
+            SortDirection::Ascending,
+        )),
+        "modified:desc" => Some(SortSpec::new(
+            SortColumn::Modified,
+            SortDirection::Descending,
+        )),
+        _ => None,
+    }
+}
+
+fn parse_window_size(raw: &str) -> Option<(u32, u32)> {
+    let (w_str, h_str) = raw.split_once('x')?;
+    let w = w_str.trim().parse::<u32>().ok()?;
+    let h = h_str.trim().parse::<u32>().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn parse_non_empty_path(raw: &str) -> Option<PathBuf> {
+    let unescaped = unescape_value(raw)?;
+    if unescaped.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(unescaped))
+}
+
+fn escape_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_value(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_state_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!(
+            "zeropane-state-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn default_state_path_uses_macos_application_support() {
+        assert_eq!(
+            default_state_path(Some(Path::new("/Users/sim"))),
+            Some(PathBuf::from(
+                "/Users/sim/Library/Application Support/zeropane/state.conf"
+            ))
+        );
+        assert_eq!(default_state_path(None), None);
+    }
+
+    #[test]
+    fn round_trip_preserves_unicode_special_chars_sort_and_bookmarks() {
+        let original = PersistedState {
+            show_hidden: false,
+            left_dir: Some(PathBuf::from("/Users/sim/ドキュメント/Work Space")),
+            right_dir: Some(PathBuf::from("/Users/sim/dir\\with\\slash\nline")),
+            left_sort: SortSpec::new(SortColumn::Modified, SortDirection::Descending),
+            right_sort: SortSpec::new(SortColumn::Size, SortDirection::Ascending),
+            window_size: Some((1440, 900)),
+            bookmarks: vec![
+                PathBuf::from("/Users/sim/Projects/zeropane"),
+                PathBuf::from("/Users/sim/日本語 フォルダ"),
+            ],
+        };
+
+        let serialized = serialize_state(&original);
+        let parsed = parse_state(&serialized);
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn parse_state_dedups_caps_clamps_and_recovers_from_corrupt_lines() {
+        let mut raw = String::from(
+            "\
+# comment line
+not_a_key_value_line
+version=99
+unknown_key=ignore_me
+show_hidden=invalid_bool
+show_hidden=false
+window_size=100x99999
+left_dir=/Users/sim/Projects
+right_dir=
+left_sort=bad:sort
+right_sort=size:desc
+bookmark=/Users/sim/A
+bookmark=/Users/sim/A
+bookmark=/Users/sim/B
+",
+        );
+        for i in 0..80 {
+            let _ = writeln!(raw, "bookmark=/Users/sim/extra-{i}");
+        }
+
+        let parsed = parse_state(&raw);
+        assert!(!parsed.show_hidden);
+        assert_eq!(parsed.window_size, Some((640, 2560)));
+        assert_eq!(parsed.left_dir, Some(PathBuf::from("/Users/sim/Projects")));
+        assert_eq!(parsed.right_dir, None);
+        assert_eq!(parsed.left_sort, SortSpec::default());
+        assert_eq!(
+            parsed.right_sort,
+            SortSpec::new(SortColumn::Size, SortDirection::Descending)
+        );
+        assert_eq!(parsed.bookmarks.len(), MAX_BOOKMARKS);
+        assert_eq!(parsed.bookmarks[0], PathBuf::from("/Users/sim/A"));
+        assert_eq!(parsed.bookmarks[1], PathBuf::from("/Users/sim/B"));
+    }
+
+    #[test]
+    fn atomic_save_and_load_round_trip_and_leaves_no_temp_files() {
+        let dir = temp_state_dir("atomic");
+        let path = dir.join("nested").join("state.conf");
+
+        // Missing file loads defaults cleanly.
+        assert_eq!(load_from_path(&path), PersistedState::default());
+
+        let first = PersistedState {
+            show_hidden: false,
+            left_dir: Some(PathBuf::from("/tmp")),
+            right_dir: Some(PathBuf::from("/Applications")),
+            left_sort: SortSpec::new(SortColumn::Name, SortDirection::Descending),
+            right_sort: SortSpec::new(SortColumn::Modified, SortDirection::Descending),
+            window_size: Some((1360, 820)),
+            bookmarks: vec![PathBuf::from("/Users/sim/Projects")],
+        };
+        save_to_path(&path, &first).expect("save first state");
+        assert_eq!(load_from_path(&path), first);
+
+        // Second atomic overwrite replaces cleanly without leaving `.tmp.` files behind.
+        let mut second = first;
+        second.show_hidden = true;
+        second.bookmarks.push(PathBuf::from("/Volumes"));
+        save_to_path(&path, &second).expect("save second state");
+        assert_eq!(load_from_path(&path), second);
+
+        let entries: Vec<String> = fs::read_dir(path.parent().expect("parent"))
+            .expect("read parent")
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(entries, vec!["state.conf"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
     AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, PointerPress,
-    PopupItem, PopupMenu, Shortcut, TextEdit, Tx, Waker,
+    PopupItem, PopupMenu, Shortcut, TextEdit, Tx, Waker, WindowGeometry,
 };
 
 use crate::fs::{self, DirEntry, EntryKind, JumpTarget, SortColumn, SortDirection, SortSpec};
@@ -17,6 +17,7 @@ use crate::preview::{
     self, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus, PreviewContent, PreviewOutcome,
     PreviewPayload, PreviewState,
 };
+use crate::state_store::{self, MAX_BOOKMARKS, PersistedState};
 
 /// Maximum interval between two clicks on the same row to treat them as a double-click.
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
@@ -203,6 +204,88 @@ impl ConflictPrompt {
     }
 }
 
+/// Built-in macOS Quick Access locations exposed in the Bookmarks popover and `Go` menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuickAccessKind {
+    Home,
+    Desktop,
+    Documents,
+    Downloads,
+    Applications,
+    Volumes,
+}
+
+impl QuickAccessKind {
+    /// Display order inside the Bookmarks popover Quick Access section.
+    pub const ALL: [Self; 6] = [
+        Self::Home,
+        Self::Desktop,
+        Self::Documents,
+        Self::Downloads,
+        Self::Applications,
+        Self::Volumes,
+    ];
+
+    /// Human-readable label shown in the popover and menus.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Desktop => "Desktop",
+            Self::Documents => "Documents",
+            Self::Downloads => "Downloads",
+            Self::Applications => "Applications",
+            Self::Volumes => "Volumes",
+        }
+    }
+
+    /// Standard macOS Finder shortcut badge shown beside Quick Access entries.
+    #[must_use]
+    pub const fn shortcut_hint(self) -> Option<&'static str> {
+        match self {
+            Self::Home => Some("⇧⌘H"),
+            Self::Desktop => Some("⇧⌘D"),
+            Self::Documents => Some("⇧⌘O"),
+            Self::Downloads => Some("⌥⌘L"),
+            Self::Applications => Some("⇧⌘A"),
+            Self::Volumes => None,
+        }
+    }
+
+    /// Resolves this location's filesystem path on macOS.
+    #[must_use]
+    pub fn resolve_path(self, home_dir: Option<&Path>) -> Option<PathBuf> {
+        match self {
+            Self::Home => Some(
+                home_dir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("/")),
+            ),
+            Self::Desktop => home_dir.map(|h| h.join("Desktop")),
+            Self::Documents => home_dir.map(|h| h.join("Documents")),
+            Self::Downloads => home_dir.map(|h| h.join("Downloads")),
+            Self::Applications => Some(PathBuf::from("/Applications")),
+            Self::Volumes => Some(PathBuf::from("/Volumes")),
+        }
+    }
+}
+
+/// Resolved Quick Access entry displayed inside the Bookmarks popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickAccessItem {
+    pub kind: QuickAccessKind,
+    pub path: PathBuf,
+}
+
+/// Active state for the on-demand Bookmarks popover (`⌘B`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookmarksPopoverState {
+    /// Highlighted row index across `quick_access` followed by `AppState::bookmarks`.
+    pub selected: usize,
+    /// Snapshot of available macOS Quick Access items when the popover opened.
+    pub quick_access: Vec<QuickAccessItem>,
+}
+
 /// Root state for the zeropane window.
 pub struct AppState {
     pub left: PaneState,
@@ -213,6 +296,15 @@ pub struct AppState {
     pub home_dir: Option<PathBuf>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub status_notice: Option<String>,
+    /// User-saved bookmarked directories (ordered, deduplicated, capped at `MAX_BOOKMARKS`).
+    pub bookmarks: Vec<PathBuf>,
+    /// Active Bookmarks popover state (when open via `⌘B` or top-bar button).
+    pub bookmarks_popover: Option<BookmarksPopoverState>,
+    /// Last non-maximized/non-fullscreen logical window size reported by `App::on_window_geometry`.
+    pub window_size: Option<(u32, u32)>,
+    /// Optional path to persist lightweight session state (`None` in headless scenes/tests).
+    pub persistence_path: Option<PathBuf>,
+    last_saved_state: Option<PersistedState>,
     /// Active opposite-pane Quick Look preview (if open). Shadowed `PaneState` stays intact.
     pub preview: Option<PreviewState>,
     /// Currently running background file operation (if any).
@@ -250,14 +342,58 @@ impl AppState {
         home_dir: Option<PathBuf>,
         app_handle: Option<AppHandle<AppState>>,
     ) -> Self {
+        Self::from_persisted(
+            start_dir,
+            home_dir,
+            app_handle,
+            PersistedState::default(),
+            None,
+        )
+    }
+
+    /// Creates an application state initialized from `persisted` state with graceful fallback to
+    /// `default_dir` whenever a saved pane directory no longer exists on disk.
+    #[must_use]
+    pub fn from_persisted(
+        default_dir: PathBuf,
+        home_dir: Option<PathBuf>,
+        app_handle: Option<AppHandle<AppState>>,
+        persisted: PersistedState,
+        persistence_path: Option<PathBuf>,
+    ) -> Self {
+        let left_dir = persisted
+            .left_dir
+            .as_ref()
+            .filter(|dir| dir.is_dir())
+            .cloned()
+            .unwrap_or_else(|| default_dir.clone());
+        let right_dir = persisted
+            .right_dir
+            .as_ref()
+            .filter(|dir| dir.is_dir())
+            .cloned()
+            .unwrap_or(default_dir);
+
+        let mut left = PaneState::new(left_dir);
+        left.sort = persisted.left_sort;
+        let mut right = PaneState::new(right_dir);
+        right.sort = persisted.right_sort;
+
+        let last_saved_state = persistence_path.as_ref().map(|_| persisted.clone());
+
         Self {
-            left: PaneState::new(start_dir.clone()),
-            right: PaneState::new(start_dir),
+            left,
+            right,
             active: PaneSide::Left,
-            show_hidden: true,
+            show_hidden: persisted.show_hidden,
             home_dir,
             app_handle,
             status_notice: None,
+            bookmarks: persisted.bookmarks,
+            bookmarks_popover: None,
+            window_size: persisted.window_size,
+            persistence_path,
+            last_saved_state,
             preview: None,
             active_op: None,
             pending_conflict: None,
@@ -294,6 +430,11 @@ impl AppState {
             home_dir,
             app_handle: None,
             status_notice: None,
+            bookmarks: Vec::new(),
+            bookmarks_popover: None,
+            window_size: None,
+            persistence_path: None,
+            last_saved_state: None,
             preview: None,
             active_op: None,
             pending_conflict: None,
@@ -729,6 +870,7 @@ impl AppState {
         } else {
             "Hiding hidden files".to_owned()
         });
+        self.flush_persisted_state();
     }
 
     /// Changes or reverses the sort order of `side` independently in memory without disk I/O.
@@ -760,6 +902,7 @@ impl AppState {
                 SortDirection::Descending => "descending",
             };
             self.status_notice = Some(format!("Sorted by {} ({direction})", spec.column.label()));
+            self.flush_persisted_state();
         }
     }
 
@@ -792,6 +935,7 @@ impl AppState {
     /// open Quick Look preview.
     pub fn refresh_active_pane(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
+        self.close_bookmarks_popover();
         self.cancel_rename(tx);
         let side = self.active;
         let selected_name = self
@@ -806,6 +950,7 @@ impl AppState {
     /// Manually refreshes both left and right panes simultaneously in place (`⇧⌘R`).
     pub fn refresh_both_panes(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
+        self.close_bookmarks_popover();
         self.cancel_rename(tx);
         let active_side = self.active;
         for side in [PaneSide::Left, PaneSide::Right] {
@@ -916,6 +1061,7 @@ impl AppState {
             return;
         }
         self.clear_type_ahead();
+        self.close_bookmarks_popover();
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
         self.close_empty_filter_bar(self.active);
@@ -989,6 +1135,7 @@ impl AppState {
         if !self.ensure_not_busy() {
             return false;
         }
+        self.close_bookmarks_popover();
         self.cancel_path_jump(tx);
         self.cancel_new_folder(tx);
         self.close_empty_filter_bar(self.active);
@@ -1124,6 +1271,7 @@ impl AppState {
         if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
             return false;
         }
+        self.close_bookmarks_popover();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.close_empty_filter_bar(self.active);
@@ -1152,6 +1300,7 @@ impl AppState {
             return false;
         }
         self.clear_type_ahead();
+        self.close_bookmarks_popover();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
@@ -1302,6 +1451,261 @@ impl AppState {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Builds a snapshot of lightweight persistent state from the current workspace.
+    #[must_use]
+    pub fn persisted_snapshot(&self) -> PersistedState {
+        PersistedState {
+            show_hidden: self.show_hidden,
+            left_dir: Some(self.left.cwd.clone()),
+            right_dir: Some(self.right.cwd.clone()),
+            left_sort: self.left.sort,
+            right_sort: self.right.sort,
+            window_size: self.window_size,
+            bookmarks: self.bookmarks.clone(),
+        }
+    }
+
+    /// Persists the current lightweight state atomically when persistence is enabled and state
+    /// differs from the last saved snapshot.
+    pub fn flush_persisted_state(&mut self) {
+        let Some(path) = self.persistence_path.as_deref() else {
+            return;
+        };
+        let snapshot = self.persisted_snapshot();
+        if self.last_saved_state.as_ref() == Some(&snapshot) {
+            return;
+        }
+        if state_store::save_to_path(path, &snapshot).is_ok() {
+            self.last_saved_state = Some(snapshot);
+        }
+    }
+
+    /// Passively records the native window's logical size from `App::on_window_geometry`.
+    ///
+    /// Always returns `false` so geometry observation triggers zero extra redraws.
+    pub fn record_window_geometry(&mut self, geometry: WindowGeometry) -> bool {
+        if let Some(size) = logical_window_size(
+            geometry.physical_size,
+            geometry.scale_factor,
+            geometry.maximized,
+            geometry.full_screen,
+        ) {
+            self.window_size = Some(size);
+        }
+        false
+    }
+
+    /// Returns `true` if `dir` is currently saved in user bookmarks.
+    #[must_use]
+    pub fn is_bookmarked(&self, dir: &Path) -> bool {
+        self.bookmarks
+            .iter()
+            .any(|saved| same_directory(saved, dir))
+    }
+
+    /// Returns `true` if the active pane's current directory is bookmarked.
+    #[must_use]
+    pub fn is_active_dir_bookmarked(&self) -> bool {
+        self.is_bookmarked(&self.active_pane().cwd)
+    }
+
+    /// Resolves currently available macOS Quick Access directories.
+    #[must_use]
+    pub fn available_quick_access(&self) -> Vec<QuickAccessItem> {
+        let home = self.home_dir.as_deref();
+        QuickAccessKind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let path = kind.resolve_path(home)?;
+                if matches!(kind, QuickAccessKind::Home) || path.is_dir() {
+                    Some(QuickAccessItem { kind, path })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Toggles the on-demand Bookmarks popover (`⌘B`).
+    pub fn toggle_bookmarks_popover(&mut self, tx: &mut Tx) -> bool {
+        if self.bookmarks_popover.is_some() {
+            self.close_bookmarks_popover()
+        } else {
+            self.open_bookmarks_popover(tx)
+        }
+    }
+
+    /// Opens the on-demand Bookmarks popover anchored below the top-bar trigger (`⌘B`).
+    pub fn open_bookmarks_popover(&mut self, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.close_empty_filter_bar(self.active);
+        tx.blur();
+
+        let quick_access = self.available_quick_access();
+        self.bookmarks_popover = Some(BookmarksPopoverState {
+            selected: 0,
+            quick_access,
+        });
+        true
+    }
+
+    /// Opens the Bookmarks popover with explicit deterministic Quick Access entries (for scenes/tests).
+    pub fn open_bookmarks_popover_with_items(&mut self, quick_access: Vec<QuickAccessItem>) {
+        self.bookmarks_popover = Some(BookmarksPopoverState {
+            selected: 0,
+            quick_access,
+        });
+    }
+
+    /// Closes the Bookmarks popover if currently open.
+    pub fn close_bookmarks_popover(&mut self) -> bool {
+        self.bookmarks_popover.take().is_some()
+    }
+
+    /// Returns total selectable entries currently visible inside the open Bookmarks popover.
+    #[must_use]
+    pub fn popover_item_count(&self) -> usize {
+        self.bookmarks_popover
+            .as_ref()
+            .map_or(0, |pop| pop.quick_access.len() + self.bookmarks.len())
+    }
+
+    /// Moves selection down inside the open Bookmarks popover.
+    pub fn popover_move_down(&mut self) -> bool {
+        let total = self.popover_item_count();
+        let Some(pop) = self.bookmarks_popover.as_mut() else {
+            return false;
+        };
+        if total == 0 {
+            return false;
+        }
+        let next = (pop.selected + 1).min(total - 1);
+        let changed = next != pop.selected;
+        pop.selected = next;
+        changed
+    }
+
+    /// Moves selection up inside the open Bookmarks popover.
+    pub fn popover_move_up(&mut self) -> bool {
+        let Some(pop) = self.bookmarks_popover.as_mut() else {
+            return false;
+        };
+        let next = pop.selected.saturating_sub(1);
+        let changed = next != pop.selected;
+        pop.selected = next;
+        changed
+    }
+
+    /// Navigates the active pane to popover item `index` (Quick Access or user Bookmark) and closes
+    /// the popover.
+    pub fn activate_popover_index(&mut self, index: usize, tx: &mut Tx) -> bool {
+        let target = {
+            let Some(pop) = self.bookmarks_popover.as_ref() else {
+                return false;
+            };
+            if let Some(qa) = pop.quick_access.get(index) {
+                Some(qa.path.clone())
+            } else {
+                let bm_idx = index.saturating_sub(pop.quick_access.len());
+                self.bookmarks.get(bm_idx).cloned()
+            }
+        };
+        let Some(path) = target else {
+            return false;
+        };
+        self.bookmarks_popover = None;
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        tx.blur();
+        let side = self.active;
+        self.navigate_pane(side, path, None);
+        true
+    }
+
+    /// Adds or removes the active pane's current directory from user bookmarks (`⌘D`).
+    pub fn toggle_bookmark_active(&mut self, _tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        let cwd = self.active_pane().cwd.clone();
+        let label = fs::dir_title(&cwd);
+        if let Some(pos) = self.bookmarks.iter().position(|b| same_directory(b, &cwd)) {
+            self.bookmarks.remove(pos);
+            self.clamp_popover_selection();
+            self.status_notice = Some(format!("Removed bookmark \"{label}\""));
+            self.flush_persisted_state();
+            return true;
+        }
+        if self.bookmarks.len() >= MAX_BOOKMARKS {
+            self.status_notice = Some(format!("Bookmark limit reached ({MAX_BOOKMARKS})"));
+            return false;
+        }
+        self.bookmarks.push(cwd);
+        self.clamp_popover_selection();
+        self.status_notice = Some(format!("Bookmarked \"{label}\""));
+        self.flush_persisted_state();
+        true
+    }
+
+    /// Removes the user bookmark at `bookmark_index` (0-based within `self.bookmarks`).
+    pub fn remove_bookmark_at(&mut self, bookmark_index: usize) -> bool {
+        if bookmark_index >= self.bookmarks.len() {
+            return false;
+        }
+        let removed = self.bookmarks.remove(bookmark_index);
+        let label = fs::dir_title(&removed);
+        self.clamp_popover_selection();
+        self.status_notice = Some(format!("Removed bookmark \"{label}\""));
+        self.flush_persisted_state();
+        true
+    }
+
+    /// Jumps the active pane directly to a standard macOS Quick Access folder (`⇧⌘H`, `⇧⌘D`,
+    /// `⇧⌘O`, `⌥⌘L`, `⇧⌘A`).
+    pub fn jump_quick_access(&mut self, kind: QuickAccessKind, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        self.bookmarks_popover = None;
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.close_empty_filter_bar(self.active);
+        tx.blur();
+
+        let Some(path) = kind.resolve_path(self.home_dir.as_deref()) else {
+            self.status_notice = Some(format!("{} folder is unavailable", kind.label()));
+            return false;
+        };
+        if !path.is_dir() {
+            self.status_notice = Some(format!("{} folder not found", kind.label()));
+            return false;
+        }
+        let side = self.active;
+        self.navigate_pane(side, path, None);
+        true
+    }
+
+    fn clamp_popover_selection(&mut self) {
+        let total = self.popover_item_count();
+        if let Some(pop) = self.bookmarks_popover.as_mut() {
+            if total == 0 {
+                pop.selected = 0;
+            } else if pop.selected >= total {
+                pop.selected = total - 1;
+            }
         }
     }
 
@@ -2516,8 +2920,98 @@ impl AppState {
             };
         }
 
+        // When the Bookmarks popover is open, route popover navigation, quick digit jumps,
+        // bookmark toggling/removal, and Finder Quick Access shortcuts before normal pane keys.
+        if let Some(pop) = self.bookmarks_popover.as_ref() {
+            let selected = pop.selected;
+            let qa_len = pop.quick_access.len();
+
+            if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'b') {
+                self.close_bookmarks_popover();
+                return true;
+            }
+            if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'd') {
+                self.toggle_bookmark_active(tx);
+                return true;
+            }
+            if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'h') {
+                self.jump_quick_access(QuickAccessKind::Home, tx);
+                return true;
+            }
+            if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'd') {
+                self.jump_quick_access(QuickAccessKind::Desktop, tx);
+                return true;
+            }
+            if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'o') {
+                self.jump_quick_access(QuickAccessKind::Documents, tx);
+                return true;
+            }
+            if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'l') {
+                self.jump_quick_access(QuickAccessKind::Downloads, tx);
+                return true;
+            }
+            if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'a') {
+                self.jump_quick_access(QuickAccessKind::Applications, tx);
+                return true;
+            }
+            if ev.mods.cmd {
+                return false;
+            }
+
+            if no_mods && let Some(digit) = parse_jump_digit(&ev.key, tx.key_base()) {
+                let _ = self.activate_popover_index(digit - 1, tx);
+                return true;
+            }
+
+            return match &ev.key {
+                Key::Escape if no_mods => {
+                    self.close_bookmarks_popover();
+                    true
+                }
+                Key::Down if no_mods => {
+                    self.popover_move_down();
+                    true
+                }
+                Key::Up if no_mods => {
+                    self.popover_move_up();
+                    true
+                }
+                Key::Enter if no_mods => {
+                    let _ = self.activate_popover_index(selected, tx);
+                    true
+                }
+                Key::Backspace | Key::Delete if no_mods => {
+                    if selected >= qa_len {
+                        self.remove_bookmark_at(selected - qa_len);
+                    }
+                    true
+                }
+                _ => true,
+            };
+        }
+
         if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'v') {
             self.paste_from_clipboard(TransferKind::Move, tx);
+            return true;
+        }
+        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'l') {
+            self.jump_quick_access(QuickAccessKind::Downloads, tx);
+            return true;
+        }
+        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'h') {
+            self.jump_quick_access(QuickAccessKind::Home, tx);
+            return true;
+        }
+        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'd') {
+            self.jump_quick_access(QuickAccessKind::Desktop, tx);
+            return true;
+        }
+        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'o') {
+            self.jump_quick_access(QuickAccessKind::Documents, tx);
+            return true;
+        }
+        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'a') {
+            self.jump_quick_access(QuickAccessKind::Applications, tx);
             return true;
         }
         if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'r') {
@@ -2546,6 +3040,14 @@ impl AppState {
         }
         if cmd_ctrl_only && is_digit_key(&ev.key, tx.key_base(), '3') {
             self.toggle_sort_column(self.active, SortColumn::Modified, tx);
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'b') {
+            self.toggle_bookmarks_popover(tx);
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'd') {
+            self.toggle_bookmark_active(tx);
             return true;
         }
         if cmd_only && is_bracket_key(&ev.key, tx.key_base(), '[') {
@@ -2866,6 +3368,50 @@ fn is_digit_key(key: &Key, key_base: Option<char>, digit: char) -> bool {
     }
     matches!(key, Key::Command(c) if *c == digit)
         || matches!(key, Key::Text(s) if s.len() == 1 && s.starts_with(digit))
+}
+
+fn parse_jump_digit(key: &Key, key_base: Option<char>) -> Option<usize> {
+    if let Some(c) = key_base
+        && ('1'..='9').contains(&c)
+    {
+        return Some((c as u8 - b'0') as usize);
+    }
+    if let Key::Text(s) = key {
+        let mut chars = s.chars();
+        if let (Some(c), None) = (chars.next(), chars.next())
+            && ('1'..='9').contains(&c)
+        {
+            return Some((c as u8 - b'0') as usize);
+        }
+    }
+    None
+}
+
+fn logical_window_size(
+    physical_size: (u32, u32),
+    scale_factor: f64,
+    maximized: bool,
+    full_screen: bool,
+) -> Option<(u32, u32)> {
+    if maximized
+        || full_screen
+        || physical_size.0 == 0
+        || physical_size.1 == 0
+        || !scale_factor.is_finite()
+        || scale_factor <= 0.0
+    {
+        return None;
+    }
+    let logical_w = (f64::from(physical_size.0) / scale_factor).round();
+    let logical_h = (f64::from(physical_size.1) / scale_factor).round();
+    if logical_w <= 0.0 || logical_h <= 0.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some(state_store::clamp_window_size(
+        logical_w as u32,
+        logical_h as u32,
+    ))
 }
 
 fn same_directory(a: &Path, b: &Path) -> bool {
@@ -5232,6 +5778,254 @@ mod tests {
         assert_eq!(rt.state.left.cwd, sub_dir);
         assert!(!rt.state.left.has_active_filter());
         assert!(!rt.state.left.filter_open);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bookmarks_toggle_popover_keyboard_flow_and_finder_quick_access_shortcuts() {
+        let (root, left, right) = temp_workspace("bookmarks-flow");
+        let fake_home = root.join("home");
+        let desktop = fake_home.join("Desktop");
+        let documents = fake_home.join("Documents");
+        let downloads = fake_home.join("Downloads");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&desktop).expect("create desktop");
+        std::fs::create_dir_all(&documents).expect("create documents");
+        std::fs::create_dir_all(&downloads).expect("create downloads");
+        std::fs::create_dir_all(&proj).expect("create proj");
+
+        let mut state = real_dir_state(&left, &right);
+        state.home_dir = Some(fake_home.clone());
+        let mut rt = runtime_with_keys(state);
+
+        // Cmd+D adds active pane directory to bookmarks, second Cmd+D removes it (no duplicates).
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Command('d'),
+                    mods: rune::Mods::CMD,
+                },
+                tx,
+            ));
+        });
+        assert_eq!(rt.state.bookmarks, vec![left.clone()]);
+        assert!(rt.state.is_active_dir_bookmarked());
+
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Command('d'),
+                    mods: rune::Mods::CMD,
+                },
+                tx,
+            ));
+        });
+        assert!(rt.state.bookmarks.is_empty());
+
+        // Add two bookmarks (`left` and `proj`).
+        rt.state.bookmarks.push(left.clone());
+        rt.state.bookmarks.push(proj.clone());
+
+        // Finder shortcuts jump active pane directly without affecting right pane.
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Command('d'),
+                    mods: rune::Mods::CMD | rune::Mods::SHIFT,
+                },
+                tx,
+            ));
+        });
+        assert_eq!(rt.state.left.cwd, desktop);
+        assert_eq!(rt.state.right.cwd, right);
+
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Command('l'),
+                    mods: rune::Mods::CMD | rune::Mods::ALT,
+                },
+                tx,
+            ));
+        });
+        assert_eq!(rt.state.left.cwd, downloads);
+
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Command('o'),
+                    mods: rune::Mods::CMD | rune::Mods::SHIFT,
+                },
+                tx,
+            ));
+        });
+        assert_eq!(rt.state.left.cwd, documents);
+
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Command('h'),
+                    mods: rune::Mods::CMD | rune::Mods::SHIFT,
+                },
+                tx,
+            ));
+        });
+        assert_eq!(rt.state.left.cwd, fake_home);
+
+        // Cmd+B opens Bookmarks popover; digit '2' jumps immediately to 2nd item (Desktop) and closes.
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Command('b'),
+                    mods: rune::Mods::CMD,
+                },
+                tx,
+            ));
+        });
+        assert!(rt.state.bookmarks_popover.is_some());
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Text("2".to_owned()),
+                    mods: rune::Mods::NONE,
+                },
+                tx,
+            ));
+        });
+        assert!(rt.state.bookmarks_popover.is_none());
+        assert_eq!(rt.state.left.cwd, desktop);
+
+        // Re-open with deterministic 2 quick access + 2 bookmarks, navigate with Down, Backspace removes
+        // selected user bookmark, Return jumps to remaining bookmark.
+        rt.state.open_bookmarks_popover_with_items(vec![
+            QuickAccessItem {
+                kind: QuickAccessKind::Home,
+                path: fake_home.clone(),
+            },
+            QuickAccessItem {
+                kind: QuickAccessKind::Desktop,
+                path: desktop.clone(),
+            },
+        ]);
+        // Move to index 2 (first bookmark: `left`) and press Backspace to remove it.
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Down,
+                    mods: rune::Mods::NONE,
+                },
+                tx,
+            ));
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Down,
+                    mods: rune::Mods::NONE,
+                },
+                tx,
+            ));
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Backspace,
+                    mods: rune::Mods::NONE,
+                },
+                tx,
+            ));
+        });
+        assert_eq!(rt.state.bookmarks, vec![proj.clone()]);
+        assert_eq!(
+            rt.state.bookmarks_popover.as_ref().map(|p| p.selected),
+            Some(2)
+        );
+
+        // Press Return to jump to remaining bookmark (`proj`) and close popover.
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Enter,
+                    mods: rune::Mods::NONE,
+                },
+                tx,
+            ));
+        });
+        assert!(rt.state.bookmarks_popover.is_none());
+        assert_eq!(rt.state.left.cwd, proj);
+
+        // Opening popover and pressing Escape closes cleanly without changing directories.
+        rt.update(|s, tx| {
+            assert!(s.toggle_bookmarks_popover(tx));
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: rune::Mods::NONE,
+                },
+                tx,
+            ));
+        });
+        assert!(rt.state.bookmarks_popover.is_none());
+        assert_eq!(rt.state.left.cwd, proj);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persisted_state_restores_valid_dirs_falls_back_missing_and_flushes_cleanly() {
+        let (root, left, right) = temp_workspace("state-persist");
+        let missing = root.join("deleted-folder");
+        let state_file = root.join("app-support").join("state.conf");
+
+        let seeded = PersistedState {
+            show_hidden: false,
+            left_dir: Some(left.clone()),
+            right_dir: Some(missing),
+            left_sort: SortSpec::new(SortColumn::Size, SortDirection::Descending),
+            right_sort: SortSpec::new(SortColumn::Modified, SortDirection::Ascending),
+            window_size: Some((1340, 820)),
+            bookmarks: vec![left.clone()],
+        };
+        state_store::save_to_path(&state_file, &seeded).expect("save seeded state");
+
+        let loaded = state_store::load_from_path(&state_file);
+        let mut rt = runtime_with_keys(AppState::from_persisted(
+            right.clone(),
+            Some(root.clone()),
+            None,
+            loaded,
+            Some(state_file.clone()),
+        ));
+
+        // Valid left_dir restored; missing right_dir fell back to default_dir (`right`).
+        assert_eq!(rt.state.left.cwd, left);
+        assert_eq!(rt.state.right.cwd, right);
+        assert!(!rt.state.show_hidden);
+        assert_eq!(
+            rt.state.left.sort,
+            SortSpec::new(SortColumn::Size, SortDirection::Descending)
+        );
+        assert_eq!(
+            rt.state.right.sort,
+            SortSpec::new(SortColumn::Modified, SortDirection::Ascending)
+        );
+        assert_eq!(rt.state.window_size, Some((1340, 820)));
+        assert_eq!(rt.state.bookmarks, vec![left.clone()]);
+
+        // Toggling hidden files and computing logical window size flushes cleanly.
+        rt.update(|s, tx| {
+            s.toggle_show_hidden(tx);
+        });
+        assert_eq!(
+            logical_window_size((2880, 1800), 2.0, true, false),
+            None,
+            "maximized geometry must not overwrite normal saved size"
+        );
+        rt.state.window_size = logical_window_size((2880, 1800), 2.0, false, false);
+        rt.state.flush_persisted_state();
+
+        let reloaded = state_store::load_from_path(&state_file);
+        assert!(reloaded.show_hidden);
+        assert_eq!(reloaded.left_dir, Some(left));
+        assert_eq!(reloaded.right_dir, Some(right));
+        assert_eq!(reloaded.window_size, Some((1440, 900)));
 
         let _ = std::fs::remove_dir_all(&root);
     }

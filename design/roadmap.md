@@ -105,7 +105,7 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 - **Per-pane directory history (`⌘[` / `⌘]`)**: Maintain bounded back/forward navigation stacks per pane (plus clickable back/forward indicators) preserving cursor proximity when revisiting directories.
 - **Inline quick filter (`⌘F`)**: Lightweight, in-memory case-insensitive substring filter for the active pane's current directory; updates visible rows immediately, supports file actions and Quick Look while filtered, and clears cleanly on `Esc` or directory change.
 
-#### Change 13: `bookmarks-popover-and-state-persistence` *(Priority 3 — Group C, Part 2)*
+#### Change 13: `bookmarks-popover-and-state-persistence` *(Priority 3 — Group C, Part 2 — Completed & Archived)*
 **Goal**: Instant keyboard-first folder bookmarks via a lightweight popover and session state restoration across launches.
 - **Popover-style bookmarks (`⌘B` / top-bar trigger)**: Keep the dual-pane UI free of permanent sidebars by presenting an on-demand dark popover overlay with two sections:
   - **Quick Access** (built-in macOS locations: Home, Desktop, Documents, Downloads, Applications, `/Volumes`).

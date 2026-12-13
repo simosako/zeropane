@@ -6,6 +6,7 @@ mod fs;
 mod ops;
 mod pane;
 mod preview;
+mod state_store;
 mod theme;
 mod ui;
 
@@ -18,7 +19,7 @@ use rune_highlights::Lang;
 
 use crate::app::{
     AppState, BatchProgress, ConflictPrompt, NewFolderMeta, PathJumpMeta, QueuedTransfer,
-    RenameMeta,
+    QuickAccessItem, QuickAccessKind, RenameMeta,
 };
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
 use crate::ops::{ConflictInfo, TransferItem, TransferKind};
@@ -171,6 +172,9 @@ fn apply_demo_scene(state: &mut AppState, active: PaneSide) {
     state.new_folder_edit = TextEdit::default();
     state.left_filter_edit = TextEdit::default();
     state.right_filter_edit = TextEdit::default();
+    state.bookmarks.clear();
+    state.bookmarks_popover = None;
+    state.persistence_path = None;
 }
 
 fn scene_default(state: &mut AppState) {
@@ -447,6 +451,60 @@ fn scene_quick_filter(state: &mut AppState) {
         .set_filter_query("rs".to_owned(), state.show_hidden);
 }
 
+fn scene_bookmarks_popover(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    state.bookmarks = vec![
+        PathBuf::from("/Users/sim/Projects/zeropane"),
+        PathBuf::from("/Users/sim/Documents/Notes"),
+        PathBuf::from("/Users/sim/Downloads/Releases"),
+    ];
+    state.open_bookmarks_popover_with_items(vec![
+        QuickAccessItem {
+            kind: QuickAccessKind::Home,
+            path: PathBuf::from("/Users/sim"),
+        },
+        QuickAccessItem {
+            kind: QuickAccessKind::Desktop,
+            path: PathBuf::from("/Users/sim/Desktop"),
+        },
+        QuickAccessItem {
+            kind: QuickAccessKind::Documents,
+            path: PathBuf::from("/Users/sim/Documents"),
+        },
+        QuickAccessItem {
+            kind: QuickAccessKind::Downloads,
+            path: PathBuf::from("/Users/sim/Downloads"),
+        },
+        QuickAccessItem {
+            kind: QuickAccessKind::Applications,
+            path: PathBuf::from("/Applications"),
+        },
+        QuickAccessItem {
+            kind: QuickAccessKind::Volumes,
+            path: PathBuf::from("/Volumes"),
+        },
+    ]);
+}
+
+fn is_headless_cli_run() -> bool {
+    std::env::args().skip(1).any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--snap"
+                | "--tree"
+                | "--script"
+                | "--scene"
+                | "--list-scenes"
+                | "--list-keys"
+                | "--help"
+                | "-h"
+        ) || arg.starts_with("--snap=")
+            || arg.starts_with("--tree=")
+            || arg.starts_with("--script=")
+            || arg.starts_with("--scene=")
+    })
+}
+
 fn fallback_state() -> AppState {
     AppState::new(fs::default_start_dir(), fs::home_dir(), None)
 }
@@ -470,6 +528,22 @@ fn main() {
     rune::set_app_id("dev.zeropane.app");
     let _ = branding::install_app_icon();
 
+    let headless = is_headless_cli_run();
+    let home_dir = fs::home_dir();
+    let persistence_path = if headless {
+        None
+    } else {
+        state_store::default_state_path(home_dir.as_deref())
+    };
+    let persisted = persistence_path
+        .as_deref()
+        .map(state_store::load_from_path)
+        .unwrap_or_default();
+    let initial_window_size = persisted.window_size.map_or(DEFAULT_WINDOW_SIZE, |(w, h)| {
+        #[allow(clippy::cast_precision_loss)]
+        (w as f32, h as f32)
+    });
+
     let spec = AppSpec::<AppState> {
         setup: Some(AppState::setup),
         poll: Some(AppState::poll),
@@ -489,8 +563,9 @@ fn main() {
             ("multi-select", scene_multi_select),
             ("conflict-batch", scene_conflict_batch),
             ("quick-filter", scene_quick_filter),
+            ("bookmarks-popover", scene_bookmarks_popover),
         ],
-        ..AppSpec::new("zeropane", DEFAULT_WINDOW_SIZE, fallback_state, ui::view)
+        ..AppSpec::new("zeropane", initial_window_size, fallback_state, ui::view)
     };
 
     let app = App::new(spec)
@@ -551,19 +626,100 @@ fn main() {
                 tx.instant();
             },
         ))
-        .on_key_capture(AppState::on_key_capture);
+        .menu_item(menu_item_with_shortcut(
+            "Bookmarks…",
+            "go-bookmarks",
+            "Go",
+            "cmd+b",
+            |state, tx| {
+                let _ = state.toggle_bookmarks_popover(tx);
+                tx.instant();
+            },
+        ))
+        .menu_item(menu_item_with_shortcut(
+            "Toggle Bookmark",
+            "go-toggle-bookmark",
+            "Go",
+            "cmd+d",
+            |state, tx| {
+                let _ = state.toggle_bookmark_active(tx);
+                tx.instant();
+            },
+        ))
+        .menu_item(menu_item_with_shortcut(
+            "Home",
+            "go-home",
+            "Go",
+            "cmd+shift+h",
+            |state, tx| {
+                let _ = state.jump_quick_access(QuickAccessKind::Home, tx);
+                tx.instant();
+            },
+        ))
+        .menu_item(menu_item_with_shortcut(
+            "Desktop",
+            "go-desktop",
+            "Go",
+            "cmd+shift+d",
+            |state, tx| {
+                let _ = state.jump_quick_access(QuickAccessKind::Desktop, tx);
+                tx.instant();
+            },
+        ))
+        .menu_item(menu_item_with_shortcut(
+            "Documents",
+            "go-documents",
+            "Go",
+            "cmd+shift+o",
+            |state, tx| {
+                let _ = state.jump_quick_access(QuickAccessKind::Documents, tx);
+                tx.instant();
+            },
+        ))
+        .menu_item(menu_item_with_shortcut(
+            "Downloads",
+            "go-downloads",
+            "Go",
+            "cmd+alt+l",
+            |state, tx| {
+                let _ = state.jump_quick_access(QuickAccessKind::Downloads, tx);
+                tx.instant();
+            },
+        ))
+        .menu_item(menu_item_with_shortcut(
+            "Applications",
+            "go-applications",
+            "Go",
+            "cmd+shift+a",
+            |state, tx| {
+                let _ = state.jump_quick_access(QuickAccessKind::Applications, tx);
+                tx.instant();
+            },
+        ))
+        .on_key_capture(AppState::on_key_capture)
+        .on_window_geometry(|state, geometry, _| state.record_window_geometry(geometry))
+        .on_close(|state, _| state.flush_persisted_state())
+        .on_quit(|state, _| state.flush_persisted_state());
 
     let handle = app.handle();
     let ready_handle = handle.clone();
 
-    app.init(move || AppState::new(fs::default_start_dir(), fs::home_dir(), Some(handle)))
-        .on_ready(move |_| {
-            ready_handle.update(|state, tx| {
-                state.start_initial_loads();
-                tx.instant();
-            });
-        })
-        .run();
+    app.init(move || {
+        AppState::from_persisted(
+            fs::default_start_dir(),
+            home_dir,
+            Some(handle),
+            persisted,
+            persistence_path,
+        )
+    })
+    .on_ready(move |_| {
+        ready_handle.update(|state, tx| {
+            state.start_initial_loads();
+            tx.instant();
+        });
+    })
+    .run();
 }
 
 #[cfg(test)]
@@ -634,5 +790,29 @@ mod tests {
             Some("super+bracketright")
         );
         assert!(go_forward.is_keys_first());
+
+        for (title, id, accel, expected) in [
+            ("Bookmarks…", "go-bookmarks", "cmd+b", "super+b"),
+            ("Toggle Bookmark", "go-toggle-bookmark", "cmd+d", "super+d"),
+            ("Home", "go-home", "cmd+shift+h", "shift+super+h"),
+            ("Desktop", "go-desktop", "cmd+shift+d", "shift+super+d"),
+            ("Documents", "go-documents", "cmd+shift+o", "shift+super+o"),
+            ("Downloads", "go-downloads", "cmd+alt+l", "alt+super+l"),
+            (
+                "Applications",
+                "go-applications",
+                "cmd+shift+a",
+                "shift+super+a",
+            ),
+        ] {
+            let item = menu_item_with_shortcut(title, id, "Go", accel, |_, _| {});
+            assert_eq!(
+                item.key_equivalent_shortcut()
+                    .map(ToString::to_string)
+                    .as_deref(),
+                Some(expected)
+            );
+            assert!(item.is_keys_first());
+        }
     }
 }

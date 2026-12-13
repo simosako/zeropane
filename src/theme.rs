@@ -245,3 +245,15 @@ pub fn warning_icon(color: Color) -> El {
         .stroke_svg(DOT, 1.6, LineCap::Round, color);
     canvas(shape).size(15.0, 15.0).a11y_hidden()
 }
+
+/// Renders a crisp 13×13 bookmark ribbon icon (filled when the current folder is bookmarked).
+#[must_use]
+pub fn bookmark_icon(color: Color, filled: bool) -> El {
+    const RIBBON: &str = "M 3.0 1.8 H 10.0 C 10.45 1.8 10.8 2.15 10.8 2.6 V 11.4 L 6.5 8.8 L 2.2 11.4 V 2.6 C 2.2 2.15 2.55 1.8 3.0 1.8 Z";
+    let shape = if filled {
+        Shape::new().fill_svg(RIBBON, color)
+    } else {
+        Shape::new().stroke_svg(RIBBON, 1.2, LineCap::Round, color)
+    };
+    canvas(shape).size(13.0, 13.0).a11y_hidden()
+}
