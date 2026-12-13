@@ -26,6 +26,15 @@ const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(35);
 /// Target Retina display scale for scaled Quick Look image decodes.
 const IMAGE_DECODE_SCALE: f32 = 2.0;
 
+/// Idle window after which the type-ahead filename query resets lazily on the next keystroke.
+pub const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(700);
+
+#[derive(Clone, Debug)]
+struct TypeAheadState {
+    query: String,
+    last_key_at: Instant,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ClickRecord {
     side: PaneSide,
@@ -72,6 +81,7 @@ pub struct AppState {
     preview_rev: u64,
     image_cache: Option<ImageCache>,
     last_click: Option<ClickRecord>,
+    type_ahead: Option<TypeAheadState>,
 }
 
 impl AppState {
@@ -96,6 +106,7 @@ impl AppState {
             preview_rev: 0,
             image_cache: None,
             last_click: None,
+            type_ahead: None,
         }
     }
 
@@ -122,6 +133,7 @@ impl AppState {
             preview_rev: 0,
             image_cache: None,
             last_click: None,
+            type_ahead: None,
         }
     }
 
@@ -189,6 +201,7 @@ impl AppState {
 
     /// Switches active focus between the left and right panes, closing Quick Look first if open.
     pub fn switch_active_pane(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
         if self.preview.is_some() {
             self.close_preview(tx);
         }
@@ -198,6 +211,7 @@ impl AppState {
     /// Sets active focus to `side`, refreshing both panes so active/inactive highlight updates.
     pub fn set_active_pane(&mut self, side: PaneSide) {
         if self.active != side {
+            self.clear_type_ahead();
             if self.preview.as_ref().is_some_and(|p| p.target_pane == side) {
                 self.preview_loader.cancel();
                 self.preview = None;
@@ -211,6 +225,7 @@ impl AppState {
 
     /// Toggles opposite-pane Quick Look preview mode on or off.
     pub fn toggle_preview(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
         if self.preview.is_some() {
             self.close_preview(tx);
         } else {
@@ -364,6 +379,7 @@ impl AppState {
         target_dir: PathBuf,
         select_child_name: Option<String>,
     ) {
+        self.clear_type_ahead();
         self.status_notice = None;
         let generation = self
             .pane_mut(side)
@@ -483,6 +499,7 @@ impl AppState {
 
     /// Initiates a cross-pane copy (`F5`) or move (`F6`) from the active pane to the opposite pane.
     pub fn trigger_cross_pane_transfer(&mut self, kind: TransferKind, tx: &mut Tx) {
+        self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
         }
@@ -510,6 +527,7 @@ impl AppState {
 
     /// Immediately moves the active pane's selected entry to the macOS Trash (`F8` / `⌘⌫`).
     pub fn trigger_trash_selected(&mut self) {
+        self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
         }
@@ -543,6 +561,7 @@ impl AppState {
 
     /// Copies the active pane's selected entry as a macOS file URL to the system clipboard (`⌘C`).
     pub fn copy_selected_to_clipboard(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
         let Some(entry) = self.active_pane().selected_entry().cloned() else {
             self.status_notice = Some("No item selected".to_owned());
             return;
@@ -559,6 +578,7 @@ impl AppState {
     /// Reads file URLs from the macOS clipboard asynchronously and copies (`⌘V`) or moves (`⌥⌘V`)
     /// them into the active pane's current directory.
     pub fn paste_from_clipboard(&mut self, kind: TransferKind, tx: &mut Tx) {
+        self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
         }
@@ -630,6 +650,7 @@ impl AppState {
 
         match outcome {
             OpOutcome::Conflict(info) => {
+                self.clear_type_ahead();
                 self.pending_conflict = Some(ConflictPrompt { info, remaining });
                 self.status_notice = None;
             }
@@ -787,6 +808,7 @@ impl AppState {
 
     /// Handles a row click: activates the clicked pane, moves selection, and opens on double-click.
     pub fn click_row(&mut self, side: PaneSide, index: usize, now: Instant, tx: &mut Tx) {
+        self.clear_type_ahead();
         self.set_active_pane(side);
         self.status_notice = None;
 
@@ -822,16 +844,76 @@ impl AppState {
         }
     }
 
+    /// Clears any active type-ahead filename query buffer.
+    pub fn clear_type_ahead(&mut self) {
+        self.type_ahead = None;
+    }
+
+    /// Processes a printable type-ahead keystroke at timestamp `now` without using any background timer.
+    ///
+    /// Lazily resets the buffer when more than [`TYPE_AHEAD_TIMEOUT`] has elapsed since the previous
+    /// keystroke, matches filenames case-insensitively by prefix (skipping `..`), cycles through
+    /// entries on repeated single-character presses when no doubled-prefix match exists, scrolls the
+    /// newly selected row into view, and refreshes an open Quick Look preview.
+    pub fn handle_type_ahead_at(&mut self, text: &str, now: Instant, tx: &mut Tx) -> bool {
+        if text.is_empty() || text == " " || text.chars().any(char::is_control) {
+            return false;
+        }
+
+        let input_lower = text.to_lowercase();
+        let active_query = self.type_ahead.take().and_then(|state| {
+            (now.saturating_duration_since(state.last_key_at) <= TYPE_AHEAD_TIMEOUT)
+                .then_some(state.query)
+        });
+
+        let prev_selected = self.active_pane().selected;
+        let next_query = if let Some(mut query) = active_query {
+            let is_repeated_single = query.chars().count() == 1 && query == input_lower;
+            if is_repeated_single {
+                let doubled = format!("{query}{input_lower}");
+                if self.active_pane_mut().select_by_prefix(&doubled) {
+                    doubled
+                } else {
+                    let _ = self.active_pane_mut().cycle_by_char(&input_lower);
+                    query
+                }
+            } else {
+                query.push_str(&input_lower);
+                let _ = self.active_pane_mut().select_by_prefix(&query);
+                query
+            }
+        } else {
+            let _ = self.active_pane_mut().select_by_prefix(&input_lower);
+            input_lower
+        };
+
+        self.type_ahead = Some(TypeAheadState {
+            query: next_query,
+            last_key_at: now,
+        });
+
+        if self.active_pane().selected != prev_selected {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+
+        true
+    }
+
     /// Window-wide capture-phase keyboard handler.
     ///
-    /// Claims pane navigation, Quick Look, and file operation shortcuts while leaving standard
-    /// macOS shortcuts (`⌘Q`, `⌘W`, `⌘M`, `⌘H`) untouched so native menu bar actions work normally.
+    /// Claims pane navigation, Quick Look, file operation shortcuts, and type-ahead filename
+    /// selection while leaving standard macOS shortcuts (`⌘Q`, `⌘W`, `⌘M`, `⌘H`) untouched so
+    /// native menu bar actions work normally.
     pub fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if tx.text_focused() {
             return false;
         }
 
         let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let type_ahead_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
         let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
         let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
 
@@ -842,6 +924,7 @@ impl AppState {
             if ev.mods.cmd {
                 return false;
             }
+            self.clear_type_ahead();
             return match &ev.key {
                 Key::Enter if no_mods => {
                     self.resolve_conflict(ConflictResolution::KeepBoth, tx);
@@ -899,19 +982,26 @@ impl AppState {
                 self.toggle_preview(tx);
                 true
             }
-            Key::Escape if no_mods && self.preview.is_some() => {
-                self.close_preview(tx);
-                true
+            Key::Escape if no_mods => {
+                let had_type_ahead = self.type_ahead.take().is_some();
+                if self.preview.is_some() {
+                    self.close_preview(tx);
+                    true
+                } else {
+                    had_type_ahead
+                }
             }
             Key::Tab if no_mods => {
                 self.switch_active_pane(tx);
                 true
             }
             Key::Up if cmd_only => {
+                self.clear_type_ahead();
                 self.navigate_parent(self.active);
                 true
             }
             Key::Up if no_mods => {
+                self.clear_type_ahead();
                 if self.active_pane_mut().move_up() {
                     self.sync_active_scroll(tx);
                     if self.preview.is_some() {
@@ -921,6 +1011,7 @@ impl AppState {
                 true
             }
             Key::Down if no_mods => {
+                self.clear_type_ahead();
                 if self.active_pane_mut().move_down() {
                     self.sync_active_scroll(tx);
                     if self.preview.is_some() {
@@ -930,6 +1021,7 @@ impl AppState {
                 true
             }
             Key::Home if no_mods => {
+                self.clear_type_ahead();
                 if self.active_pane_mut().move_home() {
                     self.sync_active_scroll(tx);
                     if self.preview.is_some() {
@@ -939,6 +1031,7 @@ impl AppState {
                 true
             }
             Key::End if no_mods => {
+                self.clear_type_ahead();
                 if self.active_pane_mut().move_end() {
                     self.sync_active_scroll(tx);
                     if self.preview.is_some() {
@@ -948,6 +1041,7 @@ impl AppState {
                 true
             }
             Key::PageUp if no_mods => {
+                self.clear_type_ahead();
                 if self.active_pane_mut().page_up() {
                     self.sync_active_scroll(tx);
                     if self.preview.is_some() {
@@ -957,6 +1051,7 @@ impl AppState {
                 true
             }
             Key::PageDown if no_mods => {
+                self.clear_type_ahead();
                 if self.active_pane_mut().page_down() {
                     self.sync_active_scroll(tx);
                     if self.preview.is_some() {
@@ -966,12 +1061,17 @@ impl AppState {
                 true
             }
             Key::Enter if no_mods => {
+                self.clear_type_ahead();
                 self.activate_selected(self.active, tx);
                 true
             }
             Key::Backspace if no_mods => {
+                self.clear_type_ahead();
                 self.navigate_parent(self.active);
                 true
+            }
+            Key::Text(s) if type_ahead_mods && s != " " => {
+                self.handle_type_ahead_at(s, Instant::now(), tx)
             }
             _ => false,
         }
@@ -1583,6 +1683,294 @@ mod tests {
         assert_eq!(
             rt.state.status_notice.as_deref(),
             Some("Moved \"a.txt\" to Trash")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn type_ahead_entries(base: &str, names: &[(&str, EntryKind)]) -> Vec<DirEntry> {
+        let mut entries = vec![DirEntry::parent_row(PathBuf::from("/Users/sim"))];
+        for &(name, kind) in names {
+            entries.push(DirEntry::from_parts(
+                name.to_owned(),
+                PathBuf::from(base).join(name),
+                kind,
+                (kind == EntryKind::File).then_some(256),
+                "1m ago".to_owned(),
+            ));
+        }
+        entries
+    }
+
+    #[test]
+    fn type_ahead_refines_prefix_resets_after_700ms_and_syncs_scroll() {
+        let names = [
+            ("alpha.txt", EntryKind::File),
+            ("Cargo.lock", EntryKind::File),
+            ("Cargo.toml", EntryKind::File),
+            ("notes.md", EntryKind::File),
+            ("README.md", EntryKind::File),
+            ("src", EntryKind::Directory),
+            ("zebra.rs", EntryKind::File),
+        ];
+        let mut left = PaneState::with_entries(
+            PathBuf::from("/Users/sim/work"),
+            type_ahead_entries("/Users/sim/work", &names),
+            0,
+        );
+        // Make viewport small (3 rows) so jumping to zebra.rs (index 7) must scroll.
+        left.viewport_height = crate::pane::ROW_HEIGHT * 3.0;
+        let right = PaneState::with_entries(
+            PathBuf::from("/Users/sim/other"),
+            type_ahead_entries("/Users/sim/other", &names),
+            0,
+        );
+        let mut rt = runtime_with_keys(AppState::with_panes(
+            left,
+            right,
+            PaneSide::Left,
+            Some(PathBuf::from("/Users/sim")),
+        ));
+
+        let t0 = Instant::now();
+        // Rapid prefix typing within 700ms: "cargo.t" narrows from Cargo.lock to Cargo.toml.
+        rt.update(|s, tx| {
+            assert!(s.handle_type_ahead_at("c", t0, tx));
+        });
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("Cargo.lock")
+        );
+
+        let mut t = t0;
+        for ch in ["a", "r", "g", "o", ".", "t"] {
+            t += Duration::from_millis(100);
+            rt.update(|s, tx| {
+                assert!(s.handle_type_ahead_at(ch, t, tx));
+            });
+        }
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("Cargo.toml")
+        );
+
+        // Exactly at 700ms boundary still refines ("cargo.tx" -> no match, keeps Cargo.toml).
+        let t_boundary = t + TYPE_AHEAD_TIMEOUT;
+        rt.update(|s, tx| {
+            assert!(s.handle_type_ahead_at("x", t_boundary, tx));
+        });
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("Cargo.toml")
+        );
+
+        // After > 700ms, buffer resets lazily and 'z' jumps to zebra.rs + scrolls viewport.
+        let t_expired = t_boundary + TYPE_AHEAD_TIMEOUT + Duration::from_millis(1);
+        rt.update(|s, tx| {
+            assert!(s.handle_type_ahead_at("z", t_expired, tx));
+        });
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("zebra.rs")
+        );
+        assert!(rt.state.left.current_scroll_y() > 0.0);
+    }
+
+    #[test]
+    fn type_ahead_repeated_letter_cycles_unless_doubled_prefix_matches() {
+        // Case 1: No entry starts with "ff" -> repeated 'f' cycles and wraps around.
+        let cycle_names = [
+            ("alpha.txt", EntryKind::File),
+            ("foo.rs", EntryKind::File),
+            ("format.rs", EntryKind::File),
+            ("notes.md", EntryKind::File),
+        ];
+        let mut rt = runtime_with_keys(AppState::with_panes(
+            PaneState::with_entries(
+                PathBuf::from("/Users/sim/work"),
+                type_ahead_entries("/Users/sim/work", &cycle_names),
+                0,
+            ),
+            PaneState::with_entries(PathBuf::from("/Users/sim/other"), Vec::new(), 0),
+            PaneSide::Left,
+            None,
+        ));
+
+        let t0 = Instant::now();
+        rt.update(|s, tx| assert!(s.handle_type_ahead_at("f", t0, tx)));
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("foo.rs")
+        );
+        rt.update(|s, tx| {
+            assert!(s.handle_type_ahead_at("f", t0 + Duration::from_millis(150), tx));
+        });
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("format.rs")
+        );
+        rt.update(|s, tx| {
+            assert!(s.handle_type_ahead_at("f", t0 + Duration::from_millis(300), tx));
+        });
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("foo.rs")
+        );
+
+        // Case 2: An entry starts with "ff" -> pressing 'f' twice matches "ffmpeg" instead of cycling.
+        let doubled_names = [
+            ("ffmpeg", EntryKind::Directory),
+            ("foo.rs", EntryKind::File),
+            ("format.rs", EntryKind::File),
+        ];
+        let mut rt_doubled = runtime_with_keys(AppState::with_panes(
+            PaneState::with_entries(
+                PathBuf::from("/Users/sim/work"),
+                type_ahead_entries("/Users/sim/work", &doubled_names),
+                0,
+            ),
+            PaneState::with_entries(PathBuf::from("/Users/sim/other"), Vec::new(), 0),
+            PaneSide::Left,
+            None,
+        ));
+
+        rt_doubled.update(|s, tx| assert!(s.handle_type_ahead_at("f", t0, tx)));
+        assert_eq!(
+            rt_doubled
+                .state
+                .left
+                .selected_entry()
+                .map(|e| e.name.as_str()),
+            Some("ffmpeg")
+        );
+        rt_doubled.update(|s, tx| {
+            assert!(s.handle_type_ahead_at("f", t0 + Duration::from_millis(150), tx));
+        });
+        assert_eq!(
+            rt_doubled
+                .state
+                .left
+                .selected_entry()
+                .map(|e| e.name.as_str()),
+            Some("ffmpeg")
+        );
+    }
+
+    #[test]
+    fn type_ahead_supports_f_then_space_quick_look_and_updates_open_preview() {
+        let names = [
+            ("Cargo.toml", EntryKind::File),
+            ("foo.rs", EntryKind::File),
+            ("README.md", EntryKind::File),
+        ];
+        let mut rt = runtime_with_keys(AppState::with_panes(
+            PaneState::with_entries(
+                PathBuf::from("/Users/sim/work"),
+                type_ahead_entries("/Users/sim/work", &names),
+                0,
+            ),
+            PaneState::with_entries(
+                PathBuf::from("/Users/sim/other"),
+                type_ahead_entries("/Users/sim/other", &names),
+                0,
+            ),
+            PaneSide::Left,
+            None,
+        ));
+
+        // Typing 'f' jumps to foo.rs, then Space immediately opens Quick Look on foo.rs and clears buffer.
+        send_key(&mut rt, Key::Text("f".to_owned()), Mods::default());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("foo.rs")
+        );
+        assert!(rt.state.type_ahead.is_some());
+
+        send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+        assert!(rt.state.type_ahead.is_none());
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some("foo.rs")
+        );
+
+        // Typing 'R' (with Shift) while Quick Look is open jumps to README.md and updates Quick Look.
+        send_key(
+            &mut rt,
+            Key::Text("R".to_owned()),
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("README.md")
+        );
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some("README.md")
+        );
+
+        // Navigation key clears the buffer so subsequent 'c' starts a fresh query immediately.
+        send_key(&mut rt, Key::Up, Mods::default());
+        assert!(rt.state.type_ahead.is_none());
+        send_key(&mut rt, Key::Text("c".to_owned()), Mods::default());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn conflict_banner_and_modifiers_take_precedence_over_type_ahead() {
+        let (root, left, right) = temp_workspace("type-ahead-conflict");
+        std::fs::write(left.join("doc.txt"), b"left").expect("write left doc");
+        std::fs::write(left.join("keep.txt"), b"keep").expect("write left keep");
+        std::fs::write(right.join("doc.txt"), b"right").expect("write right doc");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("doc.txt")
+        );
+
+        // Modifier-held text keys (Ctrl/Alt) are not consumed by type-ahead.
+        for mods in [
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        ] {
+            let mut consumed = true;
+            rt.update(|s, tx| {
+                consumed = s.on_key_capture(
+                    &KeyEvent {
+                        key: Key::Text("k".to_owned()),
+                        mods,
+                    },
+                    tx,
+                );
+            });
+            assert!(!consumed);
+            assert_eq!(
+                rt.state.left.selected_entry().map(|e| e.name.as_str()),
+                Some("doc.txt")
+            );
+        }
+
+        // Open conflict banner via F5; pressing 'k' resolves Keep Both instead of jumping to keep.txt.
+        send_key(&mut rt, Key::Function(5), Mods::default());
+        assert!(rt.state.pending_conflict.is_some());
+        send_key(&mut rt, Key::Text("k".to_owned()), Mods::default());
+        assert!(rt.state.pending_conflict.is_none());
+        assert!(right.join("doc 2.txt").exists());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("doc.txt")
         );
 
         let _ = std::fs::remove_dir_all(&root);

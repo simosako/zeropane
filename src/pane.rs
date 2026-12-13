@@ -260,6 +260,45 @@ impl PaneState {
         self.select_index(self.selected.saturating_sub(step))
     }
 
+    /// Selects the first non-parent (`..`) entry whose name starts with `prefix_lower`
+    /// (case-insensitive).
+    ///
+    /// Returns `true` if a matching entry exists (even when it is already selected),
+    /// and `false` when `prefix_lower` is empty or no entry matches.
+    pub fn select_by_prefix(&mut self, prefix_lower: &str) -> bool {
+        if prefix_lower.is_empty() {
+            return false;
+        }
+        let Some(index) = self.entries.iter().position(|entry| {
+            entry.kind != EntryKind::Parent && entry.name.to_lowercase().starts_with(prefix_lower)
+        }) else {
+            return false;
+        };
+        let _ = self.select_index(index);
+        true
+    }
+
+    /// Cycles selection forward to the next non-parent (`..`) entry whose name starts with
+    /// `ch_lower` (case-insensitive), wrapping around to the top of the list.
+    ///
+    /// Returns `true` if the selection moved to a different entry.
+    pub fn cycle_by_char(&mut self, ch_lower: &str) -> bool {
+        if ch_lower.is_empty() || self.entries.is_empty() {
+            return false;
+        }
+        let current = self.selected.min(self.entries.len() - 1);
+        let next = (current + 1..self.entries.len())
+            .chain(0..=current)
+            .find(|&idx| {
+                let entry = &self.entries[idx];
+                entry.kind != EntryKind::Parent && entry.name.to_lowercase().starts_with(ch_lower)
+            });
+        match next {
+            Some(index) => self.select_index(index),
+            None => false,
+        }
+    }
+
     /// Computes a new vertical scroll offset if the selected row is currently outside the viewport.
     #[must_use]
     pub fn target_scroll_for_selection(&self) -> Option<f32> {
@@ -397,6 +436,113 @@ mod tests {
         assert_eq!(
             pane.selected_entry().map(|e| e.name.as_str()),
             Some("file-04.rs")
+        );
+    }
+
+    fn named_entries(names: &[(&str, EntryKind)]) -> Vec<DirEntry> {
+        let mut entries = vec![DirEntry::parent_row(PathBuf::from("/"))];
+        for &(name, kind) in names {
+            entries.push(DirEntry::from_parts(
+                name.to_owned(),
+                PathBuf::from("/work").join(name),
+                kind,
+                (kind == EntryKind::File).then_some(128),
+                "1m ago".to_owned(),
+            ));
+        }
+        entries
+    }
+
+    #[test]
+    fn select_by_prefix_jumps_case_insensitively_and_skips_parent() {
+        let entries = named_entries(&[
+            (".gitignore", EntryKind::File),
+            ("Cargo.lock", EntryKind::File),
+            ("Cargo.toml", EntryKind::File),
+            ("README.md", EntryKind::File),
+            ("src", EntryKind::Directory),
+        ]);
+        let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 0);
+
+        // Leading dot skips synthetic ".." parent row and selects ".gitignore".
+        assert!(pane.select_by_prefix("."));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some(".gitignore")
+        );
+
+        // Single-character case-insensitive match picks the first "c" entry.
+        assert!(pane.select_by_prefix("c"));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("Cargo.lock")
+        );
+
+        // Multi-character prefix refines selection to Cargo.toml.
+        assert!(pane.select_by_prefix("cargo.t"));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("Cargo.toml")
+        );
+
+        // Matching an already-selected prefix still reports true without losing selection.
+        let rev_before = pane.revision;
+        assert!(pane.select_by_prefix("cargo.t"));
+        assert_eq!(pane.revision, rev_before);
+
+        // Non-matching query and empty query preserve current selection.
+        assert!(!pane.select_by_prefix("zzz"));
+        assert!(!pane.select_by_prefix(""));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn cycle_by_char_advances_and_wraps_around_skipping_parent() {
+        let entries = named_entries(&[
+            ("alpha.txt", EntryKind::File),
+            ("ffmpeg", EntryKind::Directory),
+            ("foo.rs", EntryKind::File),
+            ("format.rs", EntryKind::File),
+            ("zebra.txt", EntryKind::File),
+        ]);
+        let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 0);
+
+        // Jump to first 'f' match ("ffmpeg"), then cycle through all 'f' entries and wrap around.
+        assert!(pane.select_by_prefix("f"));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("ffmpeg")
+        );
+
+        assert!(pane.cycle_by_char("f"));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("foo.rs")
+        );
+
+        assert!(pane.cycle_by_char("f"));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("format.rs")
+        );
+
+        // Wrap around back to "ffmpeg".
+        assert!(pane.cycle_by_char("f"));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("ffmpeg")
+        );
+
+        // Cycling a unique match or non-existent letter leaves selection unchanged and returns false.
+        assert!(pane.select_by_prefix("z"));
+        assert!(!pane.cycle_by_char("z"));
+        assert!(!pane.cycle_by_char("q"));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("zebra.txt")
         );
     }
 }
