@@ -231,6 +231,10 @@ pub struct AppState {
     pub new_folder: Option<NewFolderMeta>,
     /// Owned single-line text editor state bound to `new_folder` so `on_edit` never panics.
     pub new_folder_edit: TextEdit,
+    /// Owned single-line text editor state for the left pane's inline quick filter (`⌘F`).
+    pub left_filter_edit: TextEdit,
+    /// Owned single-line text editor state for the right pane's inline quick filter (`⌘F`).
+    pub right_filter_edit: TextEdit,
     preview_loader: Latest<PreviewOutcome>,
     preview_rev: u64,
     image_cache: Option<ImageCache>,
@@ -263,6 +267,8 @@ impl AppState {
             rename_edit: TextEdit::default(),
             new_folder: None,
             new_folder_edit: TextEdit::default(),
+            left_filter_edit: TextEdit::default(),
+            right_filter_edit: TextEdit::default(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             preview_rev: 0,
             image_cache: None,
@@ -297,6 +303,8 @@ impl AppState {
             rename_edit: TextEdit::default(),
             new_folder: None,
             new_folder_edit: TextEdit::default(),
+            left_filter_edit: TextEdit::default(),
+            right_filter_edit: TextEdit::default(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             preview_rev: 0,
             image_cache: None,
@@ -361,6 +369,31 @@ impl AppState {
         self.pane_mut(self.active)
     }
 
+    /// Borrows the quick-filter text editor state for `side`.
+    #[must_use]
+    pub const fn filter_edit(&self, side: PaneSide) -> &TextEdit {
+        match side {
+            PaneSide::Left => &self.left_filter_edit,
+            PaneSide::Right => &self.right_filter_edit,
+        }
+    }
+
+    /// Mutably borrows the quick-filter text editor state for `side`.
+    pub const fn filter_edit_mut(&mut self, side: PaneSide) -> &mut TextEdit {
+        match side {
+            PaneSide::Left => &mut self.left_filter_edit,
+            PaneSide::Right => &mut self.right_filter_edit,
+        }
+    }
+
+    /// Closes an empty quick-filter bar on `side` while preserving non-empty active filters.
+    fn close_empty_filter_bar(&mut self, side: PaneSide) {
+        if self.pane(side).filter_open && !self.pane(side).has_active_filter() {
+            self.pane_mut(side).filter_open = false;
+            *self.filter_edit_mut(side) = TextEdit::default();
+        }
+    }
+
     /// Returns the active Quick Look preview if it currently shadows `side`.
     #[must_use]
     pub fn preview_for(&self, side: PaneSide) -> Option<&PreviewState> {
@@ -373,6 +406,8 @@ impl AppState {
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
+        self.close_empty_filter_bar(self.active);
+        tx.blur();
         if self.preview.is_some() {
             self.close_preview(tx);
         }
@@ -382,7 +417,9 @@ impl AppState {
     /// Sets active focus to `side`, refreshing both panes so active/inactive highlight updates.
     pub fn set_active_pane(&mut self, side: PaneSide) {
         if self.active != side {
+            let prev = self.active;
             self.clear_type_ahead();
+            self.close_empty_filter_bar(prev);
             if self.path_jump.take().is_some() {
                 self.path_jump_edit = TextEdit::default();
             }
@@ -552,19 +589,38 @@ impl AppState {
         self.navigate_pane(PaneSide::Right, right_dir, None);
     }
 
-    /// Navigates `side` to `target_dir` off the UI thread with generation fencing.
+    /// Navigates `side` to `target_dir` off the UI thread with generation fencing and records the
+    /// departed directory onto that pane's back history stack.
     pub fn navigate_pane(
         &mut self,
         side: PaneSide,
         target_dir: PathBuf,
         select_child_name: Option<String>,
     ) {
+        self.navigate_pane_with_history(side, target_dir, select_child_name, true);
+    }
+
+    fn navigate_pane_with_history(
+        &mut self,
+        side: PaneSide,
+        target_dir: PathBuf,
+        select_child_name: Option<String>,
+        record_history: bool,
+    ) {
         self.clear_type_ahead();
         if self.rename.as_ref().is_some_and(|r| r.side == side) {
             self.rename = None;
             self.rename_edit = TextEdit::default();
         }
+        if self.new_folder.as_ref().is_some_and(|nf| nf.side == side) {
+            self.new_folder = None;
+            self.new_folder_edit = TextEdit::default();
+        }
+        *self.filter_edit_mut(side) = TextEdit::default();
         self.status_notice = None;
+        if record_history {
+            self.pane_mut(side).record_history(&target_dir);
+        }
         let generation = self
             .pane_mut(side)
             .begin_navigation(target_dir.clone(), select_child_name);
@@ -594,6 +650,42 @@ impl AppState {
                 changed
             });
         });
+    }
+
+    /// Navigates `side` back one entry in its directory history (`⌘[`), restoring cursor proximity.
+    pub fn go_back(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.set_active_pane(side);
+        let Some(entry) = self.pane_mut(side).pop_back_push_forward() else {
+            return false;
+        };
+        tx.blur();
+        self.navigate_pane_with_history(side, entry.dir, entry.selected_name, false);
+        true
+    }
+
+    /// Navigates `side` forward one entry in its directory history (`⌘]`), restoring cursor proximity.
+    pub fn go_forward(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.set_active_pane(side);
+        let Some(entry) = self.pane_mut(side).pop_forward_push_back() else {
+            return false;
+        };
+        tx.blur();
+        self.navigate_pane_with_history(side, entry.dir, entry.selected_name, false);
+        true
     }
 
     /// Applies an asynchronous directory load result for `side` if `generation` is still current.
@@ -826,6 +918,7 @@ impl AppState {
         self.clear_type_ahead();
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
+        self.close_empty_filter_bar(self.active);
         let side = self.active;
         let initial = self.display_path(side);
         let mut edit = TextEdit::new(initial);
@@ -898,6 +991,7 @@ impl AppState {
         }
         self.cancel_path_jump(tx);
         self.cancel_new_folder(tx);
+        self.close_empty_filter_bar(self.active);
 
         let side = self.active;
         let index = self.pane(side).selected;
@@ -1032,6 +1126,7 @@ impl AppState {
         }
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
+        self.close_empty_filter_bar(self.active);
 
         let side = self.active;
         let parent_dir = self.pane(side).cwd.clone();
@@ -1049,6 +1144,165 @@ impl AppState {
         self.status_notice = None;
         tx.focus(NEW_FOLDER_INPUT_KEY, true);
         true
+    }
+
+    /// Opens and focuses the inline quick-filter bar (`⌘F`) for the active pane with zero disk I/O.
+    pub fn open_quick_filter(&mut self, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+
+        let side = self.active;
+        let current_query = self.pane(side).filter_query.clone();
+        let mut edit = TextEdit::new(current_query);
+        edit.anchor = 0;
+        edit.focus = edit.text.len();
+        *self.filter_edit_mut(side) = edit;
+        self.pane_mut(side).filter_open = true;
+        self.status_notice = None;
+        tx.focus(side.filter_input_key(), true);
+        true
+    }
+
+    /// Applies the current text in `side`'s quick-filter input live in memory without disk I/O.
+    pub fn update_filter_query(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.set_active_pane(side);
+        let query = self.filter_edit(side).text.clone();
+        let show_hidden = self.show_hidden;
+        let prev_path = self.pane(side).selected_entry().map(|e| e.path.clone());
+
+        if self.pane_mut(side).set_filter_query(query, show_hidden) {
+            let scroll_y = self.pane(side).current_scroll_y();
+            tx.scroll_to_instant(side.scroll_key(), 0.0, scroll_y);
+            if let Some(target_y) = self.pane(side).target_scroll_for_selection() {
+                self.pane(side).set_scroll_y(target_y);
+                tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
+            }
+            if side == self.active && self.preview.is_some() {
+                let next_path = self.pane(side).selected_entry().map(|e| e.path.clone());
+                if prev_path != next_path {
+                    self.refresh_preview_for_active(tx);
+                }
+            }
+        }
+    }
+
+    /// Returns keyboard focus from `side`'s quick-filter input to the pane list without opening
+    /// the selected entry (`⇧Return`), keeping any non-empty filter active (or closing when empty).
+    pub fn blur_quick_filter(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.set_active_pane(side);
+        self.close_empty_filter_bar(side);
+        tx.blur();
+    }
+
+    /// Commits `side`'s quick-filter input (`Return`), blurring the input and immediately opening
+    /// or entering the selected entry unless the active filter currently has zero real matches.
+    pub fn submit_quick_filter(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.set_active_pane(side);
+        let skip_zero_match_parent =
+            self.pane(side).has_active_filter() && self.pane(side).item_count() == 0;
+        self.close_empty_filter_bar(side);
+        tx.blur();
+        if !skip_zero_match_parent {
+            let _ = self.activate_selected(side, tx);
+        }
+    }
+
+    /// Clears `side`'s quick-filter query, closes its filter bar, restores filtered entries in
+    /// memory without disk I/O, and returns focus to the pane workspace.
+    pub fn clear_quick_filter(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        let show_hidden = self.show_hidden;
+        let prev_path = self.pane(side).selected_entry().map(|e| e.path.clone());
+        *self.filter_edit_mut(side) = TextEdit::default();
+        let cleared = self.pane_mut(side).clear_filter(show_hidden);
+        if cleared {
+            let scroll_y = self.pane(side).current_scroll_y();
+            tx.scroll_to_instant(side.scroll_key(), 0.0, scroll_y);
+            if let Some(target_y) = self.pane(side).target_scroll_for_selection() {
+                self.pane(side).set_scroll_y(target_y);
+                tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
+            }
+            if side == self.active && self.preview.is_some() {
+                let next_path = self.pane(side).selected_entry().map(|e| e.path.clone());
+                if prev_path != next_path {
+                    self.refresh_preview_for_active(tx);
+                }
+            }
+            tx.blur();
+        }
+        cleared
+    }
+
+    /// Moves selection down inside `side` while the quick-filter input retains keyboard focus.
+    pub fn filter_move_down(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.set_active_pane(side);
+        if self.pane_mut(side).move_down() {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+    }
+
+    /// Moves selection up inside `side` while the quick-filter input retains keyboard focus.
+    pub fn filter_move_up(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.set_active_pane(side);
+        if self.pane_mut(side).move_up() {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+    }
+
+    /// Intercepts navigation and dismissal keys while `side`'s quick-filter input has focus.
+    pub fn handle_filter_input_key(&mut self, side: PaneSide, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let shift_only = ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
+        let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+
+        if cmd_only && is_bracket_key(&ev.key, tx.key_base(), '[') {
+            let _ = self.go_back(side, tx);
+            return true;
+        }
+        if cmd_only && is_bracket_key(&ev.key, tx.key_base(), ']') {
+            let _ = self.go_forward(side, tx);
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'f') {
+            let edit = self.filter_edit_mut(side);
+            edit.anchor = 0;
+            edit.focus = edit.text.len();
+            return true;
+        }
+
+        match &ev.key {
+            Key::Escape if no_mods => {
+                let _ = self.clear_quick_filter(side, tx);
+                true
+            }
+            Key::Enter if shift_only => {
+                self.blur_quick_filter(side, tx);
+                true
+            }
+            Key::Down if no_mods => {
+                self.filter_move_down(side, tx);
+                true
+            }
+            Key::Up if no_mods => {
+                self.filter_move_up(side, tx);
+                true
+            }
+            Key::Tab if no_mods => {
+                self.switch_active_pane(tx);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Clears any inline new-folder validation error once the user edits the folder name text.
@@ -1674,6 +1928,8 @@ impl AppState {
     ) {
         let parent = new_path.parent();
         for side in [PaneSide::Left, PaneSide::Right] {
+            self.pane_mut(side)
+                .rewrite_history_prefix(|dir| rewrite_path_prefix(dir, old_path, new_path));
             let cwd = self.pane(side).cwd.clone();
             if parent.is_some_and(|dir| same_directory(&cwd, dir)) {
                 self.refresh_pane(side, Some(new_name.to_owned()), tx);
@@ -1732,6 +1988,8 @@ impl AppState {
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
         self.set_active_pane(side);
+        self.close_empty_filter_bar(side);
+        tx.blur();
         self.status_notice = None;
 
         let is_double_click = self.last_click.is_some_and(|prev| {
@@ -1765,6 +2023,8 @@ impl AppState {
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
         self.set_active_pane(side);
+        self.close_empty_filter_bar(side);
+        tx.blur();
         self.status_notice = None;
         self.last_click = None;
 
@@ -1784,6 +2044,8 @@ impl AppState {
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
         self.set_active_pane(side);
+        self.close_empty_filter_bar(side);
+        tx.blur();
         self.status_notice = None;
         self.last_click = None;
 
@@ -2286,6 +2548,18 @@ impl AppState {
             self.toggle_sort_column(self.active, SortColumn::Modified, tx);
             return true;
         }
+        if cmd_only && is_bracket_key(&ev.key, tx.key_base(), '[') {
+            self.go_back(self.active, tx);
+            return true;
+        }
+        if cmd_only && is_bracket_key(&ev.key, tx.key_base(), ']') {
+            self.go_forward(self.active, tx);
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'f') {
+            self.open_quick_filter(tx);
+            return true;
+        }
         if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'r') {
             self.refresh_active_pane(tx);
             return true;
@@ -2341,7 +2615,9 @@ impl AppState {
                 if self.preview.is_some() {
                     self.close_preview(tx);
                     true
-                } else if self.active_pane_mut().clear_selection() {
+                } else if self.active_pane_mut().clear_selection()
+                    || self.clear_quick_filter(self.active, tx)
+                {
                     self.status_notice = None;
                     true
                 } else {
@@ -2574,6 +2850,14 @@ fn is_period_key(key: &Key, key_base: Option<char>) -> bool {
     }
     matches!(key, Key::Command('.') | Key::Command('>'))
         || matches!(key, Key::Text(s) if s == "." || s == ">")
+}
+
+fn is_bracket_key(key: &Key, key_base: Option<char>, target: char) -> bool {
+    if key_base == Some(target) {
+        return true;
+    }
+    matches!(key, Key::Command(c) if *c == target)
+        || matches!(key, Key::Text(s) if s.len() == 1 && s.starts_with(target))
 }
 
 fn is_digit_key(key: &Key, key_base: Option<char>, digit: char) -> bool {
@@ -4662,6 +4946,292 @@ mod tests {
         rt.frame(0.0);
         assert!(paste_dst.join("alpha.txt").is_file());
         assert!(paste_dst.join("gamma.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_shortcuts_navigate_independently_and_restore_selection_and_recover_errors() {
+        let (root, dir_a, right_dir) = temp_workspace("history-nav");
+        let dir_b = root.join("dir_b");
+        let dir_c = root.join("dir_c");
+        std::fs::create_dir(&dir_b).expect("create dir_b");
+        std::fs::create_dir(&dir_c).expect("create dir_c");
+        std::fs::write(dir_a.join("alpha.txt"), "a").expect("write alpha");
+        std::fs::write(dir_a.join("beta.txt"), "b").expect("write beta");
+        std::fs::write(dir_b.join("gamma.txt"), "g").expect("write gamma");
+        std::fs::write(dir_c.join("delta.txt"), "d").expect("write delta");
+        std::fs::write(right_dir.join("stay.txt"), "s").expect("write stay");
+
+        let mut rt = runtime_with_keys(real_dir_state(&dir_a, &right_dir));
+        // Select beta.txt (index 2) in dir_a.
+        let _ = rt.state.left.select_index(2);
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("beta.txt")
+        );
+
+        // Navigate left: dir_a -> dir_b -> dir_c.
+        rt.state.navigate_pane(PaneSide::Left, dir_b.clone(), None);
+        let gen_b = rt.state.left.load_gen;
+        let entries_b = fs::read_directory_entries(&dir_b, SystemTime::now()).expect("read b");
+        assert!(
+            rt.state
+                .apply_load_result(PaneSide::Left, gen_b, Ok(entries_b))
+        );
+        let _ = rt.state.left.select_index(1); // gamma.txt
+
+        rt.state.navigate_pane(PaneSide::Left, dir_c.clone(), None);
+        let gen_c = rt.state.left.load_gen;
+        let entries_c = fs::read_directory_entries(&dir_c, SystemTime::now()).expect("read c");
+        assert!(
+            rt.state
+                .apply_load_result(PaneSide::Left, gen_c, Ok(entries_c))
+        );
+
+        assert!(rt.state.left.can_go_back());
+        assert!(!rt.state.left.can_go_forward());
+        assert!(!rt.state.right.can_go_back());
+
+        // Cmd+[ goes back to dir_b and schedules gamma.txt selection.
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Command('['),
+                    mods: rune::Mods::CMD,
+                },
+                tx,
+            ));
+        });
+        assert_eq!(rt.state.left.cwd, dir_b);
+        assert_eq!(
+            rt.state.left.pending_select_name.as_deref(),
+            Some("gamma.txt")
+        );
+        let gen_back1 = rt.state.left.load_gen;
+        let entries_b2 = fs::read_directory_entries(&dir_b, SystemTime::now()).expect("read b2");
+        assert!(
+            rt.state
+                .apply_load_result(PaneSide::Left, gen_back1, Ok(entries_b2))
+        );
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("gamma.txt")
+        );
+        assert!(rt.state.left.can_go_forward());
+
+        // Cmd+[ again returns to dir_a and restores beta.txt; right pane stays untouched.
+        rt.update(|s, tx| {
+            assert!(s.go_back(PaneSide::Left, tx));
+        });
+        assert_eq!(rt.state.left.cwd, dir_a);
+        assert_eq!(
+            rt.state.left.pending_select_name.as_deref(),
+            Some("beta.txt")
+        );
+        assert_eq!(rt.state.right.cwd, right_dir);
+        assert!(!rt.state.left.can_go_back());
+
+        // No-op at stack bound.
+        rt.update(|s, tx| {
+            assert!(!s.go_back(PaneSide::Left, tx));
+        });
+
+        // Cmd+] goes forward to dir_b.
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Command(']'),
+                    mods: rune::Mods::CMD,
+                },
+                tx,
+            ));
+        });
+        assert_eq!(rt.state.left.cwd, dir_b);
+
+        // Deleting dir_c externally and going forward surfaces non-crashing Error while Back works.
+        std::fs::remove_dir_all(&dir_c).expect("remove dir_c");
+        rt.update(|s, tx| {
+            assert!(s.go_forward(PaneSide::Left, tx));
+        });
+        assert_eq!(rt.state.left.cwd, dir_c);
+        let gen_missing = rt.state.left.load_gen;
+        let err_res = fs::read_directory_entries(&dir_c, SystemTime::now());
+        assert!(err_res.is_err());
+        assert!(
+            rt.state
+                .apply_load_result(PaneSide::Left, gen_missing, err_res)
+        );
+        assert!(matches!(rt.state.left.load_state, PaneLoadState::Error(_)));
+        rt.update(|s, tx| {
+            assert!(s.go_back(PaneSide::Left, tx));
+        });
+        assert_eq!(rt.state.left.cwd, dir_b);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quick_filter_keyboard_flow_esc_priority_pane_switch_and_quick_look() {
+        let (root, left, right) = temp_workspace("quick-filter-flow");
+        let sub_dir = left.join("docs_sub");
+        std::fs::create_dir_all(&sub_dir).expect("create sub dir");
+        std::fs::write(sub_dir.join("inside.txt"), "inside\n").expect("write inside");
+        std::fs::write(left.join("alpha.rs"), "fn alpha() {}\n").expect("write alpha");
+        std::fs::write(left.join("beta.rs"), "fn beta() {}\n").expect("write beta");
+        std::fs::write(left.join("notes.md"), "# notes\n").expect("write notes");
+        std::fs::write(right.join("other.txt"), "hello\n").expect("write other");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        let _ = rt.state.left.select_index(0); // `..`
+
+        // Cmd+F opens quick filter on active pane.
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Command('f'),
+                    mods: rune::Mods::CMD,
+                },
+                tx,
+            ));
+        });
+        assert!(rt.state.left.filter_open);
+
+        // Live typing "rs" narrows entries to `..`, alpha.rs, beta.rs and jumps cursor to alpha.rs.
+        rt.update(|s, tx| {
+            s.left_filter_edit = TextEdit::new("rs".to_owned());
+            s.update_filter_query(PaneSide::Left, tx);
+        });
+        let names: Vec<&str> = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["..", "alpha.rs", "beta.rs"]);
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("alpha.rs")
+        );
+
+        // Down arrow in filter input moves selection to beta.rs.
+        rt.update(|s, tx| {
+            assert!(s.handle_filter_input_key(
+                PaneSide::Left,
+                &KeyEvent {
+                    key: Key::Down,
+                    mods: rune::Mods::NONE,
+                },
+                tx,
+            ));
+        });
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("beta.rs")
+        );
+
+        // Shift+Return blurs focus back to the filtered list without opening beta.rs.
+        rt.update(|s, tx| {
+            assert!(s.handle_filter_input_key(
+                PaneSide::Left,
+                &KeyEvent {
+                    key: Key::Enter,
+                    mods: rune::Mods::SHIFT,
+                },
+                tx,
+            ));
+        });
+        assert!(rt.state.left.has_active_filter());
+
+        // Space opens Quick Look on filtered entry, Cmd+A selects only filtered real entries.
+        rt.update(|s, tx| s.toggle_preview(tx));
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some("beta.rs")
+        );
+        rt.update(|s, tx| s.select_all_active(tx));
+        assert_eq!(rt.state.left.action_targets().len(), 2);
+
+        // Esc priority: 1) closes Quick Look, 2) clears multi-selection, 3) clears quick filter.
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: rune::Mods::NONE,
+                },
+                tx,
+            ));
+        });
+        assert!(rt.state.preview.is_none());
+        assert!(rt.state.left.has_multi_selection());
+        assert!(rt.state.left.has_active_filter());
+
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: rune::Mods::NONE,
+                },
+                tx,
+            ));
+        });
+        assert!(!rt.state.left.has_multi_selection());
+        assert!(rt.state.left.has_active_filter());
+
+        // Switching panes preserves non-empty filter on Left; opening empty filter on Right and
+        // switching back auto-closes the empty filter bar on Right.
+        rt.update(|s, tx| s.switch_active_pane(tx));
+        assert_eq!(rt.state.active, PaneSide::Right);
+        assert!(rt.state.left.has_active_filter());
+        rt.update(|s, tx| {
+            assert!(s.open_quick_filter(tx));
+        });
+        assert!(rt.state.right.filter_open);
+        rt.update(|s, tx| s.switch_active_pane(tx));
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert!(!rt.state.right.filter_open);
+        assert!(rt.state.left.has_active_filter());
+
+        // Third Esc on Left clears the quick filter and restores all 4 real items in memory.
+        rt.update(|s, tx| {
+            assert!(s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: rune::Mods::NONE,
+                },
+                tx,
+            ));
+        });
+        assert!(!rt.state.left.has_active_filter());
+        assert!(!rt.state.left.filter_open);
+        assert_eq!(rt.state.left.item_count(), 4);
+
+        // Return on zero-match query blurs safely without navigating up to `..`.
+        rt.update(|s, tx| {
+            assert!(s.open_quick_filter(tx));
+            s.left_filter_edit = TextEdit::new("zzzz-no-match".to_owned());
+            s.update_filter_query(PaneSide::Left, tx);
+            s.submit_quick_filter(PaneSide::Left, tx);
+        });
+        assert_eq!(rt.state.left.cwd, left);
+        assert!(rt.state.left.has_active_filter());
+
+        // Filtering to a folder and pressing Return enters the folder immediately in one press
+        // and clears the quick filter.
+        rt.update(|s, tx| {
+            assert!(s.open_quick_filter(tx));
+            s.left_filter_edit = TextEdit::new("docs".to_owned());
+            s.update_filter_query(PaneSide::Left, tx);
+            assert_eq!(
+                s.left.selected_entry().map(|e| e.name.as_str()),
+                Some("docs_sub")
+            );
+            s.submit_quick_filter(PaneSide::Left, tx);
+        });
+        assert_eq!(rt.state.left.cwd, sub_dir);
+        assert!(!rt.state.left.has_active_filter());
+        assert!(!rt.state.left.filter_open);
 
         let _ = std::fs::remove_dir_all(&root);
     }

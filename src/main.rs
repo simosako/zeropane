@@ -167,6 +167,10 @@ fn apply_demo_scene(state: &mut AppState, active: PaneSide) {
     state.path_jump_edit = TextEdit::default();
     state.rename = None;
     state.rename_edit = TextEdit::default();
+    state.new_folder = None;
+    state.new_folder_edit = TextEdit::default();
+    state.left_filter_edit = TextEdit::default();
+    state.right_filter_edit = TextEdit::default();
 }
 
 fn scene_default(state: &mut AppState) {
@@ -431,6 +435,18 @@ fn scene_conflict_batch(state: &mut AppState) {
     });
 }
 
+fn scene_quick_filter(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    state
+        .left
+        .record_history(std::path::Path::new("/Users/sim/Projects/zeropane/src"));
+    state.left.filter_open = true;
+    state.left_filter_edit = TextEdit::new("rs".to_owned());
+    let _ = state
+        .left
+        .set_filter_query("rs".to_owned(), state.show_hidden);
+}
+
 fn fallback_state() -> AppState {
     AppState::new(fs::default_start_dir(), fs::home_dir(), None)
 }
@@ -472,6 +488,7 @@ fn main() {
             ("sorted-hidden", scene_sorted_hidden),
             ("multi-select", scene_multi_select),
             ("conflict-batch", scene_conflict_batch),
+            ("quick-filter", scene_quick_filter),
         ],
         ..AppSpec::new("zeropane", DEFAULT_WINDOW_SIZE, fallback_state, ui::view)
     };
@@ -495,12 +512,42 @@ fn main() {
             },
         ))
         .menu_item(menu_item_with_shortcut(
+            "Filter…",
+            "view-quick-filter",
+            "View",
+            "cmd+f",
+            |state, tx| {
+                let _ = state.open_quick_filter(tx);
+                tx.instant();
+            },
+        ))
+        .menu_item(menu_item_with_shortcut(
             "Toggle Hidden Files",
             "view-toggle-hidden",
             "View",
             "cmd+shift+.",
             |state, tx| {
                 state.toggle_show_hidden(tx);
+                tx.instant();
+            },
+        ))
+        .menu_item(menu_item_with_shortcut(
+            "Back",
+            "go-back",
+            "Go",
+            "cmd+[",
+            |state, tx| {
+                let _ = state.go_back(state.active, tx);
+                tx.instant();
+            },
+        ))
+        .menu_item(menu_item_with_shortcut(
+            "Forward",
+            "go-forward",
+            "Go",
+            "cmd+]",
+            |state, tx| {
+                let _ = state.go_forward(state.active, tx);
                 tx.instant();
             },
         ))
@@ -556,5 +603,36 @@ mod tests {
             Some("shift+super+period")
         );
         assert!(toggle_hidden.is_keys_first());
+
+        let quick_filter =
+            menu_item_with_shortcut("Filter…", "view-quick-filter", "View", "cmd+f", |_, _| {});
+        assert_eq!(
+            quick_filter
+                .key_equivalent_shortcut()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("super+f")
+        );
+        assert!(quick_filter.is_keys_first());
+
+        let go_back = menu_item_with_shortcut("Back", "go-back", "Go", "cmd+[", |_, _| {});
+        assert_eq!(
+            go_back
+                .key_equivalent_shortcut()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("super+bracketleft")
+        );
+        assert!(go_back.is_keys_first());
+
+        let go_forward = menu_item_with_shortcut("Forward", "go-forward", "Go", "cmd+]", |_, _| {});
+        assert_eq!(
+            go_forward
+                .key_equivalent_shortcut()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("super+bracketright")
+        );
+        assert!(go_forward.is_keys_first());
     }
 }

@@ -1,6 +1,6 @@
 //! Per-pane directory state, cursor navigation, and viewport scroll math.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,6 +14,16 @@ pub const ROW_HEIGHT: f32 = 28.0;
 
 /// Default visible row count assumed for `PageUp`/`PageDown` before layout reports viewport height.
 const DEFAULT_PAGE_ROWS: usize = 16;
+
+/// Maximum number of back or forward directory history entries retained per pane.
+pub const MAX_HISTORY_LEN: usize = 64;
+
+/// A single directory navigation history snapshot preserving cursor proximity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub dir: PathBuf,
+    pub selected_name: Option<String>,
+}
 
 /// Identifies one of the two side-by-side file panes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,6 +59,15 @@ impl PaneSide {
             Self::Right => "pane-right-scroll",
         }
     }
+
+    /// Stable element key for this pane's inline quick-filter text input.
+    #[must_use]
+    pub const fn filter_input_key(self) -> &'static str {
+        match self {
+            Self::Left => "pane-left-filter-input",
+            Self::Right => "pane-right-filter-input",
+        }
+    }
 }
 
 /// Loading lifecycle of a pane's directory read.
@@ -64,8 +83,17 @@ pub enum PaneLoadState {
 pub struct PaneState {
     pub cwd: PathBuf,
     pub entries: Vec<DirEntry>,
-    /// Dotfiles moved out of `entries` when hidden files are toggled off (zero cloning/duplication).
-    hidden_entries: Vec<DirEntry>,
+    /// Loaded entries currently excluded from `entries` by hidden-files toggle or quick filter
+    /// (moved by value with zero entry cloning).
+    stashed_entries: Vec<DirEntry>,
+    /// Active case-insensitive substring quick-filter query for this pane's current directory.
+    pub filter_query: String,
+    /// Whether this pane's inline quick-filter bar is explicitly open.
+    pub filter_open: bool,
+    /// Bounded per-pane Back navigation history stack (newest at back).
+    back_history: VecDeque<HistoryEntry>,
+    /// Bounded per-pane Forward navigation history stack (newest at back).
+    forward_history: Vec<HistoryEntry>,
     /// Independent per-pane sort column and direction (defaults to `Name` ascending).
     pub sort: SortSpec,
     pub selected: usize,
@@ -94,7 +122,11 @@ impl PaneState {
         Self {
             cwd,
             entries: Vec::new(),
-            hidden_entries: Vec::new(),
+            stashed_entries: Vec::new(),
+            filter_query: String::new(),
+            filter_open: false,
+            back_history: VecDeque::new(),
+            forward_history: Vec::new(),
             sort: SortSpec::default(),
             selected: 0,
             selected_paths: HashSet::new(),
@@ -120,7 +152,11 @@ impl PaneState {
         Self {
             cwd,
             entries,
-            hidden_entries: Vec::new(),
+            stashed_entries: Vec::new(),
+            filter_query: String::new(),
+            filter_open: false,
+            back_history: VecDeque::new(),
+            forward_history: Vec::new(),
             sort: SortSpec::default(),
             selected: clamped,
             selected_paths: HashSet::new(),
@@ -146,6 +182,78 @@ impl PaneState {
         self.scroll_y.store(y.max(0.0).to_bits(), Ordering::Relaxed);
     }
 
+    /// Returns `true` when this pane has at least one Back history entry.
+    #[must_use]
+    pub fn can_go_back(&self) -> bool {
+        !self.back_history.is_empty()
+    }
+
+    /// Returns `true` when this pane has at least one Forward history entry.
+    #[must_use]
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward_history.is_empty()
+    }
+
+    /// Captures the pane's current directory and selected non-parent entry name for history.
+    #[must_use]
+    pub fn current_history_entry(&self) -> HistoryEntry {
+        let selected_name = self
+            .selected_entry()
+            .filter(|entry| entry.kind != EntryKind::Parent)
+            .map(|entry| entry.name.clone());
+        HistoryEntry {
+            dir: self.cwd.clone(),
+            selected_name,
+        }
+    }
+
+    /// Records the current directory onto the back stack when navigating to a different directory,
+    /// clearing the forward stack and respecting [`MAX_HISTORY_LEN`].
+    pub fn record_history(&mut self, target_dir: &Path) {
+        if target_dir == self.cwd {
+            return;
+        }
+        if self.back_history.len() >= MAX_HISTORY_LEN {
+            self.back_history.pop_front();
+        }
+        self.back_history.push_back(self.current_history_entry());
+        self.forward_history.clear();
+    }
+
+    /// Pops the most recent Back history entry and pushes the current directory onto Forward.
+    pub fn pop_back_push_forward(&mut self) -> Option<HistoryEntry> {
+        let target = self.back_history.pop_back()?;
+        if self.forward_history.len() >= MAX_HISTORY_LEN {
+            self.forward_history.remove(0);
+        }
+        self.forward_history.push(self.current_history_entry());
+        Some(target)
+    }
+
+    /// Pops the most recent Forward history entry and pushes the current directory onto Back.
+    pub fn pop_forward_push_back(&mut self) -> Option<HistoryEntry> {
+        let target = self.forward_history.pop()?;
+        if self.back_history.len() >= MAX_HISTORY_LEN {
+            self.back_history.pop_front();
+        }
+        self.back_history.push_back(self.current_history_entry());
+        Some(target)
+    }
+
+    /// Rewrites matching directory path prefixes across both history stacks (e.g., after inline rename).
+    pub fn rewrite_history_prefix(&mut self, rewrite: impl Fn(&Path) -> Option<PathBuf>) {
+        for entry in &mut self.back_history {
+            if let Some(updated) = rewrite(&entry.dir) {
+                entry.dir = updated;
+            }
+        }
+        for entry in &mut self.forward_history {
+            if let Some(updated) = rewrite(&entry.dir) {
+                entry.dir = updated;
+            }
+        }
+    }
+
     /// Marks the start of a new directory navigation, returning the new generation token.
     pub fn begin_navigation(
         &mut self,
@@ -154,6 +262,9 @@ impl PaneState {
     ) -> u64 {
         self.load_gen = self.load_gen.wrapping_add(1).max(1);
         self.cwd = target_dir;
+        self.stashed_entries.clear();
+        self.filter_query.clear();
+        self.filter_open = false;
         self.pending_select_name = select_child_name;
         self.pending_fallback_index = None;
         self.selected_paths.clear();
@@ -175,7 +286,7 @@ impl PaneState {
     }
 
     /// Applies an asynchronous directory load result if `generation` matches the latest request,
-    /// partitioning hidden dotfiles according to `show_hidden` and sorting by this pane's `sort`.
+    /// partitioning hidden dotfiles and active quick-filter exclusions and sorting by this pane's `sort`.
     ///
     /// Returns `true` when the state changed (stale results are ignored and return `false`).
     pub fn apply_load_result(
@@ -190,16 +301,17 @@ impl PaneState {
         let fallback_index = self.pending_fallback_index.take();
         match result {
             Ok(raw_entries) => {
-                self.hidden_entries.clear();
-                let mut visible = if show_hidden {
+                self.stashed_entries.clear();
+                let filter_lower = self.filter_query.to_lowercase();
+                let mut visible = if show_hidden && filter_lower.is_empty() {
                     raw_entries
                 } else {
                     let mut kept = Vec::with_capacity(raw_entries.len());
                     for entry in raw_entries {
-                        if fs::is_hidden_entry(&entry) {
-                            self.hidden_entries.push(entry);
-                        } else {
+                        if entry_matches_view(&entry, show_hidden, &filter_lower) {
                             kept.push(entry);
+                        } else {
+                            self.stashed_entries.push(entry);
                         }
                     }
                     kept
@@ -210,7 +322,18 @@ impl PaneState {
                 let next_selected = desired_name
                     .as_deref()
                     .and_then(|name| visible.iter().position(|entry| entry.name == name))
-                    .unwrap_or_else(|| fallback_index.unwrap_or(0));
+                    .unwrap_or_else(|| {
+                        if let Some(fallback) = fallback_index {
+                            fallback
+                        } else if !filter_lower.is_empty() {
+                            visible
+                                .iter()
+                                .position(|entry| entry.kind != EntryKind::Parent)
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        }
+                    });
                 self.entries = visible;
                 self.selected = if self.entries.is_empty() {
                     0
@@ -230,7 +353,7 @@ impl PaneState {
             Err(message) => {
                 self.pending_select_name = None;
                 self.entries.clear();
-                self.hidden_entries.clear();
+                self.stashed_entries.clear();
                 self.selected = 0;
                 self.selected_paths.clear();
                 self.selection_anchor = None;
@@ -242,41 +365,142 @@ impl PaneState {
         true
     }
 
-    /// Shows or hides dotfiles in memory without disk I/O or entry cloning.
+    /// Shows or hides dotfiles in memory without disk I/O or entry cloning, composing with any
+    /// active quick filter on this pane.
     ///
     /// Preserves selection on the same entry when still visible (or clamps to the nearest surviving
     /// row when the selected entry becomes hidden). Returns `true` if visible rows changed.
     pub fn set_show_hidden(&mut self, show_hidden: bool) -> bool {
-        let selected_name = self.selected_entry().map(|entry| entry.name.clone());
+        self.repartition_entries(show_hidden, false)
+    }
+
+    /// Updates this pane's in-memory case-insensitive substring quick filter with zero disk I/O
+    /// and zero entry cloning.
+    ///
+    /// Returns `true` when visible rows or selection changed.
+    pub fn set_filter_query(&mut self, query: String, show_hidden: bool) -> bool {
+        if self.filter_query == query {
+            return false;
+        }
+        let prefer_real_match = !query.is_empty();
+        self.filter_query = query;
+        self.repartition_entries(show_hidden, prefer_real_match)
+    }
+
+    /// Clears this pane's quick-filter query and closes the filter bar, restoring any filtered-out
+    /// entries matching `show_hidden` in memory without disk I/O.
+    ///
+    /// Returns `true` if the filter was open or non-empty.
+    pub fn clear_filter(&mut self, show_hidden: bool) -> bool {
+        if !self.filter_open && self.filter_query.is_empty() {
+            return false;
+        }
+        self.filter_open = false;
+        let had_query = !self.filter_query.is_empty();
+        self.filter_query.clear();
+        if had_query {
+            let _ = self.repartition_entries(show_hidden, false);
+        }
+        true
+    }
+
+    /// Returns `true` when this pane has a non-empty quick-filter query applied.
+    #[must_use]
+    pub fn has_active_filter(&self) -> bool {
+        !self.filter_query.is_empty()
+    }
+
+    /// Returns `true` when this pane should render its inline quick-filter bar.
+    #[must_use]
+    pub fn shows_filter_bar(&self) -> bool {
+        self.filter_open || !self.filter_query.is_empty()
+    }
+
+    /// Returns total real filesystem items respecting `show_hidden` (both visible and filtered-out),
+    /// with zero allocations.
+    #[must_use]
+    pub fn unfiltered_item_count(&self, show_hidden: bool) -> usize {
+        self.entries
+            .iter()
+            .chain(self.stashed_entries.iter())
+            .filter(|entry| {
+                entry.kind != EntryKind::Parent && (show_hidden || !fs::is_hidden_entry(entry))
+            })
+            .count()
+    }
+
+    /// Moves entries between `entries` and `stashed_entries` by value (zero cloning) to match
+    /// `(show_hidden, self.filter_query)`, re-sorting visible rows and preserving selection.
+    fn repartition_entries(&mut self, show_hidden: bool, prefer_real_match: bool) -> bool {
+        let prev_selected = self
+            .selected_entry()
+            .map(|entry| (entry.kind, entry.name.clone()));
         let anchor_path = self
             .selection_anchor
             .and_then(|idx| self.entries.get(idx))
             .map(|entry| entry.path.clone());
         let prev_index = self.selected;
 
-        if show_hidden {
-            if self.hidden_entries.is_empty() {
-                return false;
+        let filter_lower = self.filter_query.to_lowercase();
+        let existing_visible = std::mem::take(&mut self.entries);
+        let existing_stashed = std::mem::take(&mut self.stashed_entries);
+
+        let mut next_visible = Vec::with_capacity(existing_visible.len());
+        let mut next_stashed = Vec::with_capacity(existing_stashed.len());
+        let mut membership_changed = false;
+
+        for entry in existing_visible {
+            if entry_matches_view(&entry, show_hidden, &filter_lower) {
+                next_visible.push(entry);
+            } else {
+                next_stashed.push(entry);
+                membership_changed = true;
             }
-            self.entries.append(&mut self.hidden_entries);
-            fs::sort_entries(&mut self.entries, self.sort);
-        } else {
-            if !self.entries.iter().any(fs::is_hidden_entry) {
-                return false;
+        }
+        for entry in existing_stashed {
+            if entry_matches_view(&entry, show_hidden, &filter_lower) {
+                next_visible.push(entry);
+                membership_changed = true;
+            } else {
+                next_stashed.push(entry);
             }
-            let existing = std::mem::take(&mut self.entries);
-            let mut visible = Vec::with_capacity(existing.len());
-            for entry in existing {
-                if fs::is_hidden_entry(&entry) {
-                    self.hidden_entries.push(entry);
-                } else {
-                    visible.push(entry);
-                }
-            }
-            self.entries = visible;
         }
 
-        self.restore_selection_after_transform(selected_name.as_deref(), prev_index);
+        if membership_changed {
+            fs::sort_entries(&mut next_visible, self.sort);
+        }
+
+        self.entries = next_visible;
+        self.stashed_entries = next_stashed;
+
+        if prefer_real_match && !filter_lower.is_empty() {
+            if self.entries.is_empty() {
+                self.selected = 0;
+            } else {
+                let preserved_real = prev_selected
+                    .as_ref()
+                    .filter(|(kind, _)| *kind != EntryKind::Parent)
+                    .and_then(|(_, name)| {
+                        self.entries.iter().position(|entry| entry.name == *name)
+                    });
+                self.selected = preserved_real
+                    .or_else(|| {
+                        self.entries
+                            .iter()
+                            .position(|entry| entry.kind != EntryKind::Parent)
+                    })
+                    .unwrap_or(0);
+            }
+        } else {
+            let prev_name = prev_selected.as_ref().map(|(_, name)| name.as_str());
+            self.restore_selection_after_transform(prev_name, prev_index);
+        }
+
+        let selection_changed = self.selected != prev_index;
+        if !membership_changed && !selection_changed {
+            return false;
+        }
+
         self.restore_anchor_by_path(anchor_path.as_deref());
         self.prune_selection_to_visible();
         self.clamp_scroll_to_bounds();
@@ -697,6 +921,19 @@ impl PaneState {
     }
 }
 
+fn entry_matches_view(entry: &DirEntry, show_hidden: bool, filter_lower: &str) -> bool {
+    if entry.kind == EntryKind::Parent {
+        return true;
+    }
+    if !show_hidden && fs::is_hidden_entry(entry) {
+        return false;
+    }
+    if filter_lower.is_empty() {
+        return true;
+    }
+    entry.name.to_lowercase().contains(filter_lower)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,7 +1166,7 @@ mod tests {
         assert!(pane.set_show_hidden(false));
         let visible_names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(visible_names, vec!["..", "src", "Cargo.toml"]);
-        assert_eq!(pane.hidden_entries.len(), 2);
+        assert_eq!(pane.stashed_entries.len(), 2);
         assert_eq!(
             pane.selected_entry().map(|e| e.name.as_str()),
             Some("Cargo.toml")
@@ -942,7 +1179,7 @@ mod tests {
         assert!(pane.set_show_hidden(true));
         let all_names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(all_names, vec!["..", ".git", "src", ".env", "Cargo.toml"]);
-        assert!(pane.hidden_entries.is_empty());
+        assert!(pane.stashed_entries.is_empty());
 
         // Select a dotfile (".env"), then hide dotfiles: selection clamps cleanly to surviving row.
         assert!(pane.select_by_prefix(".env"));
@@ -1056,7 +1293,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["..", "a.txt", "b.txt"]
         );
-        assert_eq!(pane.hidden_entries.len(), 1);
+        assert_eq!(pane.stashed_entries.len(), 1);
     }
 
     #[test]
@@ -1211,5 +1448,185 @@ mod tests {
         // Full directory navigation clears multi-selection.
         let _ = pane.begin_navigation(PathBuf::from("/other"), None);
         assert!(!pane.has_multi_selection());
+    }
+
+    #[test]
+    fn history_records_bounds_dedups_and_restores_cursor_names() {
+        let entries = named_entries(&[
+            ("alpha.txt", EntryKind::File),
+            ("beta.txt", EntryKind::File),
+        ]);
+        let mut pane = PaneState::with_entries(PathBuf::from("/a"), entries, 2);
+        assert!(!pane.can_go_back());
+        assert!(!pane.can_go_forward());
+
+        // Duplicate navigation to the same directory does not push onto back stack.
+        pane.record_history(Path::new("/a"));
+        assert!(!pane.can_go_back());
+
+        // Navigate /a (beta.txt selected) -> /b -> /c.
+        pane.record_history(Path::new("/b"));
+        let _ = pane.begin_navigation(PathBuf::from("/b"), None);
+        pane.entries = named_entries(&[("gamma.txt", EntryKind::File)]);
+        pane.selected = 1;
+        pane.record_history(Path::new("/c"));
+        let _ = pane.begin_navigation(PathBuf::from("/c"), None);
+
+        assert!(pane.can_go_back());
+        assert!(!pane.can_go_forward());
+
+        // Pop Back -> /b with gamma.txt preserved, /c pushed to Forward.
+        let back1 = pane.pop_back_push_forward().expect("back entry");
+        assert_eq!(back1.dir, PathBuf::from("/b"));
+        assert_eq!(back1.selected_name.as_deref(), Some("gamma.txt"));
+        assert!(pane.can_go_forward());
+        let _ = pane.begin_navigation(back1.dir, back1.selected_name);
+
+        // Pop Back -> /a with beta.txt preserved.
+        let back2 = pane.pop_back_push_forward().expect("second back entry");
+        assert_eq!(back2.dir, PathBuf::from("/a"));
+        assert_eq!(back2.selected_name.as_deref(), Some("beta.txt"));
+        assert!(!pane.can_go_back());
+        let _ = pane.begin_navigation(back2.dir, back2.selected_name);
+
+        // Pop Forward -> /b.
+        let fwd1 = pane.pop_forward_push_back().expect("forward entry");
+        assert_eq!(fwd1.dir, PathBuf::from("/b"));
+        assert!(pane.can_go_back());
+        assert!(pane.can_go_forward());
+        let _ = pane.begin_navigation(fwd1.dir, fwd1.selected_name);
+
+        // New non-history navigation clears Forward stack.
+        pane.record_history(Path::new("/d"));
+        assert!(!pane.can_go_forward());
+
+        // Bounded stack cap (MAX_HISTORY_LEN) evicts oldest entries.
+        for i in 0..(MAX_HISTORY_LEN + 10) {
+            let next = PathBuf::from(format!("/dir-{i}"));
+            pane.record_history(&next);
+            pane.cwd = next;
+        }
+        assert_eq!(pane.back_history.len(), MAX_HISTORY_LEN);
+        assert_eq!(
+            pane.back_history.front().map(|e| &e.dir),
+            Some(&PathBuf::from("/dir-9"))
+        );
+
+        // Prefix rewrite updates matching ancestors across stacks.
+        pane.rewrite_history_prefix(|p| {
+            p.strip_prefix("/dir-9")
+                .ok()
+                .map(|rest| PathBuf::from("/renamed-9").join(rest))
+        });
+        assert_eq!(
+            pane.back_history.front().map(|e| &e.dir),
+            Some(&PathBuf::from("/renamed-9"))
+        );
+    }
+
+    #[test]
+    fn quick_filter_partitions_in_memory_and_composes_with_hidden_sort_and_refresh() {
+        let entries = vec![
+            DirEntry::parent_row(PathBuf::from("/")),
+            DirEntry::from_parts(
+                "src".to_owned(),
+                PathBuf::from("/work/src"),
+                EntryKind::Directory,
+                None,
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                ".rustfmt.toml".to_owned(),
+                PathBuf::from("/work/.rustfmt.toml"),
+                EntryKind::File,
+                Some(80),
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "Cargo.toml".to_owned(),
+                PathBuf::from("/work/Cargo.toml"),
+                EntryKind::File,
+                Some(400),
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "main.rs".to_owned(),
+                PathBuf::from("/work/main.rs"),
+                EntryKind::File,
+                Some(1200),
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "README.md".to_owned(),
+                PathBuf::from("/work/README.md"),
+                EntryKind::File,
+                Some(900),
+                "1m ago".to_owned(),
+            ),
+        ];
+        // Start with cursor on `..` (index 0).
+        let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 0);
+        assert_eq!(pane.unfiltered_item_count(true), 5);
+        assert_eq!(pane.unfiltered_item_count(false), 4);
+
+        // Filtering by "TOML" (case-insensitive) keeps `..`, `.rustfmt.toml`, and `Cargo.toml`,
+        // and jumps selection off `..` onto the first matching real entry.
+        assert!(pane.set_filter_query("TOML".to_owned(), true));
+        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["..", ".rustfmt.toml", "Cargo.toml"]);
+        assert_eq!(pane.selected, 1);
+        assert_eq!(pane.item_count(), 2);
+        assert_eq!(pane.unfiltered_item_count(true), 5);
+
+        // Hiding dotfiles while filtered removes `.rustfmt.toml` and preserves `Cargo.toml`.
+        assert!(pane.set_show_hidden(false));
+        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["..", "Cargo.toml"]);
+        assert_eq!(pane.selected, 1);
+        assert_eq!(pane.unfiltered_item_count(false), 4);
+
+        // Clearing filter restores all non-hidden entries cleanly without disk I/O.
+        assert!(pane.clear_filter(false));
+        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["..", "src", "Cargo.toml", "main.rs", "README.md"]
+        );
+
+        // Re-applying filter while hidden files are off shows only `Cargo.toml`, then revealing
+        // hidden files brings `.rustfmt.toml` into the filtered view cleanly.
+        assert!(pane.set_filter_query("toml".to_owned(), false));
+        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["..", "Cargo.toml"]);
+        assert!(pane.set_show_hidden(true));
+        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["..", ".rustfmt.toml", "Cargo.toml"]);
+        let gen_id = pane.begin_refresh(None, 1);
+        let refreshed = vec![
+            DirEntry::parent_row(PathBuf::from("/")),
+            DirEntry::from_parts(
+                "build.toml".to_owned(),
+                PathBuf::from("/work/build.toml"),
+                EntryKind::File,
+                Some(300),
+                "now".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "README.md".to_owned(),
+                PathBuf::from("/work/README.md"),
+                EntryKind::File,
+                Some(900),
+                "1m ago".to_owned(),
+            ),
+        ];
+        assert!(pane.apply_load_result(gen_id, Ok(refreshed), true));
+        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["..", "build.toml"]);
+        assert_eq!(pane.unfiltered_item_count(true), 2);
+
+        // Navigating to a new directory clears the active filter cleanly.
+        let _ = pane.begin_navigation(PathBuf::from("/next"), None);
+        assert!(!pane.has_active_filter());
+        assert!(!pane.filter_open);
     }
 }

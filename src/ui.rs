@@ -281,6 +281,8 @@ fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
             header_key,
             &path_label,
             is_active,
+            state.pane(side).can_go_back(),
+            state.pane(side).can_go_forward(),
             hair,
         ))
         .child(pane_body(p, state, side, is_active, hair))
@@ -707,12 +709,15 @@ fn metadata_row(p: Palette, label: &'static str, value: &str) -> El {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pane_header(
     p: Palette,
     side: PaneSide,
     key: &'static str,
     path_label: &str,
     is_active: bool,
+    can_back: bool,
+    can_forward: bool,
     hair: f32,
 ) -> El {
     let indicator_color = if is_active {
@@ -729,6 +734,52 @@ fn pane_header(
         p.text_primary
     } else {
         p.text_secondary
+    };
+    let (back_key, forward_key) = match side {
+        PaneSide::Left => ("pane-left-back", "pane-left-forward"),
+        PaneSide::Right => ("pane-right-back", "pane-right-forward"),
+    };
+
+    let nav_button = |btn_key: &'static str,
+                      glyph: &'static str,
+                      a11y_label: &'static str,
+                      enabled: bool,
+                      go_back_dir: bool| {
+        let mut btn = el()
+            .key(btn_key)
+            .role("button")
+            .label(a11y_label)
+            .size(20.0, 20.0)
+            .center()
+            .radius(4.0);
+        let glyph_color = if enabled {
+            if is_active {
+                p.text_primary
+            } else {
+                p.text_secondary
+            }
+        } else {
+            p.text_muted.alpha(0.4)
+        };
+        if enabled {
+            btn = btn
+                .focusable(true)
+                .hover(p.row_hover)
+                .press(p.row_press)
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    if go_back_dir {
+                        let _ = s.go_back(side, tx);
+                    } else {
+                        let _ = s.go_forward(side, tx);
+                    }
+                });
+        }
+        btn.child(
+            text(glyph)
+                .font(theme::FONT_LABEL)
+                .color(glyph_color)
+                .a11y_hidden(),
+        )
     };
 
     row()
@@ -748,10 +799,25 @@ fn pane_header(
                 .fill(indicator_color)
                 .a11y_hidden(),
         )
+        .child(
+            row()
+                .center_y()
+                .gap(2.0)
+                .child(nav_button(back_key, "‹", "Go Back", can_back, true))
+                .child(nav_button(
+                    forward_key,
+                    "›",
+                    "Go Forward",
+                    can_forward,
+                    false,
+                )),
+        )
         .child(theme::folder_icon(folder_color))
         .child(
             text(path_label)
                 .key("pane-path")
+                .grow(1.0)
+                .min_w(0.0)
                 .font(theme::FONT_LABEL)
                 .color(text_color)
                 .truncate(),
@@ -774,11 +840,119 @@ fn pane_body(p: Palette, state: &AppState, side: PaneSide, is_active: bool, hair
         .min_h(0.0)
         .child(column_headers(p, side, sort, hair));
 
+    if state.pane(side).shows_filter_bar() {
+        body = body.child(quick_filter_bar(p, state, side, is_active, hair));
+    }
+
     if let Some(meta) = state.new_folder.as_ref().filter(|nf| nf.side == side) {
         body = body.child(new_folder_bar(p, state, meta, hair));
     }
 
     body.child(pane_content(p, state, side, is_active))
+}
+
+fn quick_filter_bar(
+    p: Palette,
+    state: &AppState,
+    side: PaneSide,
+    is_active: bool,
+    hair: f32,
+) -> El {
+    let pane = state.pane(side);
+    let (bar_key, count_key, clear_key) = match side {
+        PaneSide::Left => (
+            "pane-left-filter-bar",
+            "pane-left-filter-count",
+            "pane-left-filter-clear",
+        ),
+        PaneSide::Right => (
+            "pane-right-filter-bar",
+            "pane-right-filter-count",
+            "pane-right-filter-clear",
+        ),
+    };
+    let border_color = if is_active { p.active_accent } else { p.border };
+    let (count_label, count_color) = if pane.has_active_filter() {
+        let visible = pane.item_count();
+        let total = pane.unfiltered_item_count(state.show_hidden);
+        if visible == 0 {
+            ("0 matches".to_owned(), p.error_text)
+        } else {
+            (format!("{visible} of {total}"), p.text_muted)
+        }
+    } else {
+        ("[↑↓] Move  [↩] Open  [Esc] Close".to_owned(), p.text_muted)
+    };
+
+    let input_box = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .h(24.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(5.0)
+        .fill(p.pane_bg)
+        .border(1.0, border_color)
+        .child(
+            text("Filter")
+                .font(theme::FONT_META)
+                .color(p.text_muted)
+                .a11y_hidden(),
+        )
+        .child(
+            text_input(state.filter_edit(side), theme::FONT_BODY)
+                .key(side.filter_input_key())
+                .label("Quick filter entries")
+                .single_line()
+                .placeholder("Filter current folder…", p.text_muted)
+                .color(p.text_primary)
+                .caret(p.active_accent, p.row_selected_active.alpha(0.45))
+                .grow(1.0)
+                .min_w(0.0)
+                .on_edit(move |s: &mut AppState| s.filter_edit_mut(side))
+                .on_input_change(move |s: &mut AppState, tx| s.update_filter_query(side, tx))
+                .on_submit(move |s: &mut AppState, tx| s.submit_quick_filter(side, tx))
+                .on_input_key(move |s: &mut AppState, ev, tx| {
+                    s.handle_filter_input_key(side, ev, tx)
+                }),
+        )
+        .child(
+            text(count_label)
+                .key(count_key)
+                .font(theme::FONT_META)
+                .color(count_color),
+        )
+        .child(
+            el().key(clear_key)
+                .role("button")
+                .label("Clear filter")
+                .focusable(true)
+                .size(18.0, 18.0)
+                .center()
+                .radius(4.0)
+                .hover(p.row_hover)
+                .press(p.row_press)
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    let _ = s.clear_quick_filter(side, tx);
+                })
+                .child(
+                    text("×")
+                        .font(theme::FONT_META)
+                        .color(p.text_secondary)
+                        .a11y_hidden(),
+                ),
+        );
+
+    row()
+        .key(bar_key)
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .center_y()
+        .fill(p.pane_header_bg)
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .child(input_box)
 }
 
 fn column_headers(p: Palette, side: PaneSide, sort: SortSpec, hair: f32) -> El {
@@ -1020,15 +1194,22 @@ fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -
                 PaneSide::Right => "pane-right-loading",
             },
         ),
-        PaneLoadState::Ready if pane.entries.is_empty() => empty_or_loading_state(
-            p,
-            side,
-            "Empty directory",
-            match side {
-                PaneSide::Left => "pane-left-empty",
-                PaneSide::Right => "pane-right-empty",
-            },
-        ),
+        PaneLoadState::Ready if pane.entries.is_empty() => {
+            let empty_msg = if pane.has_active_filter() {
+                format!("No items match \"{}\"", pane.filter_query)
+            } else {
+                "Empty directory".to_owned()
+            };
+            empty_or_loading_state(
+                p,
+                side,
+                empty_msg,
+                match side {
+                    PaneSide::Left => "pane-left-empty",
+                    PaneSide::Right => "pane-right-empty",
+                },
+            )
+        }
         _ => virtual_entry_list(p, state, side, is_active),
     }
 }
@@ -1384,13 +1565,14 @@ fn error_state(p: Palette, side: PaneSide, message: &str) -> El {
 fn empty_or_loading_state(
     p: Palette,
     side: PaneSide,
-    label: &'static str,
+    label: impl Into<String>,
     key: &'static str,
 ) -> El {
+    let label = label.into();
     col()
         .key(key)
         .role("status")
-        .label(label)
+        .label(label.clone())
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -2642,5 +2824,93 @@ mod tests {
                 .and_then(|m| m.find("copy-opposite"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn pane_header_history_buttons_and_quick_filter_bar_interactions() {
+        let mut state = sample_state();
+        state
+            .left
+            .record_history(std::path::Path::new("/Users/sim/Projects/other"));
+        let mut rt = runtime(state);
+
+        // Default view hides filter bars and renders Back/Forward buttons in both pane headers.
+        assert!(rt.find("pane-left-back").is_some());
+        assert!(rt.find("pane-left-forward").is_some());
+        assert!(rt.find("pane-right-back").is_some());
+        assert!(rt.find("pane-right-forward").is_some());
+        assert!(rt.find("pane-left-filter-bar").is_none());
+        assert!(rt.find("pane-right-filter-bar").is_none());
+
+        // Clicking Left Back navigates Left pane back and enables Left Forward.
+        rt.click("pane-left-back");
+        rt.frame(0.0);
+        assert!(rt.state.left.can_go_forward());
+        assert!(!rt.state.left.can_go_back());
+
+        // Clicking Left Forward returns forward and re-enables Left Back.
+        rt.click("pane-left-forward");
+        rt.frame(0.0);
+        assert!(rt.state.left.can_go_back());
+        assert!(!rt.state.left.can_go_forward());
+
+        // Opening quick filter shows the inline filter bar and focuses its text input.
+        rt.update(|s, tx| {
+            // Re-populate entries for filtering after history navigation.
+            s.left = sample_state().left;
+            assert!(s.open_quick_filter(tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("pane-left-filter-bar").is_some());
+        assert!(rt.find("pane-left-filter-input").is_some());
+        assert!(rt.find("pane-left-filter-clear").is_some());
+
+        // Typing into the focused filter input filters visible rows live in memory.
+        rt.key(KeyEvent {
+            key: Key::Text("main".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.left.filter_query, "main");
+        assert_eq!(rt.state.left.item_count(), 1);
+        assert_eq!(rt.state.left.unfiltered_item_count(true), 3);
+        assert!(rt.find("pane-left-filter-count").is_some());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("main.rs")
+        );
+
+        // Clicking clear (×) restores all 3 real entries and closes the filter bar cleanly.
+        rt.click("pane-left-filter-clear");
+        rt.frame(0.0);
+        assert!(!rt.state.left.has_active_filter());
+        assert!(rt.find("pane-left-filter-bar").is_none());
+        assert_eq!(rt.state.left.item_count(), 3);
+
+        // Pressing Return from the focused filter input with a folder selected enters it in one press.
+        rt.update(|s, tx| {
+            assert!(s.open_quick_filter(tx));
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text("src".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("src")
+        );
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.left.cwd,
+            PathBuf::from("/Users/sim/Projects/zeropane/src")
+        );
+        assert!(!rt.state.left.has_active_filter());
+        assert!(rt.find("pane-left-filter-bar").is_none());
     }
 }

@@ -17,7 +17,7 @@
 - **Midnight Commander-style dual panes** — Browse two independent directories side by side, switch focus with `Tab` or mouse click, and copy/move files directly across panes.
 - **Opposite-pane Quick Look (`Space`)** — Preview source code with syntax highlighting, scaled images, or concise file/folder metadata in the opposite pane without losing its directory state.
 - **Native macOS file workflows, context menus & batch operations** — Per-pane multi-selection (`⇧↑` / `⇧↓`, `⌘+Click`, `⇧+Click`, `⌘A`), native macOS right-click / `⌃+Click` context menus (single entry, multi-selection batch, and pane empty-area actions with `Sort By` submenu), recursive single or batch copy (`F5`) and move (`F6`), inline new folder creation (`⇧⌘N` / `F7`), Finder-compatible clipboard copy/paste/move (`⌘C` / `⌘V` / `⌥⌘V`), inline destination conflict resolution (`Keep Both` / `Overwrite` / `Skip` / `Apply to All` / `Cancel`), and safe `NSFileManager` Trash deletion (`F8` / `⌘⌫`).
-- **Fast keyboard navigation & per-pane sorting** — Inline filename rename (`F2`) with Finder-style base-name pre-selection and APFS case-only rename support, Go to Folder (`⇧⌘G` / `⌘L`), independent per-pane sorting by Name/Size/Date Modified (`⌃⌘1` / `⌃⌘2` / `⌃⌘3` or column header clicks), dotfiles visibility toggle (`⇧⌘.`), manual pane refresh (`⌘R` / `⇧⌘R`), and timer-free type-ahead filename selection.
+- **Fast keyboard navigation, history, quick filter & per-pane sorting** — Per-pane Back/Forward directory history (`⌘[` / `⌘]` and pane header buttons), inline in-memory quick filter (`⌘F`), inline filename rename (`F2`) with Finder-style base-name pre-selection and APFS case-only rename support, Go to Folder (`⇧⌘G` / `⌘L`), independent per-pane sorting by Name/Size/Date Modified (`⌃⌘1` / `⌃⌘2` / `⌃⌘3` or column header clicks), dotfiles visibility toggle (`⇧⌘.`), manual pane refresh (`⌘R` / `⇧⌘R`), and timer-free type-ahead filename selection.
 - **Lightweight by design** — Pure Rust (`#![forbid(unsafe_code)]`), GPU-rendered via Apple Metal with virtualized directory rows, off-thread filesystem I/O, and zero idle redraws when settled.
 - **macOS-only native integration** — Launches `.app` bundles and documents natively, respects standard macOS shortcuts (`⌘Q`, `⌘W`, `⌘M`, `⌘H`), and integrates with the macOS menu bar and standard About panel.
 
@@ -43,7 +43,7 @@
 | `Backspace` / `⌘↑` | Navigate to parent directory |
 | Type letters | Type-ahead filename jump (case-insensitive, repeated letter cycles) |
 | `Space` | Toggle opposite-pane Quick Look preview |
-| `Esc` | Close Quick Look, clear multi-selection, cancel inline rename / new folder / path jump, or dismiss conflict banner |
+| `Esc` | Close Quick Look, clear multi-selection, clear quick filter, cancel inline rename / new folder / path jump, or dismiss conflict banner |
 | `F2` | Inline rename selected file, folder, or `.app` bundle |
 | `F5` | Copy selected item(s) to the opposite pane |
 | `F6` | Move selected item(s) to the opposite pane |
@@ -53,6 +53,8 @@
 | `⌘V` | Paste-copy clipboard files into the active pane |
 | `⌥⌘V` | Paste-move clipboard files into the active pane |
 | `K` / `O` / `S` / `A` / `Esc` *(in conflict banner)* | Keep Both / Overwrite / Skip (batch) / Apply to All (batch) / Cancel |
+| `⌘[` / `⌘]` | Navigate Back / Forward in the active pane's directory history |
+| `⌘F` | Open inline in-memory quick filter for the active pane (`↑`/`↓` browse, `Return` open, `⇧Return` focus list, `Esc` clear) |
 | `⇧⌘.` | Toggle dotfiles (hidden files) visibility across both panes |
 | `⌃⌘1` / `⌃⌘2` / `⌃⌘3` | Sort active pane by Name / Size / Date Modified (press again to reverse) |
 | `⌘R` | Refresh active pane in place (and reload open Quick Look) |

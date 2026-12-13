@@ -100,7 +100,7 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
   - Multi-selection right-click: Preserves current multi-selection when right-clicking a selected item and offers batch actions (`Copy N Items to Opposite Pane`, `Move N Items to Opposite Pane`, `Copy N Items`, `Move N Items to Trash`).
   - Pane background / empty-area right-click: New Folder, Paste / Move Items Here (when clipboard has files), Refresh, Toggle Hidden Files, Sort By.
 
-#### Change 12: `history-and-quick-filter` *(Priority 3 — Group C, Part 1)*
+#### Change 12: `history-and-quick-filter` *(Priority 3 — Group C, Part 1 — Completed & Archived)*
 **Goal**: Fast in-memory directory navigation and real-time filtering without adding persistent UI chrome.
 - **Per-pane directory history (`⌘[` / `⌘]`)**: Maintain bounded back/forward navigation stacks per pane (plus clickable back/forward indicators) preserving cursor proximity when revisiting directories.
 - **Inline quick filter (`⌘F`)**: Lightweight, in-memory case-insensitive substring filter for the active pane's current directory; updates visible rows immediately, supports file actions and Quick Look while filtered, and clears cleanly on `Esc` or directory change.
