@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MenuItem, Shortcut, Tx};
+use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions};
 use rune_highlights::Lang;
 
 use crate::app::{AppState, ConflictPrompt};
@@ -22,38 +22,6 @@ use crate::pane::{PaneSide, PaneState};
 use crate::preview::{ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState};
 
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1200.0, 760.0);
-
-fn with_shortcut<S: 'static>(item: MenuItem<S>, accel: &str) -> MenuItem<S> {
-    match accel.parse::<Shortcut>() {
-        Ok(shortcut) => item.key_equivalent(shortcut),
-        Err(_) => item,
-    }
-}
-
-fn native_menu_items() -> Vec<MenuItem<AppState>> {
-    // Preserve standard macOS shortcuts (⌘Q, ⌘W, ⌘M, ⌘H, About) via native menu equivalents.
-    vec![
-        with_shortcut(
-            MenuItem::new("Close Window", |_: &mut AppState, tx: &mut Tx| {
-                tx.close_window();
-            })
-            .id("file-close")
-            .menu("File"),
-            "mod+w",
-        ),
-        with_shortcut(
-            MenuItem::new("Minimize", |_: &mut AppState, tx: &mut Tx| tx.minimize())
-                .id("window-minimize")
-                .menu("Window"),
-            "mod+m",
-        ),
-        with_shortcut(
-            MenuItem::new("Quit zeropane", |_: &mut AppState, tx: &mut Tx| tx.quit())
-                .id("app-quit"),
-            "mod+q",
-        ),
-    ]
-}
 
 fn demo_left_pane() -> PaneState {
     let base = PathBuf::from("/Users/sim/Projects/zeropane");
@@ -375,13 +343,13 @@ fn main() {
         ..AppSpec::new("zeropane", DEFAULT_WINDOW_SIZE, fallback_state, ui::view)
     };
 
-    let base = App::new(spec)
+    let app = App::new(spec)
         .color_scheme(ColorScheme::Dark)
         .frame_latency(1)
         .macos_window(MacWindowOptions::default())
+        .standard_menus()
         .on_key_capture(AppState::on_key_capture);
 
-    let app = native_menu_items().into_iter().fold(base, App::menu_item);
     let handle = app.handle();
     let ready_handle = handle.clone();
 
