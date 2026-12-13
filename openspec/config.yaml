@@ -1,0 +1,8 @@
+schema: spec-driven
+
+context: |
+  - Target platform is macOS only; do not add cross-platform abstractions for Windows or Linux.
+  - Primary goal is a lightweight, fast Finder alternative supporting dual-pane (Midnight Commander-style) file management with minimal memory and CPU usage.
+  - Core stack: Rust with the Rune native GPU UI framework (https://github.com/anomalyco/rune).
+  - This project will be published as open-source software (OSS). Write all OpenSpec artifacts (proposals, specs, designs, tasks), code comments, and repository documentation in English.
+  - Prioritize low resource consumption (memory footprint, idle CPU/GPU usage, startup time) over feature bloat. Every proposed feature should justify its resource cost.

@@ -1,0 +1,30 @@
+# Rust build & profiling artifacts (keep Cargo.lock tracked for binary apps)
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# CodeGraph local index
+.codegraph/
+
+# macOS system, packaging & debug symbols
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+*.dSYM/
+*.dmg
+*.pkg
+*.xcarchive/
+DerivedData/
+
+# Local environment, logs & editor files
+.env
+.env.*
+*.log
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+.zed/
