@@ -18,6 +18,7 @@ use crate::preview::{
     PreviewPayload, PreviewState,
 };
 use crate::state_store::{self, MAX_BOOKMARKS, PersistedState};
+use crate::watcher::DirWatcher;
 
 /// Maximum interval between two clicks on the same row to treat them as a double-click.
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
@@ -332,6 +333,8 @@ pub struct AppState {
     image_cache: Option<ImageCache>,
     last_click: Option<ClickRecord>,
     type_ahead: Option<TypeAheadState>,
+    dir_watcher: Option<DirWatcher>,
+    deferred_watch_refresh: [bool; 2],
 }
 
 impl AppState {
@@ -410,6 +413,8 @@ impl AppState {
             image_cache: None,
             last_click: None,
             type_ahead: None,
+            dir_watcher: None,
+            deferred_watch_refresh: [false, false],
         }
     }
 
@@ -451,6 +456,8 @@ impl AppState {
             image_cache: None,
             last_click: None,
             type_ahead: None,
+            dir_watcher: None,
+            deferred_watch_refresh: [false, false],
         }
     }
 
@@ -722,12 +729,106 @@ impl AppState {
         self.preview_rev
     }
 
-    /// Triggers asynchronous initial directory loads for both panes after frame 1 (`App::on_ready`).
+    /// Triggers asynchronous initial directory loads for both panes after frame 1 (`App::on_ready`)
+    /// and starts macOS FSEvents watching for the two open pane directories.
     pub fn start_initial_loads(&mut self) {
         let left_dir = self.left.cwd.clone();
         let right_dir = self.right.cwd.clone();
+        self.ensure_directory_watcher();
         self.navigate_pane(PaneSide::Left, left_dir, None);
         self.navigate_pane(PaneSide::Right, right_dir, None);
+    }
+
+    /// Starts the macOS FSEvents watcher when running with a live `AppHandle`.
+    fn ensure_directory_watcher(&mut self) {
+        if self.dir_watcher.is_some() {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        if let Ok(watcher) = DirWatcher::new(move |left_dirty, right_dirty| {
+            handle.update_if(move |state, tx| {
+                state.handle_fs_watch_event(left_dirty, right_dirty, tx)
+            });
+        }) {
+            self.dir_watcher = Some(watcher);
+        }
+    }
+
+    /// Synchronizes macOS FSEvents subscriptions with the two currently open pane directories.
+    fn sync_directory_watcher(&mut self) {
+        if let Some(watcher) = self.dir_watcher.as_mut() {
+            watcher.set_panes(&self.left.cwd, &self.right.cwd);
+        }
+    }
+
+    /// Stops macOS FSEvents watching and tears down the coalescer worker thread cleanly.
+    pub fn stop_directory_watcher(&mut self) {
+        if let Some(mut watcher) = self.dir_watcher.take() {
+            watcher.stop();
+        }
+    }
+
+    /// Handles a coalesced macOS FSEvents dirty notification for the left and/or right pane.
+    ///
+    /// Quietly refreshes affected panes off the UI thread (preserving cursor, scroll, active quick
+    /// filter, multi-selection, and existing status notices, while updating an open Quick Look
+    /// preview) and defers refreshes while inline editing is active.
+    pub fn handle_fs_watch_event(
+        &mut self,
+        left_dirty: bool,
+        right_dirty: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        if self.active_op.is_some() || self.pending_conflict.is_some() {
+            return false;
+        }
+        let mut refreshed_sync = false;
+        for (side, dirty) in [(PaneSide::Left, left_dirty), (PaneSide::Right, right_dirty)] {
+            if !dirty {
+                continue;
+            }
+            if self.is_inline_editing_blocking_refresh(side) {
+                self.deferred_watch_refresh[pane_side_index(side)] = true;
+                continue;
+            }
+            self.deferred_watch_refresh[pane_side_index(side)] = false;
+            self.refresh_pane_quietly(side, tx);
+            if self.app_handle.is_none() {
+                refreshed_sync = true;
+            }
+        }
+        refreshed_sync
+    }
+
+    /// Flushes any automatic FSEvents refreshes that were deferred while inline editing was active.
+    pub fn flush_deferred_watch_refresh(&mut self, tx: &mut Tx) {
+        if self.active_op.is_some() || self.pending_conflict.is_some() {
+            return;
+        }
+        for side in [PaneSide::Left, PaneSide::Right] {
+            let idx = pane_side_index(side);
+            if self.deferred_watch_refresh[idx] && !self.is_inline_editing_blocking_refresh(side) {
+                self.deferred_watch_refresh[idx] = false;
+                self.refresh_pane_quietly(side, tx);
+            }
+        }
+    }
+
+    fn is_inline_editing_blocking_refresh(&self, side: PaneSide) -> bool {
+        self.path_jump.is_some()
+            || self.rename.as_ref().is_some_and(|r| r.side == side)
+            || self.new_folder.as_ref().is_some_and(|nf| nf.side == side)
+    }
+
+    fn refresh_pane_quietly(&mut self, side: PaneSide, tx: &mut Tx) {
+        let selected_name = self
+            .pane(side)
+            .selected_entry()
+            .filter(|entry| entry.kind != EntryKind::Parent)
+            .map(|entry| entry.name.clone());
+        self.refresh_pane_with_options(side, selected_name, side == self.active, tx);
     }
 
     /// Navigates `side` to `target_dir` off the UI thread with generation fencing and records the
@@ -765,6 +866,8 @@ impl AppState {
         let generation = self
             .pane_mut(side)
             .begin_navigation(target_dir.clone(), select_child_name);
+        self.deferred_watch_refresh[pane_side_index(side)] = false;
+        self.sync_directory_watcher();
 
         let Some(handle) = self.app_handle.clone() else {
             return;
@@ -1090,6 +1193,7 @@ impl AppState {
         if self.path_jump.take().is_some() {
             self.path_jump_edit = TextEdit::default();
             tx.blur();
+            self.flush_deferred_watch_refresh(tx);
         }
     }
 
@@ -1109,6 +1213,7 @@ impl AppState {
                 self.path_jump_edit = TextEdit::default();
                 tx.blur();
                 self.navigate_pane(target_pane, dir, None);
+                self.flush_deferred_watch_refresh(tx);
                 true
             }
             Ok(JumpTarget::SelectInParent { dir, entry_name }) => {
@@ -1116,6 +1221,7 @@ impl AppState {
                 self.path_jump_edit = TextEdit::default();
                 tx.blur();
                 self.navigate_pane(target_pane, dir, Some(entry_name));
+                self.flush_deferred_watch_refresh(tx);
                 true
             }
             Err(message) => {
@@ -1187,6 +1293,7 @@ impl AppState {
                 self.status_notice = None;
             }
             tx.blur();
+            self.flush_deferred_watch_refresh(tx);
         }
     }
 
@@ -1726,6 +1833,7 @@ impl AppState {
                 self.status_notice = None;
             }
             tx.blur();
+            self.flush_deferred_watch_refresh(tx);
         }
     }
 
@@ -3224,6 +3332,13 @@ impl AppState {
     #[must_use]
     pub fn display_path(&self, side: PaneSide) -> String {
         fs::abbreviate_home(&self.pane(side).cwd, self.home_dir.as_deref())
+    }
+}
+
+fn pane_side_index(side: PaneSide) -> usize {
+    match side {
+        PaneSide::Left => 0,
+        PaneSide::Right => 1,
     }
 }
 
@@ -6026,6 +6141,91 @@ mod tests {
         assert_eq!(reloaded.left_dir, Some(left));
         assert_eq!(reloaded.right_dir, Some(right));
         assert_eq!(reloaded.window_size, Some((1440, 900)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fs_watch_event_quietly_refreshes_preserves_notice_syncs_quick_look_and_defers_inline_edits()
+    {
+        let (root, left, right) = temp_workspace("fs-watch-app");
+        std::fs::write(left.join("alpha.txt"), "v1\n").expect("write alpha");
+        std::fs::write(right.join("beta.txt"), "b1\n").expect("write beta");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        let _ = rt.state.left.select_index(1); // alpha.txt
+        rt.state.status_notice = Some("Keep my notice".to_owned());
+
+        // Open Quick Look on alpha.txt.
+        rt.update(|s, tx| s.toggle_preview(tx));
+        let prev_rev = rt.state.preview.as_ref().map(|p| p.revision);
+        assert!(prev_rev.is_some());
+
+        // External file created in left_dir; quiet FSEvents refresh updates Left, preserves notice,
+        // keeps alpha.txt selected, and reloads open Quick Look.
+        std::fs::write(left.join("created.txt"), "new\n").expect("write created");
+        rt.update(|s, tx| {
+            let _ = s.handle_fs_watch_event(true, false, tx);
+        });
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Keep my notice"),
+            "quiet watch refresh must not overwrite user status notice"
+        );
+        assert_eq!(rt.state.left.item_count(), 2);
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("alpha.txt")
+        );
+        assert_ne!(rt.state.preview.as_ref().map(|p| p.revision), prev_rev);
+
+        // During inline rename on Left, watch refresh for Left is deferred without disrupting rename,
+        // and flushes cleanly when rename cancels.
+        rt.update(|s, tx| {
+            assert!(s.start_rename(tx));
+        });
+        std::fs::write(left.join("during_rename.txt"), "x\n").expect("write during rename");
+        rt.update(|s, tx| {
+            let _ = s.handle_fs_watch_event(true, false, tx);
+        });
+        assert!(rt.state.rename.is_some());
+        assert_eq!(
+            rt.state.left.item_count(),
+            2,
+            "deferred refresh must not mutate list while renaming"
+        );
+        rt.update(|s, tx| s.cancel_rename(tx));
+        assert!(rt.state.rename.is_none());
+        assert_eq!(
+            rt.state.left.item_count(),
+            3,
+            "deferred refresh must flush immediately once rename cancels"
+        );
+
+        // During inline path jump, watch refresh for Right is deferred and flushes on cancel.
+        rt.update(|s, tx| s.open_path_jump(tx));
+        std::fs::write(right.join("during_jump.txt"), "y\n").expect("write during jump");
+        rt.update(|s, tx| {
+            let _ = s.handle_fs_watch_event(false, true, tx);
+        });
+        assert!(rt.state.path_jump.is_some());
+        assert_eq!(rt.state.right.item_count(), 1);
+        rt.update(|s, tx| s.cancel_path_jump(tx));
+        assert_eq!(rt.state.right.item_count(), 2);
+
+        // During active conflict prompt, watch events are safely suppressed.
+        rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
+            kind: TransferKind::Copy,
+            src: left.join("alpha.txt"),
+            dst_dir: right.clone(),
+            target_name: "beta.txt".to_owned(),
+            allow_overwrite: true,
+        }));
+        std::fs::write(right.join("during_conflict.txt"), "z\n").expect("write during conflict");
+        rt.update(|s, tx| {
+            assert!(!s.handle_fs_watch_event(false, true, tx));
+        });
+        assert_eq!(rt.state.right.item_count(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

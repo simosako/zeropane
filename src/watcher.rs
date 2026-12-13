@@ -1,0 +1,407 @@
+//! Event-driven macOS FSEvents directory watching for zeropane's two open panes.
+//!
+//! Watches strictly the left and right pane directories (deduplicated, non-recursive) via
+//! Apple's native FSEvents backend with zero polling loops, zero idle timers, and strict
+//! immediate-child filtering plus 150 ms burst coalescing.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use notify::{Config, Event, EventKind, FsEventWatcher, RecursiveMode, Watcher};
+
+/// Burst coalescing window applied once an FSEvents notification arrives.
+pub const COALESCE_WINDOW: Duration = Duration::from_millis(150);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WatchedDir {
+    raw: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl WatchedDir {
+    fn new(path: &Path) -> Self {
+        Self {
+            raw: path.to_path_buf(),
+            canonical: fs::canonicalize(path).ok(),
+        }
+    }
+
+    fn matches_exact(&self, candidate: &Path) -> bool {
+        candidate == self.raw
+            || self
+                .canonical
+                .as_deref()
+                .is_some_and(|canon| candidate == canon)
+    }
+
+    fn is_direct_or_self_change(&self, event_path: &Path) -> bool {
+        if self.matches_exact(event_path) {
+            return true;
+        }
+        event_path
+            .parent()
+            .is_some_and(|parent| self.matches_exact(parent))
+    }
+}
+
+#[derive(Default)]
+struct WatchedTargets {
+    left: Option<WatchedDir>,
+    right: Option<WatchedDir>,
+}
+
+enum WatchCommand {
+    Dirty { left: bool, right: bool },
+    Shutdown,
+}
+
+/// Manages macOS FSEvents subscriptions for the two open panes and coalesces rapid bursts
+/// on an idle-blocking worker thread.
+pub struct DirWatcher {
+    watcher: Option<FsEventWatcher>,
+    watched_paths: Vec<PathBuf>,
+    targets: Arc<Mutex<WatchedTargets>>,
+    tx: Option<mpsc::Sender<WatchCommand>>,
+    coalescer: Option<JoinHandle<()>>,
+}
+
+impl DirWatcher {
+    /// Creates an idle macOS FSEvents watcher that invokes `on_dirty(left_dirty, right_dirty)`
+    /// after coalescing bursts of relevant changes.
+    pub fn new(on_dirty: impl Fn(bool, bool) + Send + Sync + 'static) -> notify::Result<Self> {
+        Self::with_coalesce_window(COALESCE_WINDOW, on_dirty)
+    }
+
+    fn with_coalesce_window(
+        coalesce_window: Duration,
+        on_dirty: impl Fn(bool, bool) + Send + Sync + 'static,
+    ) -> notify::Result<Self> {
+        let targets = Arc::new(Mutex::new(WatchedTargets::default()));
+        let (tx, rx) = mpsc::channel::<WatchCommand>();
+
+        let coalescer = spawn_coalescer(rx, coalesce_window, Arc::new(on_dirty));
+
+        let cb_targets = Arc::clone(&targets);
+        let cb_tx = tx.clone();
+        let watcher = FsEventWatcher::new(
+            move |res: notify::Result<Event>| {
+                let Ok(event) = res else {
+                    return;
+                };
+                let (left_dirty, right_dirty) = {
+                    let Ok(guard) = cb_targets.lock() else {
+                        return;
+                    };
+                    classify_event(&event, &guard)
+                };
+                if left_dirty || right_dirty {
+                    let _ = cb_tx.send(WatchCommand::Dirty {
+                        left: left_dirty,
+                        right: right_dirty,
+                    });
+                }
+            },
+            Config::default(),
+        )?;
+
+        Ok(Self {
+            watcher: Some(watcher),
+            watched_paths: Vec::new(),
+            targets,
+            tx: Some(tx),
+            coalescer: Some(coalescer),
+        })
+    }
+
+    /// Reconciles the watched macOS FSEvents directories to match `left_dir` and `right_dir`.
+    ///
+    /// Deduplicates when both panes view the same directory and skips unreadable/missing paths
+    /// gracefully without failing navigation.
+    pub fn set_panes(&mut self, left_dir: &Path, right_dir: &Path) {
+        let left_target = WatchedDir::new(left_dir);
+        let right_target = WatchedDir::new(right_dir);
+
+        let mut desired: Vec<PathBuf> = Vec::with_capacity(2);
+        if left_dir.is_dir() {
+            desired.push(left_dir.to_path_buf());
+        }
+        if right_dir.is_dir() && !desired.iter().any(|p| right_target.matches_exact(p)) {
+            desired.push(right_dir.to_path_buf());
+        }
+
+        if let Ok(mut guard) = self.targets.lock() {
+            guard.left = Some(left_target);
+            guard.right = Some(right_target);
+        }
+
+        let Some(watcher) = self.watcher.as_mut() else {
+            return;
+        };
+
+        // Unwatch any paths no longer needed by either pane.
+        let mut retained = Vec::with_capacity(desired.len());
+        for existing in self.watched_paths.drain(..) {
+            if desired.iter().any(|d| d == &existing) {
+                retained.push(existing);
+            } else {
+                let _ = watcher.unwatch(&existing);
+            }
+        }
+
+        // Watch newly entered directories (non-recursive).
+        for path in desired {
+            if retained.iter().any(|p| p == &path) {
+                continue;
+            }
+            if watcher.watch(&path, RecursiveMode::NonRecursive).is_ok() {
+                retained.push(path);
+            }
+        }
+
+        self.watched_paths = retained;
+    }
+
+    /// Stops the macOS FSEvents stream and shuts down the coalescer worker thread cleanly.
+    pub fn stop(&mut self) {
+        // Drop the FSEvents stream first so no further callbacks fire.
+        self.watcher = None;
+        self.watched_paths.clear();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(WatchCommand::Shutdown);
+        }
+        if let Some(handle) = self.coalescer.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_coalescer(
+    rx: mpsc::Receiver<WatchCommand>,
+    window: Duration,
+    on_dirty: Arc<dyn Fn(bool, bool) + Send + Sync>,
+) -> JoinHandle<()> {
+    let builder = thread::Builder::new().name("zeropane-fsevents".to_owned());
+    let worker = move || {
+        // Block completely when idle (0% CPU, zero periodic timers).
+        while let Ok(cmd) = rx.recv() {
+            let (mut left_dirty, mut right_dirty) = match cmd {
+                WatchCommand::Dirty { left, right } => (left, right),
+                WatchCommand::Shutdown => break,
+            };
+
+            let deadline = Instant::now() + window;
+            let mut shutting_down = false;
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                match rx.recv_timeout(remaining) {
+                    Ok(WatchCommand::Dirty { left, right }) => {
+                        left_dirty |= left;
+                        right_dirty |= right;
+                    }
+                    Ok(WatchCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                        shutting_down = true;
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => break,
+                }
+            }
+
+            if shutting_down {
+                break;
+            }
+            if left_dirty || right_dirty {
+                on_dirty(left_dirty, right_dirty);
+            }
+        }
+    };
+
+    builder
+        .spawn(worker)
+        .unwrap_or_else(|_| thread::spawn(|| {}))
+}
+
+fn classify_event(event: &Event, targets: &WatchedTargets) -> (bool, bool) {
+    // Ignore read-only access events so Spotlight / Finder metadata reads never cause redraws.
+    if matches!(event.kind, EventKind::Access(_)) {
+        return (false, false);
+    }
+
+    if event.paths.is_empty() {
+        // Root-level rescan flags with no paths refresh watched panes conservatively.
+        return (targets.left.is_some(), targets.right.is_some());
+    }
+
+    let mut left_dirty = false;
+    let mut right_dirty = false;
+    for path in &event.paths {
+        if !left_dirty
+            && targets
+                .left
+                .as_ref()
+                .is_some_and(|dir| dir.is_direct_or_self_change(path))
+        {
+            left_dirty = true;
+        }
+        if !right_dirty
+            && targets
+                .right
+                .as_ref()
+                .is_some_and(|dir| dir.is_direct_or_self_change(path))
+        {
+            right_dirty = true;
+        }
+        if left_dirty && right_dirty {
+            break;
+        }
+    }
+
+    (left_dirty, right_dirty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_watch_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "zeropane-watch-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp watch dir");
+        dir
+    }
+
+    #[test]
+    fn classify_event_matches_direct_children_and_self_while_ignoring_deep_nested_and_access() {
+        let left_raw = PathBuf::from("/tmp/zeropane-left");
+        let right_raw = PathBuf::from("/tmp/zeropane-right");
+        let targets = WatchedTargets {
+            left: Some(WatchedDir {
+                raw: left_raw.clone(),
+                canonical: Some(PathBuf::from("/private/tmp/zeropane-left")),
+            }),
+            right: Some(WatchedDir {
+                raw: right_raw.clone(),
+                canonical: Some(PathBuf::from("/private/tmp/zeropane-right")),
+            }),
+        };
+
+        // Direct child via macOS canonical `/private/tmp/...` matches Left only.
+        let ev_direct = Event::new(EventKind::Create(CreateKind::File))
+            .add_path(PathBuf::from("/private/tmp/zeropane-left/hello.txt"));
+        assert_eq!(classify_event(&ev_direct, &targets), (true, false));
+
+        // Watched directory itself (e.g. removed or metadata changed) matches Right only.
+        let ev_self = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(right_raw);
+        assert_eq!(classify_event(&ev_self, &targets), (false, true));
+
+        // Deeply nested build output (`target/debug/foo.o`) is strictly ignored.
+        let ev_deep = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(PathBuf::from(
+            "/private/tmp/zeropane-left/target/debug/foo.o",
+        ));
+        assert_eq!(classify_event(&ev_deep, &targets), (false, false));
+
+        // Pure read Access event on direct child is strictly ignored.
+        let ev_access = Event::new(EventKind::Access(AccessKind::Any))
+            .add_path(PathBuf::from("/private/tmp/zeropane-left/hello.txt"));
+        assert_eq!(classify_event(&ev_access, &targets), (false, false));
+
+        // Unrelated directory is ignored.
+        let ev_other = Event::new(EventKind::Create(CreateKind::File))
+            .add_path(PathBuf::from("/private/tmp/somewhere-else/file.txt"));
+        assert_eq!(classify_event(&ev_other, &targets), (false, false));
+    }
+
+    #[test]
+    fn coalescer_folds_burst_events_into_single_callback() {
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        let handle = spawn_coalescer(
+            rx,
+            Duration::from_millis(40),
+            Arc::new(move |left, right| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = done_tx.send((left, right));
+            }),
+        );
+
+        // Fire 20 rapid events across Left and Right within a few milliseconds.
+        for i in 0..20 {
+            tx.send(WatchCommand::Dirty {
+                left: i % 2 == 0,
+                right: i % 2 == 1,
+            })
+            .expect("send dirty");
+        }
+
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coalesced callback");
+        assert_eq!(result, (true, true));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        tx.send(WatchCommand::Shutdown).expect("shutdown");
+        handle.join().expect("join coalescer");
+    }
+
+    #[test]
+    fn macos_fsevents_watcher_delivers_external_file_creation_and_stops_cleanly() {
+        let root = temp_watch_dir("live");
+        let left_dir = root.join("left");
+        let right_dir = root.join("right");
+        let nested_dir = left_dir.join("deep").join("sub");
+        fs::create_dir_all(&nested_dir).expect("create left nested");
+        fs::create_dir_all(&right_dir).expect("create right");
+
+        let (notify_tx, notify_rx) = mpsc::channel();
+        let mut watcher =
+            DirWatcher::with_coalesce_window(Duration::from_millis(50), move |left, right| {
+                let _ = notify_tx.send((left, right));
+            })
+            .expect("create macOS FSEvents watcher");
+        watcher.set_panes(&left_dir, &right_dir);
+
+        // Give macOS FSEvents stream a brief moment to settle initial registration.
+        thread::sleep(Duration::from_millis(80));
+        while notify_rx.try_recv().is_ok() {}
+
+        // Creating a direct child in left_dir triggers Left dirty without Right.
+        fs::write(left_dir.join("external.txt"), "hello").expect("write external file");
+        let mut saw_left = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok((left, _right)) = notify_rx.recv_timeout(Duration::from_millis(200))
+                && left
+            {
+                saw_left = true;
+                break;
+            }
+        }
+        assert!(
+            saw_left,
+            "expected macOS FSEvents notification for direct child write"
+        );
+
+        // Clean shutdown must not hang.
+        watcher.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+}

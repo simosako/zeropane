@@ -9,6 +9,7 @@ mod preview;
 mod state_store;
 mod theme;
 mod ui;
+mod watcher;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -698,8 +699,14 @@ fn main() {
         ))
         .on_key_capture(AppState::on_key_capture)
         .on_window_geometry(|state, geometry, _| state.record_window_geometry(geometry))
-        .on_close(|state, _| state.flush_persisted_state())
-        .on_quit(|state, _| state.flush_persisted_state());
+        .on_close(|state, _| {
+            state.stop_directory_watcher();
+            state.flush_persisted_state();
+        })
+        .on_quit(|state, _| {
+            state.stop_directory_watcher();
+            state.flush_persisted_state();
+        });
 
     let handle = app.handle();
     let ready_handle = handle.clone();

@@ -76,7 +76,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 - Reproducible macOS `.app` bundle + `.dmg` packaging script (`Info.plist` version injection, `AppIcon.icns`).
 - GitHub Actions workflows: CI (`fmt`, `clippy`, `test` on macOS) and tag-triggered (`v*`) automated `.dmg` release build uploaded to GitHub Releases.
 
-### Planned Changes (v0.2.0 Roadmap)
+## Completed Changes (v0.2.0)
 
 Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) → C (Changes 12–13) → D (Change 14)**:
 
@@ -113,7 +113,7 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
   - Full keyboard control (`↑`/`↓` + `Return`, quick digit jump `1`–`9`, `Esc` to close) plus macOS Finder-standard jump shortcuts (`⇧⌘H`, `⇧⌘D`, `⇧⌘O`, `⌥⌘L`, `⇧⌘A`).
 - **Lightweight state persistence**: Store bookmarks and lightweight preferences/session state (last left/right directories, hidden-files setting, per-pane sort mode, window dimensions) in a small atomic file under `~/Library/Application Support/zeropane/` with graceful fallback when saved paths no longer exist.
 
-#### Change 14: `fsevents-live-directory-watch` *(Priority 4 — Group D)*
+#### Change 14: `fsevents-live-directory-watch` *(Priority 4 — Group D — Completed & Archived)*
 **Goal**: Near-zero-CPU automatic pane refresh using macOS native filesystem events.
 - **macOS FSEvents directory watching**: Watch only the two currently open pane directories (non-recursive, event-driven, no polling loops) with short coalescing/debounce so idle CPU remains near zero.
 - **Safe automatic refresh**: Automatically refresh affected panes (and open Quick Look previews) when external apps create, modify, rename, or remove files, while suppressing disruptive refreshes during active inline rename or path-jump input.
