@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod branding;
 mod fs;
 mod ops;
 mod pane;
@@ -12,7 +13,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, TextEdit};
+use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MenuItem, TextEdit};
 use rune_highlights::Lang;
 
 use crate::app::{AppState, ConflictPrompt, PathJumpMeta, RenameMeta};
@@ -362,6 +363,7 @@ fn fallback_state() -> AppState {
 fn main() {
     rune::prewarm_gpu();
     rune::set_app_id("dev.zeropane.app");
+    let _ = branding::install_app_icon();
 
     let spec = AppSpec::<AppState> {
         setup: Some(AppState::setup),
@@ -386,6 +388,9 @@ fn main() {
         .frame_latency(1)
         .macos_window(MacWindowOptions::default())
         .standard_menus()
+        .menu_item(MenuItem::about("About zeropane", |_, _| {
+            branding::show_about_panel();
+        }))
         .on_key_capture(AppState::on_key_capture);
 
     let handle = app.handle();

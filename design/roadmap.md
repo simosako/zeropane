@@ -65,7 +65,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 - `F2` starts inline rename on the selected entry (excluding `..`), pre-selecting the base name before the file extension (matching Finder).
 - `Return` commits the rename off the UI thread with validation (rejecting empty names, `/`, and collisions) and refreshes matching panes and Quick Look; `Esc` cancels.
 
-### Change 7: `app-branding-and-about`
+### Change 7: `app-branding-and-about` *(Completed & Archived)*
 **Goal**: Native macOS application identity with icon, version metadata, and About panel.
 - Application icon assets (PNG for `rune::set_app_icon` at runtime + `.icns` source for `.app` bundling).
 - Version sourced from `Cargo.toml` (`CARGO_PKG_VERSION`) displayed in the native macOS About panel via Rune's `MenuItem::about` + `AboutPanel` along with copyright and license summary.
