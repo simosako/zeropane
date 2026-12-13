@@ -4,9 +4,12 @@ use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use rune::{Cx, El, GrowthSpec, ScrollPos, ScrollSpec, SurfaceFit, col, el, rich, row, text};
+use rune::{
+    Cx, El, GrowthSpec, Key, ScrollPos, ScrollSpec, SurfaceFit, col, el, rich, row, text,
+    text_input,
+};
 
-use crate::app::{AppState, ConflictPrompt};
+use crate::app::{AppState, ConflictPrompt, PATH_JUMP_INPUT_KEY, PathJumpMeta};
 use crate::fs::{self, DirEntry, EntryKind};
 use crate::ops::ConflictResolution;
 use crate::pane::{PaneLoadState, PaneSide, PaneState, ROW_HEIGHT};
@@ -70,13 +73,38 @@ fn titlebar(p: Palette, insets: rune::ChromeInsets, hair: f32) -> El {
 }
 
 fn top_bar(p: Palette, state: &AppState, hair: f32) -> El {
-    let active_pane = state.active_pane();
-    let title = fs::dir_title(&active_pane.cwd);
-    let display_path = state.display_path(state.active);
-    let breadcrumb = format!("{title}  —  {display_path}");
     let pane_badge = match state.active {
         PaneSide::Left => "Left Pane",
         PaneSide::Right => "Right Pane",
+    };
+
+    let left_content = if let Some(jump) = &state.path_jump {
+        top_bar_path_jump(p, state, jump)
+    } else {
+        let active_pane = state.active_pane();
+        let title = fs::dir_title(&active_pane.cwd);
+        let display_path = state.display_path(state.active);
+        let breadcrumb = format!("{title}  —  {display_path}");
+
+        row()
+            .key("top-bar-path")
+            .grow(1.0)
+            .min_w(0.0)
+            .h(26.0)
+            .px(6.0)
+            .radius(5.0)
+            .center_y()
+            .gap(8.0)
+            .hover_fill(p.row_hover)
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.open_path_jump(tx))
+            .child(theme::folder_icon(p.icon_folder))
+            .child(
+                text(breadcrumb)
+                    .key("active-path-label")
+                    .font(theme::FONT_LABEL)
+                    .color(p.text_primary)
+                    .truncate(),
+            )
     };
 
     row()
@@ -84,26 +112,12 @@ fn top_bar(p: Palette, state: &AppState, hair: f32) -> El {
         .w_full()
         .h(theme::TOOLBAR_HEIGHT)
         .px(14.0)
+        .gap(10.0)
         .center_y()
         .justify_between()
         .fill(p.toolbar_bg)
         .border_sides([0.0, 0.0, hair, 0.0], p.border)
-        .child(
-            row()
-                .key("top-bar-path")
-                .grow(1.0)
-                .min_w(0.0)
-                .center_y()
-                .gap(8.0)
-                .child(theme::folder_icon(p.icon_folder))
-                .child(
-                    text(breadcrumb)
-                        .key("active-path-label")
-                        .font(theme::FONT_LABEL)
-                        .color(p.text_primary)
-                        .truncate(),
-                ),
-        )
+        .child(left_content)
         .child(
             el().key("active-pane-badge")
                 .role("status")
@@ -121,6 +135,71 @@ fn top_bar(p: Palette, state: &AppState, hair: f32) -> El {
                         .a11y_hidden(),
                 ),
         )
+}
+
+fn top_bar_path_jump(p: Palette, state: &AppState, jump: &PathJumpMeta) -> El {
+    let border_color = if jump.error.is_some() {
+        p.error_border
+    } else {
+        p.active_accent
+    };
+
+    let mut box_row = row()
+        .key("path-jump-bar")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(26.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(p.pane_bg)
+        .border(1.0, border_color)
+        .child(theme::folder_icon(p.icon_folder))
+        .child(
+            text_input(&state.path_jump_edit, theme::FONT_LABEL)
+                .key(PATH_JUMP_INPUT_KEY)
+                .label("Go to folder path")
+                .single_line()
+                .select_all_on_focus(true)
+                .placeholder("Enter path (e.g. ~/Projects or /tmp)", p.text_muted)
+                .color(p.text_primary)
+                .caret(p.active_accent, p.row_selected_active.alpha(0.45))
+                .grow(1.0)
+                .min_w(0.0)
+                .on_edit(|s: &mut AppState| &mut s.path_jump_edit)
+                .on_input_change(|s: &mut AppState, _| s.clear_path_jump_error())
+                .on_submit(|s: &mut AppState, tx| {
+                    let _ = s.submit_path_jump(tx);
+                })
+                .on_input_key(|s: &mut AppState, ev, tx| {
+                    if ev.key == Key::Escape {
+                        s.cancel_path_jump(tx);
+                        true
+                    } else {
+                        false
+                    }
+                }),
+        );
+
+    if let Some(err) = &jump.error {
+        box_row = box_row.child(
+            text(err)
+                .key("path-jump-error")
+                .font(theme::FONT_META)
+                .color(p.error_text)
+                .truncate(),
+        );
+    } else {
+        box_row = box_row.child(
+            text("[Return] Go   [Esc] Cancel")
+                .key("path-jump-hints")
+                .font(theme::FONT_META)
+                .color(p.text_muted),
+        );
+    }
+
+    box_row
 }
 
 fn dual_panes(p: Palette, state: &AppState, hair: f32) -> El {
@@ -1617,5 +1696,95 @@ mod tests {
         }
         let rt = runtime(state);
         assert!(rt.find("quick-look-text-body").is_some());
+    }
+
+    #[test]
+    fn path_jump_ui_opens_submits_shows_errors_and_cancels_with_escape() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("zeropane-ui-jump-{}-{nanos}", std::process::id()));
+        let target = root.join("dest");
+        std::fs::create_dir_all(&target).expect("create target dir");
+
+        let left = PaneState::with_entries(root.clone(), Vec::new(), 0);
+        let right = PaneState::with_entries(root.clone(), Vec::new(), 0);
+        let mut rt = runtime(AppState::with_panes(
+            left,
+            right,
+            PaneSide::Left,
+            Some(root.clone()),
+        ));
+
+        // Closed by default: breadcrumb is visible and text_input is unmounted.
+        assert!(rt.find("active-path-label").is_some());
+        assert!(rt.find(PATH_JUMP_INPUT_KEY).is_none());
+
+        // Shift+Cmd+G opens the inline top-bar path editor.
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+        rt.key(KeyEvent {
+            key: Key::Command('g'),
+            mods: cmd_shift,
+        });
+        rt.frame(0.0);
+        assert!(rt.find("path-jump-bar").is_some());
+        assert!(rt.find(PATH_JUMP_INPUT_KEY).is_some());
+        assert!(rt.find("path-jump-hints").is_some());
+
+        // Typing a non-existent path and pressing Enter shows inline error and keeps input open.
+        rt.key(KeyEvent {
+            key: Key::Text("~/no-such-folder".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("path-jump-error").is_some());
+        assert!(rt.find(PATH_JUMP_INPUT_KEY).is_some());
+
+        // Escape cancels path editing cleanly and restores the breadcrumb.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.path_jump.is_none());
+        assert!(rt.find(PATH_JUMP_INPUT_KEY).is_none());
+        assert!(rt.find("active-path-label").is_some());
+
+        // Cmd+L opens again; typing "~/dest" and pressing Enter navigates left pane.
+        rt.key(KeyEvent {
+            key: Key::Command('l'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text("~/dest".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.path_jump.is_none());
+        assert_eq!(rt.state.left.cwd, target);
+        assert_eq!(rt.state.right.cwd, root);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
-    AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, Tx, Waker,
+    AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, TextEdit, Tx,
+    Waker,
 };
 
-use crate::fs::{self, DirEntry, EntryKind};
+use crate::fs::{self, DirEntry, EntryKind, JumpTarget};
 use crate::ops::{self, ConflictInfo, ConflictResolution, OpOutcome, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{
@@ -28,6 +29,16 @@ const IMAGE_DECODE_SCALE: f32 = 2.0;
 
 /// Idle window after which the type-ahead filename query resets lazily on the next keystroke.
 pub const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// Stable element key for the inline top-bar direct path navigation text input.
+pub const PATH_JUMP_INPUT_KEY: &str = "path-jump-input";
+
+/// Active direct path navigation session shown in the top bar (`⇧⌘G` / `⌘L`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathJumpMeta {
+    pub target_pane: PaneSide,
+    pub error: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 struct TypeAheadState {
@@ -77,6 +88,10 @@ pub struct AppState {
     pub active_op: Option<ActiveOp>,
     /// Pending destination name conflict awaiting user resolution (if any).
     pub pending_conflict: Option<ConflictPrompt>,
+    /// Active inline top-bar direct path editor metadata (when open via `⇧⌘G` / `⌘L`).
+    pub path_jump: Option<PathJumpMeta>,
+    /// Owned single-line text editor state bound to `path_jump` so `on_edit` never panics.
+    pub path_jump_edit: TextEdit,
     preview_loader: Latest<PreviewOutcome>,
     preview_rev: u64,
     image_cache: Option<ImageCache>,
@@ -102,6 +117,8 @@ impl AppState {
             preview: None,
             active_op: None,
             pending_conflict: None,
+            path_jump: None,
+            path_jump_edit: TextEdit::default(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             preview_rev: 0,
             image_cache: None,
@@ -129,6 +146,8 @@ impl AppState {
             preview: None,
             active_op: None,
             pending_conflict: None,
+            path_jump: None,
+            path_jump_edit: TextEdit::default(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             preview_rev: 0,
             image_cache: None,
@@ -202,6 +221,7 @@ impl AppState {
     /// Switches active focus between the left and right panes, closing Quick Look first if open.
     pub fn switch_active_pane(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
+        self.cancel_path_jump(tx);
         if self.preview.is_some() {
             self.close_preview(tx);
         }
@@ -212,6 +232,9 @@ impl AppState {
     pub fn set_active_pane(&mut self, side: PaneSide) {
         if self.active != side {
             self.clear_type_ahead();
+            if self.path_jump.take().is_some() {
+                self.path_jump_edit = TextEdit::default();
+            }
             if self.preview.as_ref().is_some_and(|p| p.target_pane == side) {
                 self.preview_loader.cancel();
                 self.preview = None;
@@ -437,6 +460,45 @@ impl AppState {
 
     /// Refreshes `side` in-place off the UI thread while preserving cursor proximity and scroll.
     pub fn refresh_pane(&mut self, side: PaneSide, select_name: Option<String>, tx: &mut Tx) {
+        self.refresh_pane_with_options(side, select_name, false, tx);
+    }
+
+    /// Manually refreshes the active pane in place (`⌘R`), preserving selection and reloading any
+    /// open Quick Look preview.
+    pub fn refresh_active_pane(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        let side = self.active;
+        let selected_name = self
+            .pane(side)
+            .selected_entry()
+            .filter(|entry| entry.kind != EntryKind::Parent)
+            .map(|entry| entry.name.clone());
+        self.status_notice = Some("Refreshed".to_owned());
+        self.refresh_pane_with_options(side, selected_name, true, tx);
+    }
+
+    /// Manually refreshes both left and right panes simultaneously in place (`⇧⌘R`).
+    pub fn refresh_both_panes(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        let active_side = self.active;
+        for side in [PaneSide::Left, PaneSide::Right] {
+            let selected_name = self
+                .pane(side)
+                .selected_entry()
+                .filter(|entry| entry.kind != EntryKind::Parent)
+                .map(|entry| entry.name.clone());
+            self.refresh_pane_with_options(side, selected_name, side == active_side, tx);
+        }
+        self.status_notice = Some("Refreshed both panes".to_owned());
+    }
+
+    fn refresh_pane_with_options(
+        &mut self,
+        side: PaneSide,
+        select_name: Option<String>,
+        force_preview_refresh: bool,
+        tx: &mut Tx,
+    ) {
         let target_dir = self.pane(side).cwd.clone();
         let fallback_index = self.pane(side).selected;
         let generation = self
@@ -447,7 +509,13 @@ impl AppState {
             // In headless unit tests without a live AppHandle, apply synchronously if target exists.
             if target_dir.is_dir() {
                 let result = fs::read_directory_entries(&target_dir, SystemTime::now());
-                self.finish_pane_refresh(side, generation, result, tx);
+                self.finish_pane_refresh_with_options(
+                    side,
+                    generation,
+                    result,
+                    force_preview_refresh,
+                    tx,
+                );
             }
             return;
         };
@@ -459,17 +527,35 @@ impl AppState {
         let _ = rune::task::spawn(task_name, move || {
             let result = fs::read_directory_entries(&target_dir, SystemTime::now());
             handle.update_if(move |state, tx| {
-                state.finish_pane_refresh(side, generation, result, tx)
+                state.finish_pane_refresh_with_options(
+                    side,
+                    generation,
+                    result,
+                    force_preview_refresh,
+                    tx,
+                )
             });
         });
     }
 
     /// Applies an in-place refresh result, preserves scroll, and resyncs Quick Look if needed.
+    #[allow(dead_code)]
     pub fn finish_pane_refresh(
         &mut self,
         side: PaneSide,
         generation: u64,
         result: Result<Vec<DirEntry>, String>,
+        tx: &mut Tx,
+    ) -> bool {
+        self.finish_pane_refresh_with_options(side, generation, result, false, tx)
+    }
+
+    fn finish_pane_refresh_with_options(
+        &mut self,
+        side: PaneSide,
+        generation: u64,
+        result: Result<Vec<DirEntry>, String>,
+        force_preview_refresh: bool,
         tx: &mut Tx,
     ) -> bool {
         let changed = self.apply_load_result(side, generation, result);
@@ -489,12 +575,81 @@ impl AppState {
                     (Some(_), None) => true,
                     (None, _) => false,
                 };
-                if preview_stale {
+                if force_preview_refresh || preview_stale {
                     self.refresh_preview_for_active(tx);
                 }
             }
         }
         changed
+    }
+
+    /// Opens the inline top-bar direct path editor (`⇧⌘G` / `⌘L`) prefilled with the active pane's path.
+    pub fn open_path_jump(&mut self, tx: &mut Tx) {
+        if self.pending_conflict.is_some() {
+            return;
+        }
+        self.clear_type_ahead();
+        let side = self.active;
+        let initial = self.display_path(side);
+        let mut edit = TextEdit::new(initial);
+        edit.anchor = 0;
+        edit.focus = edit.text.len();
+        self.path_jump_edit = edit;
+        self.path_jump = Some(PathJumpMeta {
+            target_pane: side,
+            error: None,
+        });
+        tx.focus(PATH_JUMP_INPUT_KEY, true);
+    }
+
+    /// Clears the inline validation error message on the active path editor when the user edits text.
+    pub fn clear_path_jump_error(&mut self) {
+        if let Some(jump) = self.path_jump.as_mut() {
+            jump.error = None;
+        }
+    }
+
+    /// Cancels inline direct path editing without changing either pane's directory.
+    pub fn cancel_path_jump(&mut self, tx: &mut Tx) {
+        if self.path_jump.take().is_some() {
+            self.path_jump_edit = TextEdit::default();
+            tx.blur();
+        }
+    }
+
+    /// Validates and navigates to the path currently entered in the inline top-bar path editor.
+    ///
+    /// Returns `true` when navigation started and the editor closed; returns `false` when the path
+    /// is invalid (keeping the editor open with the user's text intact so they can fix it).
+    pub fn submit_path_jump(&mut self, tx: &mut Tx) -> bool {
+        let Some(target_pane) = self.path_jump.as_ref().map(|jump| jump.target_pane) else {
+            return false;
+        };
+        let raw = self.path_jump_edit.text.clone();
+        let cwd = self.pane(target_pane).cwd.clone();
+        match fs::resolve_jump_path(&raw, &cwd, self.home_dir.as_deref()) {
+            Ok(JumpTarget::Directory(dir)) => {
+                self.path_jump = None;
+                self.path_jump_edit = TextEdit::default();
+                tx.blur();
+                self.navigate_pane(target_pane, dir, None);
+                true
+            }
+            Ok(JumpTarget::SelectInParent { dir, entry_name }) => {
+                self.path_jump = None;
+                self.path_jump_edit = TextEdit::default();
+                tx.blur();
+                self.navigate_pane(target_pane, dir, Some(entry_name));
+                true
+            }
+            Err(message) => {
+                if let Some(jump) = self.path_jump.as_mut() {
+                    jump.error = Some(message);
+                }
+                tx.focus(PATH_JUMP_INPUT_KEY, true);
+                false
+            }
+        }
     }
 
     /// Initiates a cross-pane copy (`F5`) or move (`F6`) from the active pane to the opposite pane.
@@ -651,6 +806,7 @@ impl AppState {
         match outcome {
             OpOutcome::Conflict(info) => {
                 self.clear_type_ahead();
+                self.cancel_path_jump(tx);
                 self.pending_conflict = Some(ConflictPrompt { info, remaining });
                 self.status_notice = None;
             }
@@ -809,6 +965,7 @@ impl AppState {
     /// Handles a row click: activates the clicked pane, moves selection, and opens on double-click.
     pub fn click_row(&mut self, side: PaneSide, index: usize, now: Instant, tx: &mut Tx) {
         self.clear_type_ahead();
+        self.cancel_path_jump(tx);
         self.set_active_pane(side);
         self.status_notice = None;
 
@@ -915,6 +1072,7 @@ impl AppState {
         let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
         let type_ahead_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
         let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let cmd_shift_only = ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt;
         let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
 
         // When the inline conflict confirmation banner is open, route resolution keys directly
@@ -950,6 +1108,22 @@ impl AppState {
 
         if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'v') {
             self.paste_from_clipboard(TransferKind::Move, tx);
+            return true;
+        }
+        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'r') {
+            self.refresh_both_panes(tx);
+            return true;
+        }
+        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'g') {
+            self.open_path_jump(tx);
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'r') {
+            self.refresh_active_pane(tx);
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'l') {
+            self.open_path_jump(tx);
             return true;
         }
 
@@ -1972,6 +2146,170 @@ mod tests {
             rt.state.left.selected_entry().map(|e| e.name.as_str()),
             Some("doc.txt")
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cmd_r_and_shift_cmd_r_refresh_panes_and_reload_open_quick_look() {
+        let (root, left, right) = temp_workspace("manual-refresh");
+        std::fs::write(left.join("beta.txt"), b"v1").expect("write beta");
+        std::fs::write(right.join("right-a.txt"), b"a").expect("write right-a");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("beta.txt")
+        );
+
+        // Open Quick Look on beta.txt.
+        send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+        let rev_before = rt.state.preview.as_ref().expect("preview open").revision;
+
+        // Externally add a file before beta.txt in left and a file in right.
+        std::fs::write(left.join("alpha.txt"), b"new").expect("write alpha");
+        std::fs::write(right.join("right-b.txt"), b"b").expect("write right-b");
+
+        // Cmd+R refreshes left pane only, keeps beta.txt selected despite index shift,
+        // and reloads Quick Look preview.
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        send_key(&mut rt, Key::Command('r'), cmd);
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Refreshed"));
+        assert!(rt.state.left.entries.iter().any(|e| e.name == "alpha.txt"));
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("beta.txt")
+        );
+        assert!(
+            rt.state
+                .preview
+                .as_ref()
+                .expect("preview still open")
+                .revision
+                > rev_before
+        );
+        assert!(
+            !rt.state
+                .right
+                .entries
+                .iter()
+                .any(|e| e.name == "right-b.txt")
+        );
+
+        // Shift+Cmd+R refreshes both panes.
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+        send_key(&mut rt, Key::Command('R'), cmd_shift);
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Refreshed both panes")
+        );
+        assert!(
+            rt.state
+                .right
+                .entries
+                .iter()
+                .any(|e| e.name == "right-b.txt")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_jump_opens_submits_directory_and_file_handles_errors_and_cancels() {
+        let (root, left, right) = temp_workspace("path-jump");
+        let sub = left.join("nested");
+        std::fs::create_dir_all(&sub).expect("create nested");
+        let note = sub.join("note.txt");
+        std::fs::write(&note, b"hello").expect("write note");
+        std::fs::write(left.join("dup.txt"), b"l").expect("write left dup");
+        std::fs::write(right.join("dup.txt"), b"r").expect("write right dup");
+
+        let mut state = real_dir_state(&left, &right);
+        state.home_dir = Some(root.clone());
+        let mut rt = runtime_with_keys(state);
+
+        // Shift+Cmd+G opens path jump prefilled with abbreviated home path and selects all text.
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+        send_key(&mut rt, Key::Command('g'), cmd_shift);
+        assert_eq!(
+            rt.state.path_jump.as_ref().map(|j| j.target_pane),
+            Some(PaneSide::Left)
+        );
+        assert_eq!(rt.state.path_jump_edit.text, "~/left");
+        assert_eq!(rt.state.path_jump_edit.anchor, 0);
+        assert_eq!(rt.state.path_jump_edit.focus, "~/left".len());
+
+        // Submitting an invalid path keeps editor open with text intact and surfaces an error.
+        let mut ok = true;
+        rt.update(|s, tx| {
+            s.path_jump_edit.text = "~/missing-dir".to_owned();
+            ok = s.submit_path_jump(tx);
+        });
+        assert!(!ok);
+        assert!(rt.state.path_jump.is_some());
+        assert_eq!(rt.state.path_jump_edit.text, "~/missing-dir");
+        assert!(
+            rt.state
+                .path_jump
+                .as_ref()
+                .and_then(|j| j.error.as_deref())
+                .is_some_and(|msg| msg.contains("Path not found"))
+        );
+
+        // Submitting a valid tilde directory navigates left pane only and closes editor.
+        rt.update(|s, tx| {
+            s.path_jump_edit.text = "~/left/nested".to_owned();
+            ok = s.submit_path_jump(tx);
+        });
+        assert!(ok);
+        assert!(rt.state.path_jump.is_none());
+        assert_eq!(rt.state.left.cwd, sub);
+        assert_eq!(rt.state.right.cwd, right);
+
+        // Cmd+L opens path jump again; submitting a file path navigates to parent and selects file.
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        send_key(&mut rt, Key::Command('l'), cmd);
+        assert!(rt.state.path_jump.is_some());
+        rt.update(|s, tx| {
+            s.path_jump_edit.text = note.display().to_string();
+            ok = s.submit_path_jump(tx);
+        });
+        assert!(ok);
+        assert_eq!(rt.state.left.cwd, sub);
+        assert_eq!(
+            rt.state.left.pending_select_name.as_deref(),
+            Some("note.txt")
+        );
+
+        // Cancel closes without mutating cwd.
+        send_key(&mut rt, Key::Command('l'), cmd);
+        assert!(rt.state.path_jump.is_some());
+        rt.update(|s, tx| s.cancel_path_jump(tx));
+        assert!(rt.state.path_jump.is_none());
+        assert_eq!(rt.state.left.cwd, sub);
+
+        // Conflict banner takes precedence over path jump shortcuts.
+        let mut rt_conflict = runtime_with_keys(real_dir_state(&left, &right));
+        // Select dup.txt (after "nested" dir).
+        rt_conflict.state.left.select_by_prefix("dup");
+        send_key(&mut rt_conflict, Key::Function(5), Mods::default());
+        assert!(rt_conflict.state.pending_conflict.is_some());
+        send_key(&mut rt_conflict, Key::Command('l'), cmd);
+        assert!(rt_conflict.state.path_jump.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

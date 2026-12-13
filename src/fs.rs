@@ -1,7 +1,7 @@
 //! Filesystem enumeration, macOS `.app` bundle detection, and metadata formatting.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Classification of a directory entry shown in a file pane.
@@ -143,6 +143,100 @@ pub fn classify_entry(name: &str, is_dir: bool) -> EntryKind {
 #[must_use]
 pub fn is_app_bundle_name(name: &str) -> bool {
     name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".app")
+}
+
+/// Resolved destination for keyboard direct path navigation (`⇧⌘G` / `⌘L`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JumpTarget {
+    /// Navigate directly into this directory.
+    Directory(PathBuf),
+    /// Navigate into `dir` and select `entry_name` (for regular files and macOS `.app` bundles).
+    SelectInParent { dir: PathBuf, entry_name: String },
+}
+
+/// Resolves a user-entered path string against `cwd` and `home_dir`.
+///
+/// Trims surrounding whitespace, expands `~` / `~/...`, resolves relative paths against `cwd`,
+/// normalizes `.` and `..` segments lexically, and classifies existing targets into directories
+/// or parent-selection targets (for regular files and `.app` bundles).
+pub fn resolve_jump_path(
+    raw: &str,
+    cwd: &Path,
+    home_dir: Option<&Path>,
+) -> Result<JumpTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a path".to_owned());
+    }
+
+    let expanded = if trimmed == "~" {
+        home_dir
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "Home directory is unavailable".to_owned())?
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home_dir
+            .map(|home| home.join(rest))
+            .ok_or_else(|| "Home directory is unavailable".to_owned())?
+    } else {
+        let candidate = Path::new(trimmed);
+        if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            cwd.join(candidate)
+        }
+    };
+
+    let resolved = normalize_lexical(&expanded);
+    let metadata = fs::metadata(&resolved).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => format!("Path not found: {}", resolved.display()),
+        std::io::ErrorKind::PermissionDenied => {
+            format!("Permission denied: {}", resolved.display())
+        }
+        _ => format!("Cannot open {}: {err}", resolved.display()),
+    })?;
+
+    let entry_name = resolved
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let is_app = metadata.is_dir() && entry_name.as_deref().is_some_and(is_app_bundle_name);
+
+    if metadata.is_dir() && !is_app {
+        Ok(JumpTarget::Directory(resolved))
+    } else {
+        let dir = resolved
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let name =
+            entry_name.ok_or_else(|| format!("Cannot select path: {}", resolved.display()))?;
+        Ok(JumpTarget::SelectInParent {
+            dir,
+            entry_name: name,
+        })
+    }
+}
+
+/// Lexically normalizes `.` and `..` components without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(parts.last(), Some(Component::Normal(_))) {
+                    parts.pop();
+                }
+            }
+            Component::RootDir | Component::Normal(_) | Component::Prefix(_) => {
+                parts.push(component);
+            }
+        }
+    }
+    if parts.is_empty() {
+        PathBuf::from("/")
+    } else {
+        parts.iter().collect()
+    }
 }
 
 /// Reads and sorts entries for `dir` off the UI thread.
@@ -456,5 +550,73 @@ mod tests {
         );
         // Epoch date check
         assert_eq!(format_modified(Some(UNIX_EPOCH), now), "1970-01-01");
+    }
+
+    #[test]
+    fn resolve_jump_path_handles_absolute_tilde_relative_files_apps_and_errors() {
+        let root = temp_test_dir("jump");
+        let sub = root.join("projects").join("zeropane");
+        let sibling = root.join("docs");
+        let app_bundle = root.join("Tool.app");
+        let readme = sub.join("README.md");
+        fs::create_dir_all(&sub).expect("create sub");
+        fs::create_dir_all(&sibling).expect("create sibling");
+        fs::create_dir_all(&app_bundle).expect("create app bundle");
+        fs::write(&readme, b"hello").expect("write readme");
+
+        // Absolute directory with surrounding whitespace.
+        assert_eq!(
+            resolve_jump_path(&format!("  {}  ", sub.display()), &root, Some(&root)),
+            Ok(JumpTarget::Directory(sub.clone()))
+        );
+
+        // Exact tilde and tilde subpath expansion.
+        assert_eq!(
+            resolve_jump_path("~", &sub, Some(&root)),
+            Ok(JumpTarget::Directory(root.clone()))
+        );
+        assert_eq!(
+            resolve_jump_path("~/docs/", &sub, Some(&root)),
+            Ok(JumpTarget::Directory(sibling.clone()))
+        );
+
+        // Relative path with ".." normalization.
+        assert_eq!(
+            resolve_jump_path("../../docs", &sub, Some(&root)),
+            Ok(JumpTarget::Directory(sibling.clone()))
+        );
+
+        // Regular file resolves to parent directory + entry name.
+        assert_eq!(
+            resolve_jump_path("README.md", &sub, Some(&root)),
+            Ok(JumpTarget::SelectInParent {
+                dir: sub.clone(),
+                entry_name: "README.md".to_owned(),
+            })
+        );
+
+        // macOS .app bundle resolves to parent directory + bundle name rather than entering it.
+        assert_eq!(
+            resolve_jump_path("~/Tool.app/", &sub, Some(&root)),
+            Ok(JumpTarget::SelectInParent {
+                dir: root.clone(),
+                entry_name: "Tool.app".to_owned(),
+            })
+        );
+
+        // Empty and missing paths return clear errors.
+        assert_eq!(
+            resolve_jump_path("   ", &sub, Some(&root)),
+            Err("Enter a path".to_owned())
+        );
+        let missing = resolve_jump_path("~/does-not-exist", &sub, Some(&root))
+            .expect_err("expected missing error");
+        assert!(missing.contains("Path not found"));
+
+        // Tilde without home returns a clear error.
+        let no_home = resolve_jump_path("~", &sub, None).expect_err("expected home error");
+        assert!(no_home.contains("Home directory is unavailable"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

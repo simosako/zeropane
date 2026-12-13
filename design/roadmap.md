@@ -45,16 +45,40 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
   - **Images** (scaled decode via Rune's image support).
   - **Fallback metadata view** for directories, binaries, and unsupported file types.
 
-### Change 3: `cross-pane-file-operations`
+### Change 3: `cross-pane-file-operations` *(Completed & Archived)*
 **Goal**: Safe, responsive file copy, move, and Trash deletion between panes.
-- Cross-pane copy (`F5`), cross-pane move (`F6`), and move-to-Trash (`F8` / `⌘⌫` using the `trash` crate so deletions go safely to the macOS Trash).
+- Cross-pane copy (`F5`), cross-pane move (`F6`), and move-to-Trash (`F8` / `⌘⌫` using the `trash` crate with `DeleteMethod::NsFileManager` so deletions go safely to the macOS Trash).
 - Standard macOS clipboard file operations (`⌘C` / `⌘V` copy, `⌥⌘V` move) without conflicting with macOS window shortcuts.
-- Background execution on worker threads with conflict handling (overwrite/skip/cancel or safe non-destructive policy), error surfacing in the status bar, and automatic refresh of affected panes.
+- Background execution on worker threads with inline dark conflict banner (`Keep Both` / `Overwrite` / `Cancel`), click-to-focus on inactive panes, and automatic refresh of affected panes.
 
-### Change 4+: Post-MVP Enhancements
-Deferred until Changes 1–3 are solid and verified:
-- Inline file/folder rename (`Enter` / `F2` / macOS convention) and new folder creation (`⇧⌘N`).
-- Column sorting toggles (`Name`, `Size`, `Date Modified`), directory history (`←` / `→`), and quick filter/search (`⌘F`).
+### Change 4: `type-ahead-selection` *(Completed & Archived)*
+**Goal**: macOS Finder-style keyboard type-ahead filename selection with zero idle timers.
+- Typing printable characters in the active pane jumps to the first matching entry (case-insensitive, skipping `..`), refines multi-character prefixes within a lazy 700 ms `Instant` window, cycles on repeated single letters when no doubled prefix matches, scrolls into view, and syncs an open Quick Look preview.
+
+### Change 5: `pane-refresh-and-path-jump` *(Completed & Archived)*
+**Goal**: Fast manual pane refresh and keyboard-driven direct directory path navigation.
+- Manual refresh: `⌘R` refreshes the active pane in place; `⇧⌘R` refreshes both panes simultaneously, preserving cursor proximity, scroll, and Quick Look synchronization.
+- Go to Folder (direct path input): `⇧⌘G` (and `⌘L`) focuses an inline path input field in the top bar prefilled with the active pane's path; supports absolute paths (`/Users/...`), tilde expansion (`~/...`), and relative paths; `Return` navigates (selecting the file if a file path is entered) and `Esc` cancels cleanly.
+
+### Change 6: `inline-file-rename`
+**Goal**: Safe inline renaming of files and folders directly in the active pane.
+- `F2` starts inline rename on the selected entry (excluding `..`), pre-selecting the base name before the file extension (matching Finder).
+- `Return` commits the rename off the UI thread with validation (rejecting empty names, `/`, and collisions) and refreshes matching panes and Quick Look; `Esc` cancels.
+
+### Change 7: `app-branding-and-about`
+**Goal**: Native macOS application identity with icon, version metadata, and About panel.
+- Application icon assets (PNG for `rune::set_app_icon` at runtime + `.icns` source for `.app` bundling).
+- Version sourced from `Cargo.toml` (`CARGO_PKG_VERSION`) displayed in the native macOS About panel via Rune's `MenuItem::about` + `AboutPanel` along with copyright and license summary.
+
+### Change 8: `oss-release-and-ci`
+**Goal**: Public open-source repository readiness and automated macOS `.dmg` release pipeline.
+- Dual OSS license (`MIT OR Apache-2.0`) with `LICENSE-MIT`, `LICENSE-APACHE`, `Cargo.toml` package metadata, and a public-facing `README.md` (overview, shortcuts, screenshots, build/install notes).
+- Reproducible macOS `.app` bundle + `.dmg` packaging script (`Info.plist` version injection, `AppIcon.icns`).
+- GitHub Actions workflows: CI (`fmt`, `clippy`, `test` on macOS) and tag-triggered (`v*`) automated `.dmg` release build uploaded to GitHub Releases.
+
+### Future Enhancements (Change 9+)
+Deferred until OSS v0.1.0 release is complete:
+- New folder creation (`⇧⌘N`), column sorting toggles (`Name`, `Size`, `Date Modified`), directory history (`←` / `→`), and quick filter/search (`⌘F`).
 - Multi-selection (`Shift+↑/↓`, `⌘+Click`).
 - FSEvents live directory watching for near-zero-CPU automatic refresh.
-- Extended Quick Look previews (PDF, audio/video, macOS QuickLook thumbnail integration) and `.app` packaging.
+- Extended Quick Look previews (PDF, audio/video, macOS QuickLook thumbnail integration).

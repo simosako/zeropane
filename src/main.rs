@@ -12,10 +12,10 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions};
+use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, TextEdit};
 use rune_highlights::Lang;
 
-use crate::app::{AppState, ConflictPrompt};
+use crate::app::{AppState, ConflictPrompt, PathJumpMeta};
 use crate::fs::{DirEntry, EntryKind};
 use crate::ops::{ConflictInfo, TransferKind};
 use crate::pane::{PaneSide, PaneState};
@@ -159,6 +159,8 @@ fn apply_demo_scene(state: &mut AppState, active: PaneSide) {
     state.preview = None;
     state.active_op = None;
     state.pending_conflict = None;
+    state.path_jump = None;
+    state.path_jump_edit = TextEdit::default();
 }
 
 fn scene_default(state: &mut AppState) {
@@ -319,6 +321,18 @@ fn scene_conflict_same_dir(state: &mut AppState) {
     });
 }
 
+fn scene_path_jump(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let mut edit = TextEdit::new("~/Projects/zeropane");
+    edit.anchor = 0;
+    edit.focus = edit.text.len();
+    state.path_jump_edit = edit;
+    state.path_jump = Some(PathJumpMeta {
+        target_pane: PaneSide::Left,
+        error: None,
+    });
+}
+
 fn fallback_state() -> AppState {
     AppState::new(fs::default_start_dir(), fs::home_dir(), None)
 }
@@ -339,6 +353,7 @@ fn main() {
             ("preview-metadata", scene_preview_metadata),
             ("conflict-banner", scene_conflict_banner),
             ("conflict-same-dir", scene_conflict_same_dir),
+            ("path-jump", scene_path_jump),
         ],
         ..AppSpec::new("zeropane", DEFAULT_WINDOW_SIZE, fallback_state, ui::view)
     };
