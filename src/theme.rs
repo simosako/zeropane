@@ -28,6 +28,34 @@ pub struct Palette {
     pub error_bg: Color,
     pub error_border: Color,
     pub error_text: Color,
+    pub preview_bg: Color,
+    pub preview_header_bg: Color,
+    pub preview_card_bg: Color,
+    pub preview_badge_bg: Color,
+    pub preview_badge_hover: Color,
+    pub preview_badge_press: Color,
+    pub preview_banner_bg: Color,
+    pub preview_banner_text: Color,
+    pub code_text: Color,
+}
+
+/// Syntax-highlighting token colors tuned for dark Quick Look code previews (`design/mock.jpg`).
+#[derive(Clone, Copy, Debug)]
+pub struct SyntaxPalette {
+    pub default: Color,
+    pub keyword: Color,
+    pub string: Color,
+    pub comment: Color,
+    pub function: Color,
+    pub type_name: Color,
+    pub number: Color,
+    pub constant: Color,
+    pub attribute: Color,
+    pub property: Color,
+    pub operator: Color,
+    pub tag: Color,
+    pub diff_plus: Color,
+    pub diff_minus: Color,
 }
 
 /// Returns the default dark palette aligned with `design/mock.jpg`.
@@ -57,6 +85,80 @@ pub fn dark_palette() -> Palette {
         error_bg: Color::srgb(0x2E1F23),
         error_border: Color::srgb(0x6B323B),
         error_text: Color::srgb(0xF49BA3),
+        preview_bg: Color::srgb(0x1D222B),
+        preview_header_bg: Color::srgb(0x20252F),
+        preview_card_bg: Color::srgb(0x242A35),
+        preview_badge_bg: Color::srgb(0x2B313E),
+        preview_badge_hover: Color::srgb(0x343C4C),
+        preview_badge_press: Color::srgb(0x3C4557),
+        preview_banner_bg: Color::srgb(0x282F3D),
+        preview_banner_text: Color::srgb(0xB8C3D6),
+        code_text: Color::srgb(0xDCE2EC),
+    }
+}
+
+/// Returns the dark syntax-highlighting palette aligned with `design/mock.jpg`.
+#[must_use]
+pub fn dark_syntax_palette() -> SyntaxPalette {
+    SyntaxPalette {
+        default: Color::srgb(0xDCE2EC),
+        keyword: Color::srgb(0xC792EA),
+        string: Color::srgb(0x7FD4B0),
+        comment: Color::srgb(0x747E91),
+        function: Color::srgb(0x6DB6FF),
+        type_name: Color::srgb(0xF0C674),
+        number: Color::srgb(0xF6B26B),
+        constant: Color::srgb(0xF6B26B),
+        attribute: Color::srgb(0xE0A86A),
+        property: Color::srgb(0x9AD1FF),
+        operator: Color::srgb(0xA6B2C5),
+        tag: Color::srgb(0xF07178),
+        diff_plus: Color::srgb(0x7FD4B0),
+        diff_minus: Color::srgb(0xF48A92),
+    }
+}
+
+/// Maps a `rune-highlights` Zed capture name to its dark-theme syntax color.
+#[must_use]
+pub fn syntax_color(token_name: &str, syntax: &SyntaxPalette) -> Color {
+    if token_name.starts_with("keyword") {
+        syntax.keyword
+    } else if token_name.starts_with("string") || token_name == "link_uri" {
+        syntax.string
+    } else if token_name.starts_with("comment") {
+        syntax.comment
+    } else if token_name.starts_with("function") || token_name == "constructor" {
+        syntax.function
+    } else if token_name.starts_with("type")
+        || token_name == "enum"
+        || token_name == "variant"
+        || token_name == "namespace"
+        || token_name == "title"
+    {
+        syntax.type_name
+    } else if token_name == "number" {
+        syntax.number
+    } else if token_name == "boolean" || token_name.starts_with("constant") || token_name == "label"
+    {
+        syntax.constant
+    } else if token_name.starts_with("attribute") || token_name == "preproc" {
+        syntax.attribute
+    } else if token_name.starts_with("property")
+        || token_name == "variable.parameter"
+        || token_name == "variable.special"
+        || token_name == "link_text"
+    {
+        syntax.property
+    } else if token_name.starts_with("tag") || token_name.starts_with("selector") {
+        syntax.tag
+    } else if token_name == "diff.plus" {
+        syntax.diff_plus
+    } else if token_name == "diff.minus" {
+        syntax.diff_minus
+    } else if token_name == "operator" || token_name.starts_with("punctuation") {
+        syntax.operator
+    } else {
+        syntax.default
     }
 }
 
@@ -66,13 +168,17 @@ pub const FONT_LABEL: TextStyle = TextStyle::new(12.5, 500.0);
 pub const FONT_BODY: TextStyle = TextStyle::new(13.0, 400.0);
 pub const FONT_META: TextStyle = TextStyle::new(11.5, 400.0);
 pub const FONT_HEADER: TextStyle = TextStyle::new(11.5, 500.0);
+pub const FONT_PREVIEW_TITLE: TextStyle = TextStyle::new(13.5, 600.0);
+pub const FONT_CODE: TextStyle = TextStyle::new(12.5, 400.0).mono();
 
 // Layout dimensions
 pub const TITLEBAR_HEIGHT: f32 = 34.0;
 pub const TOOLBAR_HEIGHT: f32 = 36.0;
 pub const PANE_HEADER_HEIGHT: f32 = 34.0;
+pub const PREVIEW_HEADER_HEIGHT: f32 = 54.0;
 pub const COLUMN_HEADER_HEIGHT: f32 = 26.0;
 pub const STATUSBAR_HEIGHT: f32 = 28.0;
+pub const CODE_LINE_HEIGHT: f32 = 20.0;
 pub const SIZE_COL_WIDTH: f32 = 76.0;
 pub const DATE_COL_WIDTH: f32 = 96.0;
 

@@ -3,16 +3,20 @@
 mod app;
 mod fs;
 mod pane;
+mod preview;
 mod theme;
 mod ui;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use rune::{App, AppSpec, ColorScheme, MacWindowOptions, MenuItem, Shortcut, Tx};
+use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MenuItem, Shortcut, Tx};
+use rune_highlights::Lang;
 
 use crate::app::AppState;
 use crate::fs::{DirEntry, EntryKind};
 use crate::pane::{PaneSide, PaneState};
+use crate::preview::{ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState};
 
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1200.0, 760.0);
 
@@ -181,6 +185,7 @@ fn apply_demo_scene(state: &mut AppState, active: PaneSide) {
     state.right = demo_right_pane();
     state.active = active;
     state.status_notice = None;
+    state.preview = None;
 }
 
 fn scene_default(state: &mut AppState) {
@@ -203,6 +208,115 @@ fn scene_error(state: &mut AppState) {
     );
 }
 
+fn scene_preview_code(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let sample_code = concat!(
+        "use rune::{App, AppSpec, ColorScheme, MacWindowOptions};\n",
+        "use std::path::PathBuf;\n",
+        "\n",
+        "/// Launches the lightweight dual-pane macOS file manager.\n",
+        "fn main() {\n",
+        "    rune::prewarm_gpu();\n",
+        "    let start_dir = PathBuf::from(\"/Users/sim/Projects/zeropane\");\n",
+        "    let spec = AppSpec::new(\"zeropane\", (1200.0, 760.0), init, view);\n",
+        "    App::new(spec)\n",
+        "        .color_scheme(ColorScheme::Dark)\n",
+        "        .frame_latency(1)\n",
+        "        .macos_window(MacWindowOptions::default())\n",
+        "        .run();\n",
+        "}\n",
+    );
+    if let Some(entry) = state.left.selected_entry().cloned() {
+        let lang = Lang::from_name("rust").unwrap_or(Lang::PLAIN);
+        let text_preview = preview::highlight_text_source(
+            sample_code,
+            lang,
+            entry.size_bytes.unwrap_or(2_600),
+            false,
+        );
+        state.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &entry,
+            "Rust source file",
+            PreviewContent::Text(text_preview),
+        ));
+    }
+}
+
+fn scene_preview_image(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let entry = DirEntry::from_parts(
+        "wallpaper-dark.png".to_owned(),
+        PathBuf::from("/Users/sim/Projects/zeropane/design/wallpaper-dark.png"),
+        EntryKind::File,
+        Some(184_200),
+        "5m ago".to_owned(),
+    );
+    let width = 320u32;
+    let height = 200u32;
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            let fx = x as f32 / width as f32;
+            let fy = y as f32 / height as f32;
+            rgba[idx] = (28.0 + 90.0 * fx) as u8;
+            rgba[idx + 1] = (46.0 + 115.0 * (1.0 - fy)) as u8;
+            rgba[idx + 2] = (92.0 + 130.0 * (fx * 0.5 + fy * 0.5)) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let image = cache.rgba(width, height, rgba);
+    let _ = image.wait();
+
+    let fallback_meta = MetadataPreview {
+        kind_label: "PNG image".to_owned(),
+        size_label: "184.2 KB (184200 bytes)".to_owned(),
+        modified_label: "5m ago".to_owned(),
+        permissions_label: "rw-r--r-- (0644)".to_owned(),
+        item_count_label: None,
+        display_path: "~/Projects/zeropane/design/wallpaper-dark.png".to_owned(),
+        note: None,
+    };
+
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &entry,
+        "PNG image",
+        PreviewContent::Image(ImagePreview {
+            image,
+            status: ImageStatus::Ready([width, height]),
+            fallback_meta,
+        }),
+    ));
+}
+
+fn scene_preview_metadata(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Right);
+    state.right.select_index(5); // zeropane.dmg
+    if let Some(entry) = state.right.selected_entry().cloned() {
+        let meta = MetadataPreview {
+            kind_label: "macOS Disk Image".to_owned(),
+            size_label: "4.8 MB (4800000 bytes)".to_owned(),
+            modified_label: "2026-12-10".to_owned(),
+            permissions_label: "rw-r--r-- (0644)".to_owned(),
+            item_count_label: None,
+            display_path: "~/Applications/zeropane.dmg".to_owned(),
+            note: Some(
+                "Preview for this file type is not yet supported — press Return to open with the default macOS app."
+                    .to_owned(),
+            ),
+        };
+        state.preview = Some(PreviewState::ready(
+            PaneSide::Left,
+            &entry,
+            "macOS Disk Image",
+            PreviewContent::Metadata(meta),
+        ));
+    }
+}
+
 fn fallback_state() -> AppState {
     AppState::new(fs::default_start_dir(), fs::home_dir(), None)
 }
@@ -212,10 +326,15 @@ fn main() {
     rune::set_app_id("dev.zeropane.app");
 
     let spec = AppSpec::<AppState> {
+        setup: Some(AppState::setup),
+        poll: Some(AppState::poll),
         scenes: &[
             ("default", scene_default),
             ("right-active", scene_right_active),
             ("error", scene_error),
+            ("preview-code", scene_preview_code),
+            ("preview-image", scene_preview_image),
+            ("preview-metadata", scene_preview_metadata),
         ],
         ..AppSpec::new("zeropane", DEFAULT_WINDOW_SIZE, fallback_state, ui::view)
     };

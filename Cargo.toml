@@ -7,6 +7,7 @@ description = "Lightweight native macOS dual-pane file manager written in Rust w
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }

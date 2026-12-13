@@ -2776,6 +2776,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-highlights"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=cfb58d28f7ac4e3633835bc3104ff0ae0c290b81#cfb58d28f7ac4e3633835bc3104ff0ae0c290b81"
+dependencies = [
+ "js-sys",
+ "rustc-hash 2.1.4",
+ "unicode-ident",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasmparser",
+ "web-sys",
+]
+
+[[package]]
 name = "rune-image"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=cfb58d28f7ac4e3633835bc3104ff0ae0c290b81#cfb58d28f7ac4e3633835bc3104ff0ae0c290b81"
@@ -3763,6 +3777,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmparser"
+version = "0.245.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f08c9adee0428b7bddf3890fc27e015ac4b761cc608c822667102b8bfd6995e"
+dependencies = [
+ "bitflags 2.13.2",
+ "indexmap",
+]
+
+[[package]]
 name = "wayland-backend"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4716,6 +4740,7 @@ name = "zeropane"
 version = "0.1.0"
 dependencies = [
  "rune",
+ "rune-highlights",
 ]
 
 [[package]]

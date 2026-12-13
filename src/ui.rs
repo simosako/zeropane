@@ -4,11 +4,14 @@ use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use rune::{Cx, El, GrowthSpec, ScrollPos, ScrollSpec, col, el, row, text};
+use rune::{Cx, El, GrowthSpec, ScrollPos, ScrollSpec, SurfaceFit, col, el, rich, row, text};
 
 use crate::app::AppState;
 use crate::fs::{self, DirEntry, EntryKind};
 use crate::pane::{PaneLoadState, PaneSide, PaneState, ROW_HEIGHT};
+use crate::preview::{
+    ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState, TextPreview,
+};
 use crate::theme::{self, Palette};
 
 /// Root view for the zeropane window.
@@ -128,6 +131,10 @@ fn dual_panes(p: Palette, state: &AppState, hair: f32) -> El {
 }
 
 fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
+    if let Some(preview) = state.preview_for(side) {
+        return preview_pane_shell(p, preview, side, hair);
+    }
+
     let is_active = state.active == side;
     let path_label = state.display_path(side);
     let header_key = match side {
@@ -156,6 +163,427 @@ fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
             hair,
         ))
         .child(pane_body(p, state, side, is_active, hair))
+}
+
+fn preview_pane_shell(p: Palette, preview: &PreviewState, side: PaneSide, hair: f32) -> El {
+    col()
+        .key(side.key_prefix())
+        .role("region")
+        .label(format!("Quick Look: {}", preview.entry_name))
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .fill(p.preview_bg)
+        .child(preview_header(p, preview, hair))
+        .child(preview_body(p, preview, hair))
+}
+
+fn preview_header(p: Palette, preview: &PreviewState, hair: f32) -> El {
+    let icon = match preview.entry_kind {
+        EntryKind::Parent | EntryKind::Directory => theme::folder_icon(p.icon_folder),
+        EntryKind::AppBundle => theme::app_icon(p.icon_app),
+        EntryKind::File => theme::file_icon(p.icon_file),
+    };
+    let title = format!("Quick Look: {}", preview.entry_name);
+    let subtitle = preview.subtitle();
+
+    row()
+        .key("quick-look-header")
+        .w_full()
+        .h(theme::PREVIEW_HEADER_HEIGHT)
+        .px(16.0)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .fill(p.preview_header_bg)
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .child(
+            row()
+                .key("quick-look-identity")
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .gap(10.0)
+                .child(icon)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(title)
+                                .key("quick-look-title")
+                                .font(theme::FONT_PREVIEW_TITLE)
+                                .color(p.text_primary)
+                                .truncate(),
+                        )
+                        .child(
+                            text(subtitle)
+                                .key("quick-look-subtitle")
+                                .font(theme::FONT_META)
+                                .color(p.text_secondary)
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(
+            el().key("quick-look-close")
+                .role("button")
+                .label("Close Preview")
+                .focusable(true)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(p.preview_badge_bg)
+                .hover(p.preview_badge_hover)
+                .press(p.preview_badge_press)
+                .border_sides([hair, hair, hair, hair], p.border)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.close_preview(tx);
+                })
+                .child(
+                    text("[Space] Close Preview")
+                        .font(theme::FONT_META)
+                        .color(p.text_secondary)
+                        .a11y_hidden(),
+                ),
+        )
+}
+
+fn preview_body(p: Palette, preview: &PreviewState, hair: f32) -> El {
+    match &preview.content {
+        PreviewContent::Loading => {
+            preview_status_placeholder(p, "quick-look-loading", "Loading preview…")
+        }
+        PreviewContent::Empty => {
+            preview_status_placeholder(p, "quick-look-empty", "No item selected to preview")
+        }
+        PreviewContent::Error(message) => preview_error_body(p, message),
+        PreviewContent::Text(text_preview) => preview_text_body(p, preview, text_preview, hair),
+        PreviewContent::Image(img_preview) => preview_image_body(p, preview, img_preview, hair),
+        PreviewContent::Metadata(meta) => preview_metadata_body(p, preview, meta, None, hair),
+    }
+}
+
+fn preview_status_placeholder(p: Palette, key: &'static str, label: &'static str) -> El {
+    col()
+        .key(key)
+        .role("status")
+        .label(label)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .child(
+            text(label)
+                .font(theme::FONT_META)
+                .color(p.text_muted)
+                .a11y_hidden(),
+        )
+}
+
+fn preview_error_body(p: Palette, message: &str) -> El {
+    col()
+        .key("quick-look-error")
+        .role("alert")
+        .label(message)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(20.0)
+        .py(20.0)
+        .center()
+        .child(
+            col()
+                .max_w(420.0)
+                .px(16.0)
+                .py(16.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(p.error_bg)
+                .border_sides([1.0, 1.0, 1.0, 1.0], p.error_border)
+                .child(
+                    text("Unable to preview item")
+                        .font(theme::FONT_LABEL)
+                        .color(p.error_text),
+                )
+                .child(
+                    text(message)
+                        .font(theme::FONT_META)
+                        .color(p.text_secondary)
+                        .wrap(),
+                ),
+        )
+}
+
+fn preview_text_body(
+    p: Palette,
+    preview: &PreviewState,
+    text_preview: &TextPreview,
+    hair: f32,
+) -> El {
+    let line_count = text_preview.lines.len();
+    let revision = preview.revision;
+
+    let mut container = col()
+        .key("quick-look-text-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0);
+
+    if text_preview.truncated {
+        let shown = fs::format_bytes(text_preview.shown_bytes as u64);
+        let total = fs::format_bytes(text_preview.total_bytes);
+        container = container.child(
+            row()
+                .key("quick-look-truncated")
+                .role("status")
+                .w_full()
+                .px(16.0)
+                .py(6.0)
+                .fill(p.preview_banner_bg)
+                .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+                .child(
+                    text(format!(
+                        "Showing first {shown} of {total} (truncated for fast preview)"
+                    ))
+                    .font(theme::FONT_META)
+                    .color(p.preview_banner_text)
+                    .truncate(),
+                ),
+        );
+    }
+
+    container.child(
+        col()
+            .key(preview.scroll_key())
+            .role("document")
+            .label(format!("Code preview of {}", preview.entry_name))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(16.0)
+            .py(12.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows_version(revision)
+                    .virtual_rows_key_with(
+                        line_count,
+                        theme::CODE_LINE_HEIGHT,
+                        move |_: &AppState, index: usize, emit: &mut dyn FnMut(&str)| {
+                            let mut buf = StackKey::new();
+                            let _ = write!(&mut buf, "ql-{index}");
+                            emit(buf.as_str());
+                        },
+                        move |s: &AppState, index: usize| {
+                            let Some(PreviewContent::Text(tp)) =
+                                s.preview.as_ref().map(|pr| &pr.content)
+                            else {
+                                return el().h(theme::CODE_LINE_HEIGHT);
+                            };
+                            let Some(line) = tp.lines.get(index) else {
+                                return el().h(theme::CODE_LINE_HEIGHT);
+                            };
+                            if line.text.is_empty() {
+                                return el().w_full().h(theme::CODE_LINE_HEIGHT);
+                            }
+                            let line_el = if line.spans.is_empty() {
+                                text(line.text.as_str())
+                                    .font(theme::FONT_CODE)
+                                    .color(p.code_text)
+                                    .truncate()
+                            } else {
+                                rich(line.text.as_str(), line.spans.clone())
+                                    .font(theme::FONT_CODE)
+                                    .color(p.code_text)
+                                    .truncate()
+                            };
+                            row()
+                                .w_full()
+                                .h(theme::CODE_LINE_HEIGHT)
+                                .center_y()
+                                .child(line_el)
+                        },
+                    ),
+            ),
+    )
+}
+
+fn preview_image_body(
+    p: Palette,
+    preview: &PreviewState,
+    img_preview: &ImagePreview,
+    hair: f32,
+) -> El {
+    match &img_preview.status {
+        ImageStatus::Error(err) => preview_metadata_body(
+            p,
+            preview,
+            &img_preview.fallback_meta,
+            Some(format!("Unable to decode image: {err}")),
+            hair,
+        ),
+        ImageStatus::Pending => {
+            preview_status_placeholder(p, "quick-look-image-loading", "Decoding image…")
+        }
+        ImageStatus::Ready([width, height]) => col()
+            .key("quick-look-image-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(20.0)
+            .py(20.0)
+            .center()
+            .gap(12.0)
+            .child(
+                el().key("quick-look-image-canvas")
+                    .role("img")
+                    .label(format!("{} ({width} × {height} px)", preview.entry_name))
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .radius(6.0)
+                    .clip_rounded(6.0)
+                    .pixels_fit(img_preview.image.pixels(), SurfaceFit::Fit),
+            )
+            .child(
+                text(format!("{width} × {height} px"))
+                    .key("quick-look-image-dims")
+                    .font(theme::FONT_META)
+                    .color(p.text_muted),
+            ),
+    }
+}
+
+fn preview_metadata_body(
+    p: Palette,
+    preview: &PreviewState,
+    meta: &MetadataPreview,
+    error_note: Option<String>,
+    hair: f32,
+) -> El {
+    let icon = match preview.entry_kind {
+        EntryKind::Parent | EntryKind::Directory => theme::folder_icon(p.icon_folder),
+        EntryKind::AppBundle => theme::app_icon(p.icon_app),
+        EntryKind::File => theme::file_icon(p.icon_file),
+    };
+
+    let mut card = col()
+        .key("quick-look-metadata-card")
+        .w_full()
+        .max_w(460.0)
+        .px(20.0)
+        .py(18.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(p.preview_card_bg)
+        .border_sides([hair, hair, hair, hair], p.border)
+        .child(
+            row().w_full().center_y().gap(10.0).child(icon).child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(preview.entry_name.as_str())
+                            .font(theme::FONT_PREVIEW_TITLE)
+                            .color(p.text_primary)
+                            .truncate(),
+                    )
+                    .child(
+                        text(meta.kind_label.as_str())
+                            .font(theme::FONT_META)
+                            .color(p.text_secondary)
+                            .truncate(),
+                    ),
+            ),
+        )
+        .child(el().w_full().h(hair.max(1.0)).fill(p.border_subtle))
+        .child(metadata_row(p, "Kind", &meta.kind_label));
+
+    if let Some(items) = &meta.item_count_label {
+        card = card.child(metadata_row(p, "Contents", items));
+    } else {
+        card = card.child(metadata_row(p, "Size", &meta.size_label));
+    }
+
+    card = card
+        .child(metadata_row(p, "Modified", &meta.modified_label))
+        .child(metadata_row(p, "Permissions", &meta.permissions_label))
+        .child(metadata_row(p, "Location", &meta.display_path));
+
+    if let Some(err) = error_note {
+        card = card.child(
+            col()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(p.error_bg)
+                .border_sides([hair, hair, hair, hair], p.error_border)
+                .child(
+                    text(err)
+                        .w_full()
+                        .min_w(0.0)
+                        .font(theme::FONT_META)
+                        .color(p.error_text)
+                        .wrap(),
+                ),
+        );
+    } else if let Some(note) = &meta.note {
+        card = card.child(
+            col()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(p.preview_banner_bg)
+                .child(
+                    text(note.as_str())
+                        .w_full()
+                        .min_w(0.0)
+                        .font(theme::FONT_META)
+                        .color(p.preview_banner_text)
+                        .wrap(),
+                ),
+        );
+    }
+
+    col()
+        .key("quick-look-metadata-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(20.0)
+        .py(20.0)
+        .center()
+        .child(card)
+}
+
+fn metadata_row(p: Palette, label: &'static str, value: &str) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(
+            text(label)
+                .w(88.0)
+                .font(theme::FONT_META)
+                .color(p.text_muted),
+        )
+        .child(
+            text(value)
+                .grow(1.0)
+                .min_w(0.0)
+                .font(theme::FONT_META)
+                .color(p.text_primary)
+                .truncate(),
+        )
 }
 
 fn pane_header(
@@ -600,7 +1028,7 @@ fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
                 .truncate(),
         )
         .child(
-            text("[Tab] Switch Pane   [Return] Open   [⌘↑ / ⌫] Parent")
+            text("[Tab] Switch Pane   [Space] Quick Look   [Return] Open   [⌘↑ / ⌫] Parent")
                 .key("status-shortcuts")
                 .font(theme::FONT_META)
                 .color(p.text_muted),
@@ -798,5 +1226,129 @@ mod tests {
 
         assert_eq!(rt.state.active, PaneSide::Right);
         assert_eq!(rt.state.right.cwd, PathBuf::from("/Users/sim"));
+    }
+
+    #[test]
+    fn space_renders_quick_look_in_opposite_pane_and_close_button_restores_listing() {
+        let mut rt = runtime(sample_state());
+        assert!(rt.find("pane-right-columns").is_some());
+        assert!(rt.find("quick-look-header").is_none());
+
+        // Press Space -> Right pane switches into Quick Look header while Left stays intact.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        assert!(rt.find("quick-look-header").is_some());
+        assert!(rt.find("quick-look-close").is_some());
+        assert!(rt.find("pane-left-columns").is_some());
+        assert!(rt.find("pane-right-columns").is_none());
+
+        // Click [Space] Close Preview button -> Right directory listing returns immediately.
+        let (x, y) = rt.find("quick-look-close").expect("close preview button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+
+        assert!(rt.state.preview.is_none());
+        assert!(rt.find("quick-look-header").is_none());
+        assert!(rt.find("pane-right-columns").is_some());
+    }
+
+    #[test]
+    fn quick_look_renders_code_image_and_metadata_variants_cleanly() {
+        use crate::preview::{self, ImagePreview, ImageStatus, MetadataPreview, PreviewState};
+        use rune::ImageCache;
+        use rune_highlights::Lang;
+        use std::sync::Arc;
+
+        // 1. Code preview with truncation banner
+        let mut state = sample_state();
+        let entry = state
+            .left
+            .selected_entry()
+            .cloned()
+            .expect("selected entry");
+        let text_preview = preview::highlight_text_source(
+            "fn main() {\n    println!(\"hi\");\n}\n",
+            Lang::from_name("rust").unwrap_or(Lang::PLAIN),
+            512_000,
+            true,
+        );
+        state.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &entry,
+            "Rust source file",
+            PreviewContent::Text(text_preview),
+        ));
+        let rt = runtime(state);
+        assert!(rt.find("quick-look-text-body").is_some());
+        assert!(rt.find("quick-look-truncated").is_some());
+        assert!(rt.find("ql-0").is_some());
+
+        // 2. Image preview with dimensions
+        let mut img_state = sample_state();
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let image = cache.rgba(16, 16, vec![120u8; 16 * 16 * 4]);
+        let _ = image.wait();
+        let fallback_meta = MetadataPreview {
+            kind_label: "PNG image".to_owned(),
+            size_label: "1.2 KB (1200 bytes)".to_owned(),
+            modified_label: "1m ago".to_owned(),
+            permissions_label: "rw-r--r-- (0644)".to_owned(),
+            item_count_label: None,
+            display_path: "~/Projects/zeropane/pic.png".to_owned(),
+            note: None,
+        };
+        img_state.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &entry,
+            "PNG image",
+            PreviewContent::Image(ImagePreview {
+                image,
+                status: ImageStatus::Ready([16, 16]),
+                fallback_meta,
+            }),
+        ));
+        let rt_img = runtime(img_state);
+        assert!(rt_img.find("quick-look-image-body").is_some());
+        assert!(rt_img.find("quick-look-image-canvas").is_some());
+        assert!(rt_img.find("quick-look-image-dims").is_some());
+
+        // 3. Metadata preview in Left pane + Tab closes and activates Left pane
+        let mut meta_state = sample_state();
+        meta_state.active = PaneSide::Right;
+        let right_entry = meta_state
+            .right
+            .selected_entry()
+            .cloned()
+            .expect("right entry");
+        meta_state.preview = Some(PreviewState::ready(
+            PaneSide::Left,
+            &right_entry,
+            "Binary file",
+            PreviewContent::Metadata(MetadataPreview {
+                kind_label: "Binary file".to_owned(),
+                size_label: "4.8 MB (4800000 bytes)".to_owned(),
+                modified_label: "2026-12-10".to_owned(),
+                permissions_label: "rw-r--r-- (0644)".to_owned(),
+                item_count_label: None,
+                display_path: "~/Documents/Notes.md".to_owned(),
+                note: Some("Not supported".to_owned()),
+            }),
+        ));
+        let mut rt_meta = runtime(meta_state);
+        assert!(rt_meta.find("quick-look-metadata-card").is_some());
+
+        rt_meta.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt_meta.frame(0.0);
+        assert!(rt_meta.state.preview.is_none());
+        assert_eq!(rt_meta.state.active, PaneSide::Left);
+        assert!(rt_meta.find("pane-left-columns").is_some());
     }
 }
