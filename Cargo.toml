@@ -8,6 +8,12 @@ description = "Lightweight native macOS dual-pane file manager written in Rust w
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
 rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
+trash = "5"
+# Route ICU4X debug-build DataError diagnostics through the `log` crate instead of raw `eprintln!`.
+# On macOS, Rune delegates CJK word segmentation to `/usr/lib/libicucore.A.dylib` (saving ~3.8 MB
+# of baked ICU4X dictionaries), so `icu_segmenter::WordSegmenter::new_for_non_complex_scripts`
+# intentionally runs without a baked CJK model and would otherwise spam stderr in debug builds.
+icu_provider = { version = "2", default-features = false, features = ["logging"] }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }

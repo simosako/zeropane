@@ -1,0 +1,734 @@
+//! Non-blocking macOS file operations: recursive copy, cross-volume move, staged overwrite,
+//! unique sibling naming, and native `NSFileManager` Trash deletion.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::fs as zp_fs;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Whether a transfer copies or moves the source entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferKind {
+    Copy,
+    Move,
+}
+
+impl TransferKind {
+    /// Progressive verb for busy status notices (e.g., `"Copying"`).
+    #[must_use]
+    pub const fn progressive(self) -> &'static str {
+        match self {
+            Self::Copy => "Copying",
+            Self::Move => "Moving",
+        }
+    }
+
+    /// Past-tense verb for completion notices (e.g., `"Copied"`).
+    #[must_use]
+    pub const fn past_tense(self) -> &'static str {
+        match self {
+            Self::Copy => "Copied",
+            Self::Move => "Moved",
+        }
+    }
+
+    /// Lowercase infinitive verb for error messages (e.g., `"copy"`).
+    #[must_use]
+    pub const fn infinitive(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Move => "move",
+        }
+    }
+}
+
+/// User choice when a destination path already exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictResolution {
+    /// Auto-rename the incoming entry using a unique macOS-style sibling name.
+    KeepBoth,
+    /// Replace the existing destination entry cleanly via backup-swap staging.
+    Overwrite,
+}
+
+/// A single queued copy or move operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferItem {
+    pub src: PathBuf,
+    pub dst_dir: PathBuf,
+}
+
+/// Metadata describing a destination naming conflict presented in the inline confirmation banner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictInfo {
+    pub kind: TransferKind,
+    pub src: PathBuf,
+    pub dst_dir: PathBuf,
+    pub target_name: String,
+    /// `false` when copying an item into its own parent directory (self-overwrite is forbidden).
+    pub allow_overwrite: bool,
+}
+
+/// Result of pre-flight validation before running a copy or move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransferPlan {
+    /// Destination path is free and safe to write directly.
+    Ready { dst: PathBuf },
+    /// An entry already exists at the destination path; user resolution is required.
+    Conflict(ConflictInfo),
+    /// Operation is a safe no-op (e.g., moving an entry into its current directory).
+    NoOp(String),
+    /// Operation is invalid and must be refused (e.g., missing source or copying into itself).
+    Invalid(String),
+}
+
+/// Outcome returned from an off-thread file operation worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpOutcome {
+    /// Copy or move completed cleanly from `src` to `dst`.
+    Transferred {
+        kind: TransferKind,
+        src: PathBuf,
+        dst: PathBuf,
+    },
+    /// Entry was moved to the macOS Trash cleanly.
+    Trashed { path: PathBuf },
+    /// Operation was a safe no-op with a concise user-facing message.
+    NoOp(String),
+    /// Destination conflict detected (or appeared concurrently before write).
+    Conflict(ConflictInfo),
+    /// Operation failed with a concise user-facing error message.
+    Error(String),
+}
+
+/// Validates a copy or move transfer without mutating the filesystem.
+#[must_use]
+pub fn plan_transfer(kind: TransferKind, src: &Path, dst_dir: &Path) -> TransferPlan {
+    let src_meta = match fs::symlink_metadata(src) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return TransferPlan::Invalid(format!(
+                "Cannot {} {}: {}",
+                kind.infinitive(),
+                entry_display_name(src),
+                concise_io_error(&err)
+            ));
+        }
+    };
+
+    let Some(file_name_os) = src.file_name() else {
+        return TransferPlan::Invalid(format!("Cannot {} filesystem root", kind.infinitive()));
+    };
+    let target_name = file_name_os.to_string_lossy().into_owned();
+
+    match fs::metadata(dst_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return TransferPlan::Invalid(format!(
+                "Destination is not a directory: {}",
+                dst_dir.display()
+            ));
+        }
+        Err(err) => {
+            return TransferPlan::Invalid(format!(
+                "Destination unavailable: {}",
+                concise_io_error(&err)
+            ));
+        }
+    }
+
+    let canon_dst_dir = fs::canonicalize(dst_dir).unwrap_or_else(|_| dst_dir.to_path_buf());
+    let canon_src_parent = src
+        .parent()
+        .and_then(|parent| fs::canonicalize(parent).ok());
+
+    // Refuse copying or moving a real directory into itself or any of its descendants.
+    if src_meta.is_dir() {
+        let canon_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+        if canon_dst_dir == canon_src || canon_dst_dir.starts_with(&canon_src) {
+            return TransferPlan::Invalid(format!(
+                "Cannot {} \"{target_name}\" into itself",
+                kind.infinitive()
+            ));
+        }
+    }
+
+    let same_dir = canon_src_parent.as_deref() == Some(canon_dst_dir.as_path());
+    if same_dir {
+        return match kind {
+            TransferKind::Move => {
+                TransferPlan::NoOp(format!("\"{target_name}\" is already in this folder"))
+            }
+            TransferKind::Copy => TransferPlan::Conflict(ConflictInfo {
+                kind,
+                src: src.to_path_buf(),
+                dst_dir: dst_dir.to_path_buf(),
+                target_name,
+                allow_overwrite: false,
+            }),
+        };
+    }
+
+    let target_path = dst_dir.join(file_name_os);
+    if fs::symlink_metadata(&target_path).is_ok() {
+        return TransferPlan::Conflict(ConflictInfo {
+            kind,
+            src: src.to_path_buf(),
+            dst_dir: dst_dir.to_path_buf(),
+            target_name,
+            allow_overwrite: true,
+        });
+    }
+
+    TransferPlan::Ready { dst: target_path }
+}
+
+/// Computes a unique macOS-style sibling path inside `dst_dir` (e.g., `main 2.rs`, `MyApp 2.app`).
+#[must_use]
+pub fn unique_sibling_path(dst_dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+    let (stem, suffix) = split_name_for_duplicate(name, is_dir);
+    for counter in 2u32.. {
+        let candidate_name = format!("{stem} {counter}{suffix}");
+        let candidate = dst_dir.join(candidate_name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    dst_dir.join(format!("{name} copy"))
+}
+
+/// Splits `name` into `(stem, suffix)` preserving file extensions and macOS `.app` suffixes.
+#[must_use]
+pub fn split_name_for_duplicate(name: &str, is_dir: bool) -> (&str, &str) {
+    if is_dir {
+        if zp_fs::is_app_bundle_name(name) {
+            let split_at = name.len() - 4;
+            return (&name[..split_at], &name[split_at..]);
+        }
+        return (name, "");
+    }
+
+    if let Some(dot_idx) = name.rfind('.')
+        && dot_idx > 0
+        && dot_idx + 1 < name.len()
+    {
+        return (&name[..dot_idx], &name[dot_idx..]);
+    }
+    (name, "")
+}
+
+/// Executes a copy or move transfer off the UI thread, honoring optional conflict resolution.
+#[must_use]
+pub fn execute_transfer(
+    kind: TransferKind,
+    src: &Path,
+    dst_dir: &Path,
+    resolution: Option<ConflictResolution>,
+) -> OpOutcome {
+    match plan_transfer(kind, src, dst_dir) {
+        TransferPlan::Invalid(msg) => OpOutcome::Error(msg),
+        TransferPlan::NoOp(msg) => OpOutcome::NoOp(msg),
+        TransferPlan::Ready { dst } => perform_fresh_transfer(kind, src, &dst),
+        TransferPlan::Conflict(info) => match resolution {
+            None => OpOutcome::Conflict(info),
+            Some(ConflictResolution::KeepBoth) => {
+                let is_dir = fs::symlink_metadata(src).is_ok_and(|meta| meta.is_dir());
+                let unique_dst = unique_sibling_path(dst_dir, &info.target_name, is_dir);
+                perform_fresh_transfer(kind, src, &unique_dst)
+            }
+            Some(ConflictResolution::Overwrite) => {
+                if !info.allow_overwrite {
+                    return OpOutcome::Error(format!(
+                        "Cannot overwrite \"{}\" with itself",
+                        info.target_name
+                    ));
+                }
+                let target = dst_dir.join(&info.target_name);
+                perform_overwrite_transfer(kind, src, dst_dir, &target)
+            }
+        },
+    }
+}
+
+/// Moves `path` to the macOS Trash via `NSFileManager` (`DeleteMethod::NsFileManager`).
+#[must_use]
+pub fn trash_entry(path: &Path) -> OpOutcome {
+    if let Err(err) = fs::symlink_metadata(path) {
+        return OpOutcome::Error(format!(
+            "Cannot trash {}: {}",
+            entry_display_name(path),
+            concise_io_error(&err)
+        ));
+    }
+
+    let ctx = build_trash_context();
+    match ctx.delete(path) {
+        Ok(()) => OpOutcome::Trashed {
+            path: path.to_path_buf(),
+        },
+        Err(err) => OpOutcome::Error(format!(
+            "Could not move {} to Trash: {err}",
+            entry_display_name(path)
+        )),
+    }
+}
+
+fn build_trash_context() -> trash::TrashContext {
+    let mut ctx = trash::TrashContext::default();
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        // Call NSFileManager::trashItemAtURL directly instead of AppleScript/Finder
+        // so Trash works reliably in unsigned builds without TCC Automation prompts.
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    ctx
+}
+
+fn perform_fresh_transfer(kind: TransferKind, src: &Path, dst: &Path) -> OpOutcome {
+    let result = match kind {
+        TransferKind::Copy => copy_entry_recursive(src, dst).inspect_err(|_| {
+            let _ = remove_entry(dst);
+        }),
+        TransferKind::Move => move_entry(src, dst),
+    };
+
+    match result {
+        Ok(()) => OpOutcome::Transferred {
+            kind,
+            src: src.to_path_buf(),
+            dst: dst.to_path_buf(),
+        },
+        Err(err) => OpOutcome::Error(format!(
+            "Could not {} {}: {}",
+            kind.infinitive(),
+            entry_display_name(src),
+            concise_io_error(&err)
+        )),
+    }
+}
+
+/// Replaces an existing `target` in `dst_dir` using staged copy + backup swap so a mid-transfer
+/// failure never destroys the prior destination.
+fn perform_overwrite_transfer(
+    kind: TransferKind,
+    src: &Path,
+    dst_dir: &Path,
+    target: &Path,
+) -> OpOutcome {
+    let backup = unique_temp_path(dst_dir, ".zeropane-backup");
+
+    let result = match kind {
+        TransferKind::Copy => {
+            let stage = unique_temp_path(dst_dir, ".zeropane-stage");
+            if let Err(err) = copy_entry_recursive(src, &stage) {
+                let _ = remove_entry(&stage);
+                Err(err)
+            } else {
+                swap_into_target(&stage, target, &backup).inspect_err(|_| {
+                    let _ = remove_entry(&stage);
+                })
+            }
+        }
+        TransferKind::Move => {
+            if let Err(err) = fs::rename(target, &backup) {
+                Err(err)
+            } else {
+                match move_entry(src, target) {
+                    Ok(()) => {
+                        let _ = remove_entry(&backup);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let _ = remove_entry(target);
+                        let _ = fs::rename(&backup, target);
+                        Err(err)
+                    }
+                }
+            }
+        }
+    };
+
+    match result {
+        Ok(()) => OpOutcome::Transferred {
+            kind,
+            src: src.to_path_buf(),
+            dst: target.to_path_buf(),
+        },
+        Err(err) => OpOutcome::Error(format!(
+            "Could not overwrite {}: {}",
+            entry_display_name(target),
+            concise_io_error(&err)
+        )),
+    }
+}
+
+fn swap_into_target(stage: &Path, target: &Path, backup: &Path) -> io::Result<()> {
+    fs::rename(target, backup)?;
+    match fs::rename(stage, target) {
+        Ok(()) => {
+            let _ = remove_entry(backup);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::rename(backup, target);
+            Err(err)
+        }
+    }
+}
+
+/// Moves `src` to `dst` using fast atomic `rename` first, falling back to recursive copy + remove
+/// when moving across volumes (`EXDEV`).
+fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+            copy_entry_recursive(src, dst).inspect_err(|_| {
+                let _ = remove_entry(dst);
+            })?;
+            remove_entry(src)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Copies a file, symlink, directory, or `.app` bundle recursively, preserving POSIX permissions
+/// and internal symlinks without dereferencing links.
+fn copy_entry_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    let file_type = meta.file_type();
+
+    if file_type.is_symlink() {
+        let link_target = fs::read_link(src)?;
+        std::os::unix::fs::symlink(link_target, dst)?;
+        return Ok(());
+    }
+
+    if file_type.is_dir() {
+        fs::create_dir(dst)?;
+        for entry_res in fs::read_dir(src)? {
+            let entry = entry_res?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_entry_recursive(&child_src, &child_dst)?;
+        }
+        // Apply original directory permissions after populating children so read-only folders copy.
+        let _ = fs::set_permissions(dst, meta.permissions());
+        return Ok(());
+    }
+
+    fs::copy(src, dst)?;
+    let _ = fs::set_permissions(dst, meta.permissions());
+    Ok(())
+}
+
+/// Removes a file, symlink, or directory without following top-level symlinks.
+fn remove_entry(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn unique_temp_path(dir: &Path, prefix: &str) -> PathBuf {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for _ in 0..1_000 {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{prefix}-{pid}-fallback"))
+}
+
+fn entry_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn concise_io_error(err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::NotFound => "not found".to_owned(),
+        io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
+        io::ErrorKind::AlreadyExists => "already exists".to_owned(),
+        _ => err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "zeropane-ops-{tag}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn split_name_preserves_extensions_dotfiles_and_app_bundles() {
+        assert_eq!(split_name_for_duplicate("main.rs", false), ("main", ".rs"));
+        assert_eq!(
+            split_name_for_duplicate("archive.tar.gz", false),
+            ("archive.tar", ".gz")
+        );
+        assert_eq!(
+            split_name_for_duplicate(".gitignore", false),
+            (".gitignore", "")
+        );
+        assert_eq!(split_name_for_duplicate("README", false), ("README", ""));
+        assert_eq!(split_name_for_duplicate("src", true), ("src", ""));
+        assert_eq!(
+            split_name_for_duplicate("MyApp.app", true),
+            ("MyApp", ".app")
+        );
+        assert_eq!(
+            split_name_for_duplicate("Notes.APP", true),
+            ("Notes", ".APP")
+        );
+    }
+
+    #[test]
+    fn copy_and_move_files_and_preserve_permissions() {
+        let root = temp_dir("file-ops");
+        let left = root.join("left");
+        let right = root.join("right");
+        fs::create_dir_all(&left).expect("create left");
+        fs::create_dir_all(&right).expect("create right");
+
+        let src = left.join("script.sh");
+        fs::write(&src, b"#!/bin/sh\necho hi\n").expect("write script");
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+        let copy_out = execute_transfer(TransferKind::Copy, &src, &right, None);
+        assert_eq!(
+            copy_out,
+            OpOutcome::Transferred {
+                kind: TransferKind::Copy,
+                src: src.clone(),
+                dst: right.join("script.sh"),
+            }
+        );
+        assert!(src.exists());
+        assert_eq!(
+            fs::read(right.join("script.sh")).expect("read copied"),
+            b"#!/bin/sh\necho hi\n"
+        );
+        let copied_mode = fs::metadata(right.join("script.sh"))
+            .expect("copied meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(copied_mode, 0o755);
+
+        // Move another file
+        let movable = left.join("notes.md");
+        fs::write(&movable, b"hello").expect("write notes");
+        let move_out = execute_transfer(TransferKind::Move, &movable, &right, None);
+        assert_eq!(
+            move_out,
+            OpOutcome::Transferred {
+                kind: TransferKind::Move,
+                src: movable.clone(),
+                dst: right.join("notes.md"),
+            }
+        );
+        assert!(!movable.exists());
+        assert_eq!(
+            fs::read(right.join("notes.md")).expect("read moved"),
+            b"hello"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_app_bundle_preserves_nested_directories_and_symlinks() {
+        let root = temp_dir("app-bundle");
+        let left = root.join("left");
+        let right = root.join("right");
+        let bundle = left.join("Demo.app");
+        let versions_a = bundle.join("Contents/Frameworks/A");
+        fs::create_dir_all(&versions_a).expect("create bundle tree");
+        fs::create_dir_all(&right).expect("create right");
+        fs::write(versions_a.join("bin"), b"binary").expect("write bin");
+        std::os::unix::fs::symlink("A", bundle.join("Contents/Frameworks/Current"))
+            .expect("create relative symlink");
+
+        let out = execute_transfer(TransferKind::Copy, &bundle, &right, None);
+        assert!(matches!(out, OpOutcome::Transferred { .. }));
+
+        let copied_bundle = right.join("Demo.app");
+        let copied_link = copied_bundle.join("Contents/Frameworks/Current");
+        assert!(
+            fs::symlink_metadata(&copied_link)
+                .expect("link meta")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(&copied_link).expect("read link"),
+            PathBuf::from("A")
+        );
+        assert_eq!(
+            fs::read(copied_bundle.join("Contents/Frameworks/A/bin")).expect("read bin"),
+            b"binary"
+        );
+
+        // KeepBoth on .app bundle creates "Demo 2.app"
+        let dup_out = execute_transfer(
+            TransferKind::Copy,
+            &bundle,
+            &right,
+            Some(ConflictResolution::KeepBoth),
+        );
+        assert_eq!(
+            dup_out,
+            OpOutcome::Transferred {
+                kind: TransferKind::Copy,
+                src: bundle,
+                dst: right.join("Demo 2.app"),
+            }
+        );
+        assert!(right.join("Demo 2.app/Contents/Frameworks/A/bin").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conflicts_handle_keep_both_overwrite_same_dir_and_self_descendant_guard() {
+        let root = temp_dir("conflicts");
+        let left = root.join("left");
+        let right = root.join("right");
+        fs::create_dir_all(&left).expect("create left");
+        fs::create_dir_all(&right).expect("create right");
+
+        let src = left.join("README.md");
+        let dst = right.join("README.md");
+        fs::write(&src, b"new version").expect("write src");
+        fs::write(&dst, b"old version").expect("write dst");
+
+        // 1. Unresolved conflict returns ConflictInfo with allow_overwrite = true
+        let plan = plan_transfer(TransferKind::Copy, &src, &right);
+        assert_eq!(
+            plan,
+            TransferPlan::Conflict(ConflictInfo {
+                kind: TransferKind::Copy,
+                src: src.clone(),
+                dst_dir: right.clone(),
+                target_name: "README.md".to_owned(),
+                allow_overwrite: true,
+            })
+        );
+
+        // 2. KeepBoth creates README 2.md without touching existing README.md
+        let keep_out = execute_transfer(
+            TransferKind::Copy,
+            &src,
+            &right,
+            Some(ConflictResolution::KeepBoth),
+        );
+        assert_eq!(
+            keep_out,
+            OpOutcome::Transferred {
+                kind: TransferKind::Copy,
+                src: src.clone(),
+                dst: right.join("README 2.md"),
+            }
+        );
+        assert_eq!(fs::read(&dst).expect("read old"), b"old version");
+        assert_eq!(
+            fs::read(right.join("README 2.md")).expect("read kept"),
+            b"new version"
+        );
+
+        // 3. Overwrite replaces existing README.md cleanly
+        let overwrite_out = execute_transfer(
+            TransferKind::Copy,
+            &src,
+            &right,
+            Some(ConflictResolution::Overwrite),
+        );
+        assert_eq!(
+            overwrite_out,
+            OpOutcome::Transferred {
+                kind: TransferKind::Copy,
+                src: src.clone(),
+                dst: dst.clone(),
+            }
+        );
+        assert_eq!(fs::read(&dst).expect("read overwritten"), b"new version");
+
+        // 4. Same-dir copy disallows self-overwrite, while same-dir move is NoOp
+        let same_copy = plan_transfer(TransferKind::Copy, &src, &left);
+        assert_eq!(
+            same_copy,
+            TransferPlan::Conflict(ConflictInfo {
+                kind: TransferKind::Copy,
+                src: src.clone(),
+                dst_dir: left.clone(),
+                target_name: "README.md".to_owned(),
+                allow_overwrite: false,
+            })
+        );
+        assert!(matches!(
+            execute_transfer(
+                TransferKind::Copy,
+                &src,
+                &left,
+                Some(ConflictResolution::Overwrite)
+            ),
+            OpOutcome::Error(_)
+        ));
+        assert!(matches!(
+            plan_transfer(TransferKind::Move, &src, &left),
+            TransferPlan::NoOp(_)
+        ));
+
+        // 5. Copying a folder into itself or a descendant is rejected
+        let parent_dir = left.join("folder");
+        let child_dir = parent_dir.join("sub");
+        fs::create_dir_all(&child_dir).expect("create nested dir");
+        assert!(matches!(
+            plan_transfer(TransferKind::Copy, &parent_dir, &parent_dir),
+            TransferPlan::Invalid(_)
+        ));
+        assert!(matches!(
+            plan_transfer(TransferKind::Move, &parent_dir, &child_dir),
+            TransferPlan::Invalid(_)
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trash_entry_reports_missing_path_cleanly() {
+        let missing = Path::new("/nonexistent/zeropane-trash-missing-item");
+        let outcome = trash_entry(missing);
+        assert!(matches!(outcome, OpOutcome::Error(msg) if msg.contains("not found")));
+    }
+}

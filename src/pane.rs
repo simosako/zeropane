@@ -69,6 +69,8 @@ pub struct PaneState {
     pub load_gen: u64,
     pub load_state: PaneLoadState,
     pub pending_select_name: Option<String>,
+    /// Optional fallback selection index used by in-place reloads after file operations.
+    pub pending_fallback_index: Option<usize>,
     /// Bumped whenever entry rows or selection styling change so virtual rows stay fresh.
     pub revision: u64,
 }
@@ -86,6 +88,7 @@ impl PaneState {
             load_gen: 0,
             load_state: PaneLoadState::Loading,
             pending_select_name: None,
+            pending_fallback_index: None,
             revision: 1,
         }
     }
@@ -107,6 +110,7 @@ impl PaneState {
             load_gen: 1,
             load_state: PaneLoadState::Ready,
             pending_select_name: None,
+            pending_fallback_index: None,
             revision: 1,
         }
     }
@@ -131,8 +135,20 @@ impl PaneState {
         self.load_gen = self.load_gen.wrapping_add(1).max(1);
         self.cwd = target_dir;
         self.pending_select_name = select_child_name;
+        self.pending_fallback_index = None;
         self.load_state = PaneLoadState::Loading;
         self.bump_revision();
+        self.load_gen
+    }
+
+    /// Marks the start of an in-place directory refresh after a file mutation.
+    ///
+    /// Keeps existing rows visible while the worker re-reads the directory, then selects
+    /// `select_name` if found or preserves cursor proximity near `fallback_index`.
+    pub fn begin_refresh(&mut self, select_name: Option<String>, fallback_index: usize) -> u64 {
+        self.load_gen = self.load_gen.wrapping_add(1).max(1);
+        self.pending_select_name = select_name;
+        self.pending_fallback_index = Some(fallback_index);
         self.load_gen
     }
 
@@ -147,20 +163,28 @@ impl PaneState {
         if generation != self.load_gen {
             return false;
         }
+        let fallback_index = self.pending_fallback_index.take();
         match result {
             Ok(entries) => {
                 let desired_name = self.pending_select_name.take();
                 let next_selected = desired_name
                     .as_deref()
                     .and_then(|name| entries.iter().position(|entry| entry.name == name))
-                    .unwrap_or(0);
+                    .unwrap_or_else(|| fallback_index.unwrap_or(0));
                 self.entries = entries;
                 self.selected = if self.entries.is_empty() {
                     0
                 } else {
                     next_selected.min(self.entries.len() - 1)
                 };
-                self.set_scroll_y(0.0);
+                if fallback_index.is_none() {
+                    self.set_scroll_y(0.0);
+                } else {
+                    let max_scroll =
+                        (self.entries.len() as f32 * ROW_HEIGHT - self.viewport_height).max(0.0);
+                    let clamped_y = self.current_scroll_y().min(max_scroll);
+                    self.set_scroll_y(clamped_y);
+                }
                 self.load_state = PaneLoadState::Ready;
             }
             Err(message) => {
@@ -349,5 +373,30 @@ mod tests {
         pane.set_scroll_y(5.0 * ROW_HEIGHT);
         pane.select_index(2);
         assert_eq!(pane.target_scroll_for_selection(), Some(2.0 * ROW_HEIGHT));
+    }
+
+    #[test]
+    fn begin_refresh_preserves_cursor_proximity_and_scroll_without_loading_flash() {
+        let mut pane = PaneState::with_entries(PathBuf::from("/work"), sample_entries(10), 4);
+        pane.viewport_height = ROW_HEIGHT * 5.0;
+        pane.set_scroll_y(2.0 * ROW_HEIGHT);
+
+        // Simulate deleting item at index 4 so only 3 entries remain after reload.
+        let gen_id = pane.begin_refresh(Some("file-03.rs".to_owned()), 4);
+        assert_eq!(pane.load_state, PaneLoadState::Ready);
+        assert_eq!(pane.entries.len(), 11);
+
+        let shorter = sample_entries(2); // length 3 ("..", file-00, file-01)
+        assert!(pane.apply_load_result(gen_id, Ok(shorter)));
+        assert_eq!(pane.selected, 2); // clamped to last surviving row
+        assert_eq!(pane.current_scroll_y(), 0.0); // clamped to max scroll for 3 rows
+
+        // Refresh selecting a newly created name jumps to that entry.
+        let gen2 = pane.begin_refresh(Some("file-04.rs".to_owned()), 1);
+        assert!(pane.apply_load_result(gen2, Ok(sample_entries(6))));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("file-04.rs")
+        );
     }
 }

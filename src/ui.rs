@@ -6,13 +6,18 @@ use std::time::Instant;
 
 use rune::{Cx, El, GrowthSpec, ScrollPos, ScrollSpec, SurfaceFit, col, el, rich, row, text};
 
-use crate::app::AppState;
+use crate::app::{AppState, ConflictPrompt};
 use crate::fs::{self, DirEntry, EntryKind};
+use crate::ops::ConflictResolution;
 use crate::pane::{PaneLoadState, PaneSide, PaneState, ROW_HEIGHT};
 use crate::preview::{
     ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState, TextPreview,
 };
 use crate::theme::{self, Palette};
+
+/// Bottom status bar shortcut hint text.
+pub const STATUS_SHORTCUT_HINTS: &str =
+    "[Tab] Switch Pane   [Space] Quick Look   [F5] Copy   [F6] Move   [F8 / ⌘⌫] Trash";
 
 /// Root view for the zeropane window.
 #[must_use]
@@ -21,7 +26,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let hair = (1.0 / cx.env().scale).max(0.5);
     let insets = cx.chrome_insets();
 
-    col()
+    let mut root = col()
         .key("zeropane-window")
         .role("window")
         .w_full()
@@ -29,8 +34,13 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .fill(p.pane_bg)
         .child(titlebar(p, insets, hair))
         .child(top_bar(p, state, hair))
-        .child(dual_panes(p, state, hair))
-        .child(status_bar(p, state, hair))
+        .child(dual_panes(p, state, hair));
+
+    if let Some(conflict) = &state.pending_conflict {
+        root = root.child(conflict_banner(p, state, conflict, hair));
+    }
+
+    root.child(status_bar(p, state, hair))
 }
 
 fn titlebar(p: Palette, insets: rune::ChromeInsets, hair: f32) -> El {
@@ -154,6 +164,7 @@ fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
         .min_h(0.0)
         .h_full()
         .fill(p.pane_bg)
+        .on_press(move |s: &mut AppState| s.set_active_pane(side))
         .child(pane_header(
             p,
             side,
@@ -1007,6 +1018,121 @@ fn empty_or_loading_state(
         )
 }
 
+fn conflict_banner(p: Palette, state: &AppState, conflict: &ConflictPrompt, hair: f32) -> El {
+    let info = &conflict.info;
+    let dst_label = fs::abbreviate_home(&info.dst_dir, state.home_dir.as_deref());
+    let prompt_text = if info.allow_overwrite {
+        format!("\"{}\" already exists in {dst_label}", info.target_name)
+    } else {
+        format!(
+            "\"{}\" is already in {dst_label} — create a duplicate copy?",
+            info.target_name
+        )
+    };
+
+    let mut actions = row().key("conflict-actions").center_y().gap(8.0).child(
+        el().key("conflict-keep-both")
+            .role("button")
+            .label("Keep Both")
+            .focusable(true)
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(5.0)
+            .fill(p.btn_primary_bg)
+            .hover(p.btn_primary_hover)
+            .press(p.btn_primary_press)
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                s.resolve_conflict(ConflictResolution::KeepBoth, tx);
+            })
+            .child(
+                text("[Return / K] Keep Both")
+                    .font(theme::FONT_META)
+                    .color(p.text_on_accent)
+                    .a11y_hidden(),
+            ),
+    );
+
+    if info.allow_overwrite {
+        actions = actions.child(
+            el().key("conflict-overwrite")
+                .role("button")
+                .label("Overwrite")
+                .focusable(true)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(p.btn_danger_bg)
+                .hover(p.btn_danger_hover)
+                .press(p.btn_danger_press)
+                .border_sides([hair, hair, hair, hair], p.error_border)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.resolve_conflict(ConflictResolution::Overwrite, tx);
+                })
+                .child(
+                    text("[O] Overwrite")
+                        .font(theme::FONT_META)
+                        .color(p.btn_danger_text)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    actions = actions.child(
+        el().key("conflict-cancel")
+            .role("button")
+            .label("Cancel")
+            .focusable(true)
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(5.0)
+            .fill(p.preview_badge_bg)
+            .hover(p.preview_badge_hover)
+            .press(p.preview_badge_press)
+            .border_sides([hair, hair, hair, hair], p.border)
+            .on_press(|s: &mut AppState| {
+                s.cancel_conflict();
+            })
+            .child(
+                text("[Esc] Cancel")
+                    .font(theme::FONT_META)
+                    .color(p.text_secondary)
+                    .a11y_hidden(),
+            ),
+    );
+
+    row()
+        .key("conflict-banner")
+        .role("alert")
+        .label(prompt_text.clone())
+        .w_full()
+        .h(theme::CONFLICT_BANNER_HEIGHT)
+        .px(14.0)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .fill(p.conflict_bg)
+        .border_sides([hair, 0.0, 0.0, 0.0], p.conflict_border)
+        .child(
+            row()
+                .key("conflict-message")
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .child(theme::warning_icon(p.conflict_accent))
+                .child(
+                    text(prompt_text)
+                        .font(theme::FONT_LABEL)
+                        .color(p.text_primary)
+                        .truncate(),
+                ),
+        )
+        .child(actions)
+}
+
 fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
     let summary = format_status_summary(state);
 
@@ -1017,18 +1143,21 @@ fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
         .px(14.0)
         .center_y()
         .justify_between()
+        .gap(12.0)
         .fill(p.statusbar_bg)
         .border_sides([hair, 0.0, 0.0, 0.0], p.border)
         .child(
             text(summary)
                 .key("status-summary")
                 .role("status")
+                .grow(1.0)
+                .min_w(0.0)
                 .font(theme::FONT_META)
                 .color(p.text_secondary)
                 .truncate(),
         )
         .child(
-            text("[Tab] Switch Pane   [Space] Quick Look   [Return] Open   [⌘↑ / ⌫] Parent")
+            text(STATUS_SHORTCUT_HINTS)
                 .key("status-shortcuts")
                 .font(theme::FONT_META)
                 .color(p.text_muted),
@@ -1194,13 +1323,42 @@ mod tests {
         let mut rt = runtime(sample_state());
         assert_eq!(rt.state.active, PaneSide::Left);
 
-        let (x, y) = rt.find("r-1").expect("right pane row 1");
+        let (x, y) = rt.find("r-0").expect("right pane row 0");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
 
         assert_eq!(rt.state.active, PaneSide::Right);
+        assert_eq!(rt.state.right.selected, 0);
+
+        let (x1, y1) = rt.find("r-1").expect("right pane row 1");
+        rt.pointer_down(x1, y1);
+        rt.pointer_up(x1, y1);
+        rt.frame(0.0);
         assert_eq!(rt.state.right.selected, 1);
+
+        // Clicking empty space below the last row in the inactive left pane activates left pane
+        // without changing its selected row.
+        let left_sel_before = rt.state.left.selected;
+        rt.pointer_down(200.0, 620.0);
+        rt.pointer_up(200.0, 620.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert_eq!(rt.state.left.selected, left_sel_before);
+
+        // Clicking empty space in the inactive right pane activates right pane immediately.
+        rt.pointer_down(900.0, 620.0);
+        rt.pointer_up(900.0, 620.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, PaneSide::Right);
+
+        // Clicking an inactive left-pane row activates left pane AND moves selection to that row.
+        let (lx, ly) = rt.find("l-1").expect("left pane row 1");
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert_eq!(rt.state.left.selected, 1);
     }
 
     #[test]
@@ -1350,5 +1508,114 @@ mod tests {
         assert!(rt_meta.state.preview.is_none());
         assert_eq!(rt_meta.state.active, PaneSide::Left);
         assert!(rt_meta.find("pane-left-columns").is_some());
+    }
+
+    #[test]
+    fn conflict_banner_renders_actions_hides_self_overwrite_and_handles_cancel_click() {
+        use crate::ops::{ConflictInfo, TransferKind};
+        use std::collections::VecDeque;
+
+        assert!(STATUS_SHORTCUT_HINTS.contains("[Tab] Switch Pane"));
+        assert!(STATUS_SHORTCUT_HINTS.contains("[Space] Quick Look"));
+        assert!(STATUS_SHORTCUT_HINTS.contains("[F5] Copy"));
+        assert!(STATUS_SHORTCUT_HINTS.contains("[F6] Move"));
+        assert!(STATUS_SHORTCUT_HINTS.contains("[F8 / ⌘⌫] Trash"));
+
+        // 1. Distinct destination conflict renders Keep Both, Overwrite, and Cancel.
+        let mut state = sample_state();
+        state.pending_conflict = Some(ConflictPrompt {
+            info: ConflictInfo {
+                kind: TransferKind::Copy,
+                src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
+                dst_dir: PathBuf::from("/Users/sim/Documents"),
+                target_name: "main.rs".to_owned(),
+                allow_overwrite: true,
+            },
+            remaining: VecDeque::new(),
+        });
+        let mut rt = runtime(state);
+        assert!(rt.find("conflict-banner").is_some());
+        assert!(rt.find("conflict-keep-both").is_some());
+        assert!(rt.find("conflict-overwrite").is_some());
+        let (cx, cy) = rt.find("conflict-cancel").expect("cancel button");
+
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(rt.state.pending_conflict.is_none());
+        assert!(rt.find("conflict-banner").is_none());
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Operation cancelled")
+        );
+
+        // 2. Same-dir copy hides Overwrite button to prevent destructive self-overwrite.
+        let mut same_state = sample_state();
+        same_state.pending_conflict = Some(ConflictPrompt {
+            info: ConflictInfo {
+                kind: TransferKind::Copy,
+                src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
+                dst_dir: PathBuf::from("/Users/sim/Projects/zeropane"),
+                target_name: "main.rs".to_owned(),
+                allow_overwrite: false,
+            },
+            remaining: VecDeque::new(),
+        });
+        let rt_same = runtime(same_state);
+        assert!(rt_same.find("conflict-banner").is_some());
+        assert!(rt_same.find("conflict-keep-both").is_some());
+        assert!(rt_same.find("conflict-overwrite").is_none());
+        assert!(rt_same.find("conflict-cancel").is_some());
+    }
+
+    #[test]
+    fn renders_japanese_filenames_and_preview_text() {
+        use crate::preview::{self, PreviewState};
+        use rune_highlights::Lang;
+
+        let base = PathBuf::from("/Users/sim/ドキュメント");
+        let left = PaneState::with_entries(
+            base.clone(),
+            vec![
+                DirEntry::parent_row(PathBuf::from("/Users/sim")),
+                DirEntry::from_parts(
+                    "日本語フォルダ".to_owned(),
+                    base.join("日本語フォルダ"),
+                    EntryKind::Directory,
+                    None,
+                    "1m ago".to_owned(),
+                ),
+                DirEntry::from_parts(
+                    "議事録メモ.md".to_owned(),
+                    base.join("議事録メモ.md"),
+                    EntryKind::File,
+                    Some(512),
+                    "just now".to_owned(),
+                ),
+            ],
+            2,
+        );
+        let mut state = AppState::with_panes(
+            left,
+            sample_right_pane(),
+            PaneSide::Left,
+            Some(PathBuf::from("/Users/sim")),
+        );
+        if let Some(entry) = state.left.selected_entry().cloned() {
+            let tp = preview::highlight_text_source(
+                "# 日本語のテスト\nこれはクイックルックの動作確認です。\n",
+                Lang::from_name("markdown").unwrap_or(Lang::PLAIN),
+                64,
+                false,
+            );
+            state.preview = Some(PreviewState::ready(
+                PaneSide::Right,
+                &entry,
+                "Markdown document",
+                PreviewContent::Text(tp),
+            ));
+        }
+        let rt = runtime(state);
+        assert!(rt.find("quick-look-text-body").is_some());
     }
 }

@@ -37,6 +37,16 @@ pub struct Palette {
     pub preview_banner_bg: Color,
     pub preview_banner_text: Color,
     pub code_text: Color,
+    pub conflict_bg: Color,
+    pub conflict_border: Color,
+    pub conflict_accent: Color,
+    pub btn_primary_bg: Color,
+    pub btn_primary_hover: Color,
+    pub btn_primary_press: Color,
+    pub btn_danger_bg: Color,
+    pub btn_danger_hover: Color,
+    pub btn_danger_press: Color,
+    pub btn_danger_text: Color,
 }
 
 /// Syntax-highlighting token colors tuned for dark Quick Look code previews (`design/mock.jpg`).
@@ -94,6 +104,16 @@ pub fn dark_palette() -> Palette {
         preview_banner_bg: Color::srgb(0x282F3D),
         preview_banner_text: Color::srgb(0xB8C3D6),
         code_text: Color::srgb(0xDCE2EC),
+        conflict_bg: Color::srgb(0x282522),
+        conflict_border: Color::srgb(0x7A5A2B),
+        conflict_accent: Color::srgb(0xE8B056),
+        btn_primary_bg: Color::srgb(0x0D6CE8),
+        btn_primary_hover: Color::srgb(0x1E7BF5),
+        btn_primary_press: Color::srgb(0x0A5CC7),
+        btn_danger_bg: Color::srgb(0x52262C),
+        btn_danger_hover: Color::srgb(0x6B2F37),
+        btn_danger_press: Color::srgb(0x3F1C21),
+        btn_danger_text: Color::srgb(0xFAD2D6),
     }
 }
 
@@ -177,6 +197,7 @@ pub const TOOLBAR_HEIGHT: f32 = 36.0;
 pub const PANE_HEADER_HEIGHT: f32 = 34.0;
 pub const PREVIEW_HEADER_HEIGHT: f32 = 54.0;
 pub const COLUMN_HEADER_HEIGHT: f32 = 26.0;
+pub const CONFLICT_BANNER_HEIGHT: f32 = 44.0;
 pub const STATUSBAR_HEIGHT: f32 = 28.0;
 pub const CODE_LINE_HEIGHT: f32 = 20.0;
 pub const SIZE_COL_WIDTH: f32 = 76.0;
@@ -209,5 +230,18 @@ pub fn app_icon(color: Color) -> El {
     let shape = Shape::new()
         .stroke_svg(TILE, 1.25, LineCap::Round, color)
         .fill_svg(SPARK, color);
+    canvas(shape).size(15.0, 15.0).a11y_hidden()
+}
+
+/// Renders a crisp 15×15 vector warning triangle icon for conflict confirmation prompts.
+#[must_use]
+pub fn warning_icon(color: Color) -> El {
+    const TRIANGLE: &str = "M 7.5 2.0 L 13.4 12.6 H 1.6 Z";
+    const STEM: &str = "M 7.5 5.6 V 8.8";
+    const DOT: &str = "M 7.5 10.6 V 10.9";
+    let shape = Shape::new()
+        .stroke_svg(TRIANGLE, 1.25, LineCap::Round, color)
+        .stroke_svg(STEM, 1.35, LineCap::Round, color)
+        .stroke_svg(DOT, 1.6, LineCap::Round, color);
     canvas(shape).size(15.0, 15.0).a11y_hidden()
 }

@@ -1,0 +1,98 @@
+# Spec Delta
+
+## Purpose
+
+Defines cross-pane copy and move operations, macOS clipboard file transfer, safe macOS Trash deletion, inline destination conflict resolution, and non-blocking execution with pane refresh in zeropane.
+
+## ADDED Requirements
+
+### Requirement: Cross-pane copy and move operations
+Users SHALL be able to copy (`F5`) or move (`F6`) the active pane's selected file, directory, or macOS `.app` bundle directly into the opposite pane's current directory without modifying the synthetic parent (`..`) row.
+
+#### Scenario: Copy file to opposite pane with F5
+- **WHEN** a file is selected in the active pane and the user presses `F5` with no naming conflict in the opposite pane's directory
+- **THEN** the file is copied into the opposite pane's current directory off the UI thread, the source file remains intact, both panes refresh as needed, and the status bar confirms completion
+
+#### Scenario: Copy directory or macOS application bundle recursively
+- **WHEN** a directory or `.app` bundle is selected in the active pane and the user presses `F5`
+- **THEN** the entire directory tree is copied into the opposite pane's current directory preserving file permissions and internal symlinks
+
+#### Scenario: Move entry to opposite pane with F6
+- **WHEN** a file, directory, or `.app` bundle is selected in the active pane and the user presses `F6` with a different destination directory and no naming conflict
+- **THEN** the entry is moved into the opposite pane's current directory (using atomic rename on the same volume and falling back to recursive copy-then-remove across volumes), both panes refresh, and the status bar confirms completion
+
+#### Scenario: Moving into the same directory is a safe no-op
+- **WHEN** both panes display the same directory and the user presses `F6`
+- **THEN** no filesystem mutation occurs and the status bar displays a concise notice indicating the item is already in that folder
+
+#### Scenario: Invalid self-target or parent-row operations are refused safely
+- **WHEN** the user presses `F5` or `F6` while `..` is selected, when no entry is selected, or when the destination directory is inside the selected directory itself
+- **THEN** no files are altered or corrupted and the status bar displays a concise non-crashing notice when an invalid transfer was attempted
+
+### Requirement: Safe macOS Trash deletion
+Users SHALL be able to move the active pane's selected entry immediately to the macOS Trash via `F8` or `⌘⌫` without permanent unlinking or blocking the UI thread.
+
+#### Scenario: Trash selected entry with F8 or Cmd+Backspace
+- **WHEN** a file, directory, or `.app` bundle is selected in the active pane and the user presses `F8` or `⌘⌫`
+- **THEN** the entry is moved immediately to the macOS Trash off the UI thread via native macOS file management, affected panes refresh with the cursor preserved near the deleted row's position, and the status bar confirms the item was moved to Trash
+
+#### Scenario: Parent row cannot be trashed
+- **WHEN** the synthetic `..` parent row is selected and the user presses `F8` or `⌘⌫`
+- **THEN** no filesystem deletion occurs and the parent directory remains untouched
+
+### Requirement: macOS clipboard file copy, paste, and move
+Users SHALL be able to copy selected files to the macOS clipboard (`⌘C`) and paste-copy (`⌘V`) or paste-move (`⌥⌘V`) clipboard file paths into the active pane's current directory.
+
+#### Scenario: Copy selected entry to macOS clipboard with Cmd+C
+- **WHEN** a file, directory, or `.app` bundle is selected in the active pane and the user presses `⌘C`
+- **THEN** the entry's file URL is written to the macOS clipboard so it can be pasted in zeropane or macOS Finder, and the status bar confirms the clipboard copy
+
+#### Scenario: Paste-copy clipboard files with Cmd+V
+- **WHEN** the macOS clipboard contains one or more file paths and the user presses `⌘V`
+- **THEN** those entries are copied into the active pane's current directory off the UI thread and affected panes refresh upon completion
+
+#### Scenario: Paste-move clipboard files with Option+Cmd+V
+- **WHEN** the macOS clipboard contains one or more file paths and the user presses `⌥⌘V`
+- **THEN** those entries are moved into the active pane's current directory off the UI thread and affected panes refresh upon completion
+
+#### Scenario: Pasting with no files on the clipboard
+- **WHEN** the user presses `⌘V` or `⌥⌘V` while the clipboard holds no file paths
+- **THEN** no filesystem mutation occurs and the status bar reports that there are no files in the clipboard
+
+### Requirement: Inline destination conflict resolution
+When a copy or move target path already exists in the destination directory, the application SHALL display an inline confirmation banner offering Keep Both (auto-rename), Overwrite (when destination differs from source), and Cancel before mutating the destination.
+
+#### Scenario: Conflict banner appears on existing destination name
+- **WHEN** the user initiates a copy or move to a destination directory that already contains an entry with the same name
+- **THEN** an inline confirmation banner appears identifying the conflicting name and destination without overwriting the existing entry
+
+#### Scenario: Keep Both auto-renames non-destructively
+- **WHEN** the conflict banner is visible and the user selects Keep Both (via `Return`, `K`, or clicking the button)
+- **THEN** the operation proceeds using a unique macOS-style sibling name (such as `README 2.md` or `MyApp 2.app`), leaving the existing destination entry untouched
+
+#### Scenario: Overwrite replaces a distinct existing target
+- **WHEN** the conflict banner is visible for a destination path distinct from the source path and the user selects Overwrite (via `O` or clicking the button)
+- **THEN** the existing destination entry is replaced by the copied or moved source entry cleanly without losing data on validation failure
+
+#### Scenario: Same-path copy disables destructive self-overwrite
+- **WHEN** the user copies an entry into its own parent directory (for example `F5` with identical left and right directories or `⌘C` followed by `⌘V` in the same folder)
+- **THEN** the conflict banner offers Keep Both and Cancel and SHALL NOT allow overwriting the source file onto itself
+
+#### Scenario: Cancel dismisses conflict without changing disk state
+- **WHEN** the conflict banner is visible and the user presses `Escape` or clicks Cancel
+- **THEN** the conflict banner closes, the pending transfer is aborted, and neither pane's files are modified
+
+### Requirement: Off-thread execution, error surfacing, and idle discipline
+All file operations SHALL execute off the UI thread with clear busy and error feedback in the status bar, preventing concurrent conflicting operations while maintaining zero idle polling once settled.
+
+#### Scenario: Status bar reports progress and errors clearly
+- **WHEN** a file copy, move, or Trash operation is running or fails due to permissions or missing paths
+- **THEN** the UI remains responsive, displays a concise in-progress or error notice in the status bar, and leaves unaffected files intact
+
+#### Scenario: Overlapping mutation requests while busy are safely guarded
+- **WHEN** a file operation is already executing in the background and the user triggers another file mutation shortcut
+- **THEN** the overlapping request is not started concurrently and the status bar indicates an operation is already in progress
+
+#### Scenario: Settled state produces zero idle redraws
+- **WHEN** a file operation completes and affected panes finish refreshing with no further user input
+- **THEN** the application SHALL NOT run background polling timers or continuous idle redraws

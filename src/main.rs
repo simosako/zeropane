@@ -2,19 +2,22 @@
 
 mod app;
 mod fs;
+mod ops;
 mod pane;
 mod preview;
 mod theme;
 mod ui;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MenuItem, Shortcut, Tx};
 use rune_highlights::Lang;
 
-use crate::app::AppState;
+use crate::app::{AppState, ConflictPrompt};
 use crate::fs::{DirEntry, EntryKind};
+use crate::ops::{ConflictInfo, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState};
 
@@ -186,6 +189,8 @@ fn apply_demo_scene(state: &mut AppState, active: PaneSide) {
     state.active = active;
     state.status_notice = None;
     state.preview = None;
+    state.active_op = None;
+    state.pending_conflict = None;
 }
 
 fn scene_default(state: &mut AppState) {
@@ -317,6 +322,35 @@ fn scene_preview_metadata(state: &mut AppState) {
     }
 }
 
+fn scene_conflict_banner(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    state.pending_conflict = Some(ConflictPrompt {
+        info: ConflictInfo {
+            kind: TransferKind::Copy,
+            src: PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+            dst_dir: PathBuf::from("/Users/sim/Applications"),
+            target_name: "README.md".to_owned(),
+            allow_overwrite: true,
+        },
+        remaining: VecDeque::new(),
+    });
+}
+
+fn scene_conflict_same_dir(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    state.right = demo_left_pane();
+    state.pending_conflict = Some(ConflictPrompt {
+        info: ConflictInfo {
+            kind: TransferKind::Copy,
+            src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
+            dst_dir: PathBuf::from("/Users/sim/Projects/zeropane"),
+            target_name: "main.rs".to_owned(),
+            allow_overwrite: false,
+        },
+        remaining: VecDeque::new(),
+    });
+}
+
 fn fallback_state() -> AppState {
     AppState::new(fs::default_start_dir(), fs::home_dir(), None)
 }
@@ -335,6 +369,8 @@ fn main() {
             ("preview-code", scene_preview_code),
             ("preview-image", scene_preview_image),
             ("preview-metadata", scene_preview_metadata),
+            ("conflict-banner", scene_conflict_banner),
+            ("conflict-same-dir", scene_conflict_same_dir),
         ],
         ..AppSpec::new("zeropane", DEFAULT_WINDOW_SIZE, fallback_state, ui::view)
     };

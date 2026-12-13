@@ -1,12 +1,16 @@
-//! Application state, dual-pane coordination, Quick Look preview pipeline, keyboard routing,
-//! and off-thread directory loading.
+//! Application state, dual-pane coordination, Quick Look preview pipeline, file operations,
+//! keyboard routing, and off-thread directory loading.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use rune::{AppHandle, ImageCache, ImageLimits, Key, KeyEvent, Latest, Tx, Waker};
+use rune::{
+    AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, Tx, Waker,
+};
 
 use crate::fs::{self, DirEntry, EntryKind};
+use crate::ops::{self, ConflictInfo, ConflictResolution, OpOutcome, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{
     self, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus, PreviewContent, PreviewOutcome,
@@ -29,6 +33,27 @@ struct ClickRecord {
     at: Instant,
 }
 
+/// A single queued file transfer step (used for single cross-pane transfers and multi-file pastes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedTransfer {
+    pub kind: TransferKind,
+    pub item: TransferItem,
+}
+
+/// Tracks an in-flight background file operation so concurrent conflicting mutations are guarded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveOp {
+    pub label: String,
+    pub remaining: VecDeque<QueuedTransfer>,
+}
+
+/// Active destination name-conflict prompt rendered in the inline confirmation banner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictPrompt {
+    pub info: ConflictInfo,
+    pub remaining: VecDeque<QueuedTransfer>,
+}
+
 /// Root state for the zeropane window.
 pub struct AppState {
     pub left: PaneState,
@@ -39,6 +64,10 @@ pub struct AppState {
     pub status_notice: Option<String>,
     /// Active opposite-pane Quick Look preview (if open). Shadowed `PaneState` stays intact.
     pub preview: Option<PreviewState>,
+    /// Currently running background file operation (if any).
+    pub active_op: Option<ActiveOp>,
+    /// Pending destination name conflict awaiting user resolution (if any).
+    pub pending_conflict: Option<ConflictPrompt>,
     preview_loader: Latest<PreviewOutcome>,
     preview_rev: u64,
     image_cache: Option<ImageCache>,
@@ -61,6 +90,8 @@ impl AppState {
             app_handle,
             status_notice: None,
             preview: None,
+            active_op: None,
+            pending_conflict: None,
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             preview_rev: 0,
             image_cache: None,
@@ -85,6 +116,8 @@ impl AppState {
             app_handle: None,
             status_notice: None,
             preview: None,
+            active_op: None,
+            pending_conflict: None,
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             preview_rev: 0,
             image_cache: None,
@@ -386,6 +419,346 @@ impl AppState {
         true
     }
 
+    /// Refreshes `side` in-place off the UI thread while preserving cursor proximity and scroll.
+    pub fn refresh_pane(&mut self, side: PaneSide, select_name: Option<String>, tx: &mut Tx) {
+        let target_dir = self.pane(side).cwd.clone();
+        let fallback_index = self.pane(side).selected;
+        let generation = self
+            .pane_mut(side)
+            .begin_refresh(select_name, fallback_index);
+
+        let Some(handle) = self.app_handle.clone() else {
+            // In headless unit tests without a live AppHandle, apply synchronously if target exists.
+            if target_dir.is_dir() {
+                let result = fs::read_directory_entries(&target_dir, SystemTime::now());
+                self.finish_pane_refresh(side, generation, result, tx);
+            }
+            return;
+        };
+
+        let task_name = match side {
+            PaneSide::Left => "zeropane refresh left dir",
+            PaneSide::Right => "zeropane refresh right dir",
+        };
+        let _ = rune::task::spawn(task_name, move || {
+            let result = fs::read_directory_entries(&target_dir, SystemTime::now());
+            handle.update_if(move |state, tx| {
+                state.finish_pane_refresh(side, generation, result, tx)
+            });
+        });
+    }
+
+    /// Applies an in-place refresh result, preserves scroll, and resyncs Quick Look if needed.
+    pub fn finish_pane_refresh(
+        &mut self,
+        side: PaneSide,
+        generation: u64,
+        result: Result<Vec<DirEntry>, String>,
+        tx: &mut Tx,
+    ) -> bool {
+        let changed = self.apply_load_result(side, generation, result);
+        if changed {
+            let scroll_y = self.pane(side).current_scroll_y();
+            tx.scroll_to_instant(side.scroll_key(), 0.0, scroll_y);
+            if let Some(target_y) = self.pane(side).target_scroll_for_selection() {
+                self.pane(side).set_scroll_y(target_y);
+                tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
+            }
+            if side == self.active && self.preview.is_some() {
+                let preview_stale = match (
+                    self.preview.as_ref().map(|p| &p.source_path),
+                    self.active_pane().selected_entry().map(|e| &e.path),
+                ) {
+                    (Some(prev_path), Some(sel_path)) => prev_path != sel_path,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if preview_stale {
+                    self.refresh_preview_for_active(tx);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Initiates a cross-pane copy (`F5`) or move (`F6`) from the active pane to the opposite pane.
+    pub fn trigger_cross_pane_transfer(&mut self, kind: TransferKind, tx: &mut Tx) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let Some(entry) = self.active_pane().selected_entry().cloned() else {
+            self.status_notice = Some("No item selected".to_owned());
+            return;
+        };
+        if entry.kind == EntryKind::Parent {
+            self.status_notice = Some(format!(
+                "Cannot {} parent directory (..)",
+                kind.infinitive()
+            ));
+            return;
+        }
+        let dst_dir = self.pane(self.active.opposite()).cwd.clone();
+        let queue = VecDeque::from([QueuedTransfer {
+            kind,
+            item: TransferItem {
+                src: entry.path,
+                dst_dir,
+            },
+        }]);
+        self.start_transfer_queue(queue, tx);
+    }
+
+    /// Immediately moves the active pane's selected entry to the macOS Trash (`F8` / `⌘⌫`).
+    pub fn trigger_trash_selected(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let Some(entry) = self.active_pane().selected_entry().cloned() else {
+            return;
+        };
+        if entry.kind == EntryKind::Parent {
+            return;
+        }
+
+        let label = format!("Moving \"{}\" to Trash…", entry.name);
+        self.status_notice = Some(label.clone());
+        self.active_op = Some(ActiveOp {
+            label,
+            remaining: VecDeque::new(),
+        });
+
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+
+        let path = entry.path;
+        let _ = rune::task::spawn("zeropane trash", move || {
+            let outcome = ops::trash_entry(&path);
+            handle.update_if(move |state, tx| {
+                state.finish_op_outcome(outcome, tx);
+                true
+            });
+        });
+    }
+
+    /// Copies the active pane's selected entry as a macOS file URL to the system clipboard (`⌘C`).
+    pub fn copy_selected_to_clipboard(&mut self, tx: &mut Tx) {
+        let Some(entry) = self.active_pane().selected_entry().cloned() else {
+            self.status_notice = Some("No item selected".to_owned());
+            return;
+        };
+        if entry.kind == EntryKind::Parent {
+            self.status_notice = Some("Cannot copy parent directory (..)".to_owned());
+            return;
+        }
+        let content = ClipboardContent::new(entry.name.clone()).with_files([entry.path]);
+        tx.copy_rich(content);
+        self.status_notice = Some(format!("Copied \"{}\" to clipboard", entry.name));
+    }
+
+    /// Reads file URLs from the macOS clipboard asynchronously and copies (`⌘V`) or moves (`⌥⌘V`)
+    /// them into the active pane's current directory.
+    pub fn paste_from_clipboard(&mut self, kind: TransferKind, tx: &mut Tx) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        tx.read_clipboard(
+            move |state: &mut AppState, content: &ClipboardContent, tx: &mut Tx| {
+                state.handle_clipboard_files(kind, content.files(), tx);
+            },
+        );
+    }
+
+    /// Starts queued transfers for file paths delivered from the macOS clipboard.
+    pub fn handle_clipboard_files(&mut self, kind: TransferKind, files: &[PathBuf], tx: &mut Tx) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        if files.is_empty() {
+            self.status_notice = Some("No files in clipboard".to_owned());
+            return;
+        }
+        let dst_dir = self.active_pane().cwd.clone();
+        let queue: VecDeque<QueuedTransfer> = files
+            .iter()
+            .cloned()
+            .map(|src| QueuedTransfer {
+                kind,
+                item: TransferItem {
+                    src,
+                    dst_dir: dst_dir.clone(),
+                },
+            })
+            .collect();
+        self.start_transfer_queue(queue, tx);
+    }
+
+    /// Resolves the active inline destination conflict prompt (`KeepBoth` or `Overwrite`).
+    pub fn resolve_conflict(&mut self, resolution: ConflictResolution, tx: &mut Tx) {
+        let Some(prompt) = self.pending_conflict.take() else {
+            return;
+        };
+        if resolution == ConflictResolution::Overwrite && !prompt.info.allow_overwrite {
+            self.pending_conflict = Some(prompt);
+            return;
+        }
+        let step = QueuedTransfer {
+            kind: prompt.info.kind,
+            item: TransferItem {
+                src: prompt.info.src,
+                dst_dir: prompt.info.dst_dir,
+            },
+        };
+        self.run_transfer_step(step, Some(resolution), prompt.remaining, tx);
+    }
+
+    /// Dismisses the active conflict banner without mutating the filesystem.
+    pub fn cancel_conflict(&mut self) {
+        if self.pending_conflict.take().is_some() {
+            self.status_notice = Some("Operation cancelled".to_owned());
+        }
+    }
+
+    /// Applies the outcome of a finished background file operation, refreshes affected panes,
+    /// and drains any remaining queued transfers.
+    pub fn finish_op_outcome(&mut self, outcome: OpOutcome, tx: &mut Tx) {
+        let mut remaining = self
+            .active_op
+            .take()
+            .map(|op| op.remaining)
+            .unwrap_or_default();
+
+        match outcome {
+            OpOutcome::Conflict(info) => {
+                self.pending_conflict = Some(ConflictPrompt { info, remaining });
+                self.status_notice = None;
+            }
+            OpOutcome::Transferred { kind, src, dst } => {
+                let dst_name = dst
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| dst.display().to_string());
+                self.refresh_panes_after_transfer(kind, &src, &dst, tx);
+                if let Some(next) = remaining.pop_front() {
+                    self.run_transfer_step(next, None, remaining, tx);
+                } else {
+                    self.status_notice = Some(format!("{} \"{dst_name}\"", kind.past_tense()));
+                }
+            }
+            OpOutcome::Trashed { path } => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.refresh_panes_after_removal(&path, tx);
+                self.status_notice = Some(format!("Moved \"{name}\" to Trash"));
+            }
+            OpOutcome::NoOp(msg) => {
+                if let Some(next) = remaining.pop_front() {
+                    self.run_transfer_step(next, None, remaining, tx);
+                } else {
+                    self.status_notice = Some(msg);
+                }
+            }
+            OpOutcome::Error(msg) => {
+                self.status_notice = Some(msg);
+            }
+        }
+    }
+
+    fn ensure_not_busy(&mut self) -> bool {
+        if self.active_op.is_some() {
+            self.status_notice = Some("Another file operation is in progress".to_owned());
+            return false;
+        }
+        self.pending_conflict.is_none()
+    }
+
+    fn start_transfer_queue(&mut self, mut queue: VecDeque<QueuedTransfer>, tx: &mut Tx) {
+        let Some(first) = queue.pop_front() else {
+            return;
+        };
+        self.run_transfer_step(first, None, queue, tx);
+    }
+
+    fn run_transfer_step(
+        &mut self,
+        step: QueuedTransfer,
+        resolution: Option<ConflictResolution>,
+        remaining: VecDeque<QueuedTransfer>,
+        tx: &mut Tx,
+    ) {
+        let name = step
+            .item
+            .src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| step.item.src.display().to_string());
+        let label = format!("{} \"{name}\"…", step.kind.progressive());
+        self.status_notice = Some(label.clone());
+        self.active_op = Some(ActiveOp { label, remaining });
+
+        let kind = step.kind;
+        let src = step.item.src;
+        let dst_dir = step.item.dst_dir;
+
+        let Some(handle) = self.app_handle.clone() else {
+            let outcome = ops::execute_transfer(kind, &src, &dst_dir, resolution);
+            self.finish_op_outcome(outcome, tx);
+            return;
+        };
+
+        let task_name = match kind {
+            TransferKind::Copy => "zeropane copy",
+            TransferKind::Move => "zeropane move",
+        };
+        let _ = rune::task::spawn(task_name, move || {
+            let outcome = ops::execute_transfer(kind, &src, &dst_dir, resolution);
+            handle.update_if(move |state, tx| {
+                state.finish_op_outcome(outcome, tx);
+                true
+            });
+        });
+    }
+
+    fn refresh_panes_after_transfer(
+        &mut self,
+        kind: TransferKind,
+        src: &Path,
+        dst: &Path,
+        tx: &mut Tx,
+    ) {
+        let src_parent = src.parent();
+        let dst_parent = dst.parent();
+        let dst_name = dst.file_name().map(|n| n.to_string_lossy().into_owned());
+
+        for side in [PaneSide::Left, PaneSide::Right] {
+            let cwd = self.pane(side).cwd.clone();
+            let in_dst = dst_parent.is_some_and(|dir| same_directory(&cwd, dir));
+            let in_src_parent = kind == TransferKind::Move
+                && src_parent.is_some_and(|dir| same_directory(&cwd, dir));
+            let inside_moved = kind == TransferKind::Move && path_is_same_or_descendant(&cwd, src);
+
+            if in_dst {
+                self.refresh_pane(side, dst_name.clone(), tx);
+            } else if in_src_parent || inside_moved {
+                self.refresh_pane(side, None, tx);
+            }
+        }
+    }
+
+    fn refresh_panes_after_removal(&mut self, removed_path: &Path, tx: &mut Tx) {
+        let removed_parent = removed_path.parent();
+        for side in [PaneSide::Left, PaneSide::Right] {
+            let cwd = self.pane(side).cwd.clone();
+            let in_parent = removed_parent.is_some_and(|dir| same_directory(&cwd, dir));
+            let inside_removed = path_is_same_or_descendant(&cwd, removed_path);
+            if in_parent || inside_removed {
+                self.refresh_pane(side, None, tx);
+            }
+        }
+    }
+
     /// Activates the currently selected row in `side` (enter directory or launch file/`.app` natively).
     pub fn activate_selected(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
         let Some(entry) = self.pane(side).selected_entry().cloned() else {
@@ -451,8 +824,8 @@ impl AppState {
 
     /// Window-wide capture-phase keyboard handler.
     ///
-    /// Claims pane navigation and Quick Look keys while leaving standard macOS shortcuts
-    /// (`⌘Q`, `⌘W`, `⌘M`, `⌘H`) untouched so native menu bar and system actions work normally.
+    /// Claims pane navigation, Quick Look, and file operation shortcuts while leaving standard
+    /// macOS shortcuts (`⌘Q`, `⌘W`, `⌘M`, `⌘H`) untouched so native menu bar actions work normally.
     pub fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if tx.text_focused() {
             return false;
@@ -460,8 +833,68 @@ impl AppState {
 
         let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
         let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
+
+        // When the inline conflict confirmation banner is open, route resolution keys directly
+        // while keeping standard macOS Command window/app shortcuts passing through.
+        if let Some(conflict) = self.pending_conflict.as_ref() {
+            let allow_overwrite = conflict.info.allow_overwrite;
+            if ev.mods.cmd {
+                return false;
+            }
+            return match &ev.key {
+                Key::Enter if no_mods => {
+                    self.resolve_conflict(ConflictResolution::KeepBoth, tx);
+                    true
+                }
+                Key::Text(s) if no_mods && s.eq_ignore_ascii_case("k") => {
+                    self.resolve_conflict(ConflictResolution::KeepBoth, tx);
+                    true
+                }
+                Key::Text(s) if no_mods && s.eq_ignore_ascii_case("o") => {
+                    if allow_overwrite {
+                        self.resolve_conflict(ConflictResolution::Overwrite, tx);
+                    }
+                    true
+                }
+                Key::Escape if no_mods => {
+                    self.cancel_conflict();
+                    true
+                }
+                _ => true,
+            };
+        }
+
+        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'v') {
+            self.paste_from_clipboard(TransferKind::Move, tx);
+            return true;
+        }
 
         match &ev.key {
+            Key::Function(5) if no_mods => {
+                self.trigger_cross_pane_transfer(TransferKind::Copy, tx);
+                true
+            }
+            Key::Function(6) if no_mods => {
+                self.trigger_cross_pane_transfer(TransferKind::Move, tx);
+                true
+            }
+            Key::Function(8) if no_mods => {
+                self.trigger_trash_selected();
+                true
+            }
+            Key::Backspace if cmd_only => {
+                self.trigger_trash_selected();
+                true
+            }
+            Key::Command(c) if cmd_only && c.eq_ignore_ascii_case(&'c') => {
+                self.copy_selected_to_clipboard(tx);
+                true
+            }
+            Key::Command(c) if cmd_only && c.eq_ignore_ascii_case(&'v') => {
+                self.paste_from_clipboard(TransferKind::Copy, tx);
+                true
+            }
             Key::Text(s) if no_mods && s == " " => {
                 self.toggle_preview(tx);
                 true
@@ -548,6 +981,36 @@ impl AppState {
     #[must_use]
     pub fn display_path(&self, side: PaneSide) -> String {
         fs::abbreviate_home(&self.pane(side).cwd, self.home_dir.as_deref())
+    }
+}
+
+fn is_letter_key(key: &Key, key_base: Option<char>, target: char) -> bool {
+    if key_base.is_some_and(|c| c.eq_ignore_ascii_case(&target)) {
+        return true;
+    }
+    matches!(key, Key::Command(c) if c.eq_ignore_ascii_case(&target))
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn path_is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
+    if candidate == ancestor || candidate.starts_with(ancestor) {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(candidate),
+        std::fs::canonicalize(ancestor),
+    ) {
+        (Ok(cc), Ok(ca)) => cc == ca || cc.starts_with(&ca),
+        _ => false,
     }
 }
 
@@ -841,5 +1304,287 @@ mod tests {
             rt.state.preview.as_ref().map(|p| &p.content),
             Some(PreviewContent::Text(_))
         ));
+    }
+
+    fn temp_workspace(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("zeropane-app-{tag}-{}-{nanos}", std::process::id()));
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).expect("create left dir");
+        std::fs::create_dir_all(&right).expect("create right dir");
+        (root, left, right)
+    }
+
+    fn real_dir_state(left_dir: &Path, right_dir: &Path) -> AppState {
+        let left_entries =
+            fs::read_directory_entries(left_dir, SystemTime::now()).expect("read left");
+        let right_entries =
+            fs::read_directory_entries(right_dir, SystemTime::now()).expect("read right");
+        let left_sel = usize::from(left_entries.len() > 1);
+        let right_sel = usize::from(right_entries.len() > 1);
+        AppState::with_panes(
+            PaneState::with_entries(left_dir.to_path_buf(), left_entries, left_sel),
+            PaneState::with_entries(right_dir.to_path_buf(), right_entries, right_sel),
+            PaneSide::Left,
+            None,
+        )
+    }
+
+    #[test]
+    fn f5_copies_and_f6_moves_across_panes_and_syncs_quick_look() {
+        let (root, left, right) = temp_workspace("f5-f6");
+        std::fs::write(left.join("alpha.txt"), b"alpha").expect("write alpha");
+        std::fs::write(left.join("beta.txt"), b"beta").expect("write beta");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("alpha.txt")
+        );
+
+        // F5 copies alpha.txt into right pane and refreshes right pane.
+        send_key(&mut rt, Key::Function(5), Mods::default());
+        assert!(left.join("alpha.txt").exists());
+        assert_eq!(
+            std::fs::read(right.join("alpha.txt")).expect("read copied alpha"),
+            b"alpha"
+        );
+        assert_eq!(
+            rt.state.right.selected_entry().map(|e| e.name.as_str()),
+            Some("alpha.txt")
+        );
+
+        // Select beta.txt, open Quick Look, then F6 move beta.txt to right pane.
+        send_key(&mut rt, Key::Down, Mods::default());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("beta.txt")
+        );
+        send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some("beta.txt")
+        );
+
+        send_key(&mut rt, Key::Function(6), Mods::default());
+        assert!(!left.join("beta.txt").exists());
+        assert_eq!(
+            std::fs::read(right.join("beta.txt")).expect("read moved beta"),
+            b"beta"
+        );
+        // Active pane refreshed and Quick Look automatically moved off removed beta.txt.
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("alpha.txt")
+        );
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some("alpha.txt")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conflict_banner_routes_cancel_keep_both_overwrite_and_preserves_cmd_shortcuts() {
+        let (root, left, right) = temp_workspace("conflict-keys");
+        std::fs::write(left.join("doc.txt"), b"from-left").expect("write left doc");
+        std::fs::write(right.join("doc.txt"), b"from-right").expect("write right doc");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+
+        // F5 detects existing doc.txt in right pane and opens conflict banner.
+        send_key(&mut rt, Key::Function(5), Mods::default());
+        assert!(rt.state.pending_conflict.is_some());
+        assert!(
+            rt.state
+                .pending_conflict
+                .as_ref()
+                .is_some_and(|c| c.info.allow_overwrite)
+        );
+
+        // Standard macOS Cmd+Q still passes through while conflict banner is open.
+        let cmd_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let mut consumed = true;
+        rt.update(|state, tx| {
+            consumed = state.on_key_capture(
+                &KeyEvent {
+                    key: Key::Command('q'),
+                    mods: cmd_mods,
+                },
+                tx,
+            );
+        });
+        assert!(!consumed);
+
+        // Escape cancels without changing disk state.
+        send_key(&mut rt, Key::Escape, Mods::default());
+        assert!(rt.state.pending_conflict.is_none());
+        assert_eq!(
+            std::fs::read(right.join("doc.txt")).expect("read unchanged"),
+            b"from-right"
+        );
+
+        // Trigger again and press Enter (Keep Both) -> creates "doc 2.txt".
+        send_key(&mut rt, Key::Function(5), Mods::default());
+        assert!(rt.state.pending_conflict.is_some());
+        send_key(&mut rt, Key::Enter, Mods::default());
+        assert!(rt.state.pending_conflict.is_none());
+        assert_eq!(
+            std::fs::read(right.join("doc 2.txt")).expect("read kept"),
+            b"from-left"
+        );
+        assert_eq!(
+            std::fs::read(right.join("doc.txt")).expect("read original"),
+            b"from-right"
+        );
+
+        // Trigger again and press 'o' (Overwrite) -> replaces doc.txt.
+        send_key(&mut rt, Key::Function(5), Mods::default());
+        assert!(rt.state.pending_conflict.is_some());
+        send_key(&mut rt, Key::Text("o".to_owned()), Mods::default());
+        assert!(rt.state.pending_conflict.is_none());
+        assert_eq!(
+            std::fs::read(right.join("doc.txt")).expect("read overwritten"),
+            b"from-left"
+        );
+
+        // Same-dir copy disallows overwrite ('o' stays on prompt) and allows 'k' (Keep Both).
+        let mut rt_same = runtime_with_keys(real_dir_state(&left, &left));
+        send_key(&mut rt_same, Key::Function(5), Mods::default());
+        assert!(
+            rt_same
+                .state
+                .pending_conflict
+                .as_ref()
+                .is_some_and(|c| !c.info.allow_overwrite)
+        );
+        send_key(&mut rt_same, Key::Text("o".to_owned()), Mods::default());
+        assert!(rt_same.state.pending_conflict.is_some());
+        send_key(&mut rt_same, Key::Text("k".to_owned()), Mods::default());
+        assert!(rt_same.state.pending_conflict.is_none());
+        assert!(left.join("doc 2.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clipboard_cmd_c_cmd_v_and_option_cmd_v_copy_and_move_files() {
+        let (root, left, right) = temp_workspace("clipboard");
+        std::fs::write(left.join("clip.txt"), b"clip-body").expect("write clip");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        let mem = rune::clipboard::memory();
+        rt.use_clipboard(&mem);
+
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let cmd_alt = Mods {
+            cmd: true,
+            alt: true,
+            ..Mods::default()
+        };
+
+        // Empty clipboard paste reports concise notice.
+        send_key(&mut rt, Key::Command('v'), cmd);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("No files in clipboard")
+        );
+
+        // Cmd+C copies clip.txt file URL into the clipboard.
+        send_key(&mut rt, Key::Command('c'), cmd);
+        rt.frame(0.0);
+        assert_eq!(
+            mem.content().map(|c| c.files().to_vec()),
+            Some(vec![left.join("clip.txt")])
+        );
+
+        // Switch to right pane and Cmd+V paste-copies clip.txt.
+        send_key(&mut rt, Key::Tab, Mods::default());
+        send_key(&mut rt, Key::Command('v'), cmd);
+        rt.frame(0.0);
+        assert!(left.join("clip.txt").exists());
+        assert_eq!(
+            std::fs::read(right.join("clip.txt")).expect("read pasted copy"),
+            b"clip-body"
+        );
+
+        // Remove copied file in right pane, then Option+Cmd+V moves clip.txt into right pane.
+        std::fs::remove_file(right.join("clip.txt")).expect("remove copy");
+        send_key(&mut rt, Key::Command('v'), cmd_alt);
+        rt.frame(0.0);
+        assert!(!left.join("clip.txt").exists());
+        assert_eq!(
+            std::fs::read(right.join("clip.txt")).expect("read pasted move"),
+            b"clip-body"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trash_shortcuts_ignore_parent_guard_busy_ops_and_refresh_on_completion() {
+        let (root, left, right) = temp_workspace("trash-guard");
+        std::fs::write(left.join("a.txt"), b"a").expect("write a");
+        std::fs::write(left.join("b.txt"), b"b").expect("write b");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        // Move up to ".." parent row: F8 and Cmd+Backspace must do nothing.
+        send_key(&mut rt, Key::Up, Mods::default());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.kind),
+            Some(EntryKind::Parent)
+        );
+        send_key(&mut rt, Key::Function(8), Mods::default());
+        assert!(rt.state.active_op.is_none());
+        send_key(
+            &mut rt,
+            Key::Backspace,
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        );
+        assert!(rt.state.active_op.is_none());
+
+        // Select a.txt and trigger F8 -> sets active_op, overlapping F5 is guarded.
+        send_key(&mut rt, Key::Down, Mods::default());
+        send_key(&mut rt, Key::Function(8), Mods::default());
+        assert!(rt.state.active_op.is_some());
+
+        send_key(&mut rt, Key::Function(5), Mods::default());
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Another file operation is in progress")
+        );
+
+        // Simulate worker completing Trash removal of a.txt -> pane refreshes and keeps cursor near index 1 (b.txt).
+        std::fs::remove_file(left.join("a.txt")).expect("simulate trashed file");
+        let trashed_path = left.join("a.txt");
+        rt.update(|state, tx| {
+            state.finish_op_outcome(OpOutcome::Trashed { path: trashed_path }, tx);
+        });
+        assert!(rt.state.active_op.is_none());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("b.txt")
+        );
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Moved \"a.txt\" to Trash")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
