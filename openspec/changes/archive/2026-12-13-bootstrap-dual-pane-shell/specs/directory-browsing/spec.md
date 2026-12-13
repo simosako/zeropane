@@ -1,0 +1,67 @@
+# Spec Delta
+
+## Purpose
+
+Defines independent per-pane directory browsing, metadata presentation, non-blocking loading, keyboard and pointer navigation, and native macOS file and application launching.
+
+## ADDED Requirements
+
+### Requirement: Independent per-pane directory state
+Each pane (left and right) SHALL maintain its own current directory path, sorted entry list, selected cursor index, and scroll position independently of the other pane.
+
+#### Scenario: Navigating one pane does not alter the other pane
+- **WHEN** the user navigates into a subdirectory in the left pane
+- **THEN** the left pane displays the contents of that subdirectory while the right pane retains its previous directory, selection, and scroll position
+
+#### Scenario: Initial startup directories
+- **WHEN** the application starts without an explicit directory override
+- **THEN** both panes open to a valid default directory (the user's home directory, falling back to `/` if unavailable) and load their contents asynchronously without blocking initial window presentation
+
+### Requirement: Directory entry listing and metadata columns
+Each pane SHALL display a header showing its current path (abbreviating the user's home directory as `~`), column headers (`Name`, `Size`, `Date Modified`), an optional parent entry (`..`) when not at filesystem root `/`, and sorted directory entries.
+
+#### Scenario: Entries are ordered directories-first
+- **WHEN** a directory containing both subdirectories and files is loaded
+- **THEN** the parent row `..` appears first (unless at `/`), followed by directories sorted alphabetically (case-insensitive), followed by files sorted alphabetically (case-insensitive)
+
+#### Scenario: Metadata formatting per row
+- **WHEN** entries are rendered in a pane
+- **THEN** regular directories display `--` for size with a folder indicator, files display human-readable byte sizes (e.g., `342 B`, `2.6 KB`, `1.4 MB`), and every entry displays a concise relative or formatted modification timestamp
+
+#### Scenario: Unreadable directory error handling
+- **WHEN** a pane attempts to open a directory that cannot be read due to permissions or missing path
+- **THEN** the application SHALL remain responsive, display a concise non-crashing error state for that pane, and allow the user to navigate back to a readable parent directory
+
+### Requirement: Keyboard and pointer navigation within a pane
+Users SHALL be able to move selection, open directories, return to parent directories, and launch files or macOS `.app` bundles using keyboard or pointer interactions.
+
+#### Scenario: Cursor movement with keyboard
+- **WHEN** the user presses `ArrowDown`, `ArrowUp`, `Home`, `End`, `PageDown`, or `PageUp`
+- **THEN** the active pane's selection cursor moves accordingly, stays clamped within valid bounds, and keeps the selected row visible in the viewport
+
+#### Scenario: Enter opens a directory
+- **WHEN** a directory row (other than a `.app` bundle) is selected in the active pane and the user presses `Return` or double-clicks it
+- **THEN** the active pane navigates into that directory and resets its cursor to the first entry
+
+#### Scenario: Ascend to parent directory
+- **WHEN** the user activates `..` or presses `Backspace` or `⌘ArrowUp` while not at `/`
+- **THEN** the active pane navigates to its parent directory and selects the directory that was just exited when present
+
+#### Scenario: Launch files and macOS application bundles natively
+- **WHEN** a regular file or a macOS `.app` bundle is selected and the user presses `Return` or double-clicks it
+- **THEN** the application opens the file with its default macOS handler or launches the `.app` bundle via native macOS launch services rather than descending into `.app/Contents`
+
+#### Scenario: Single click selects a row
+- **WHEN** the user single-clicks an entry row in either pane
+- **THEN** that pane becomes active and its selection cursor moves to the clicked row
+
+### Requirement: Lightweight virtualized rendering and non-blocking I/O
+Directory enumeration SHALL execute off the UI thread and panes SHALL virtualize row rendering so large directories remain fast with minimal memory and idle CPU usage.
+
+#### Scenario: Rapid directory switching cancels stale results
+- **WHEN** the user navigates to a new directory before a previous directory read completes
+- **THEN** the stale directory result is discarded and only the latest directory's entries are displayed
+
+#### Scenario: Idle resource discipline
+- **WHEN** no user input or background directory read is in progress
+- **THEN** the application SHALL NOT run periodic directory polling loops or continuous frame redraws

@@ -1,0 +1,107 @@
+//! Dark visual palette, typography tokens, and lightweight vector icons calibrated to `design/mock.jpg`.
+
+use rune::{Color, El, LineCap, Shape, TextStyle, canvas};
+
+/// Calibrated dark-theme colors decoded cleanly from sRGB hex into Rune's linear `Color`.
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub titlebar_bg: Color,
+    pub toolbar_bg: Color,
+    pub pane_bg: Color,
+    pub pane_header_bg: Color,
+    pub statusbar_bg: Color,
+    pub border: Color,
+    pub border_subtle: Color,
+    pub row_hover: Color,
+    pub row_press: Color,
+    pub row_selected_active: Color,
+    pub row_selected_inactive: Color,
+    pub text_primary: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+    pub text_on_accent: Color,
+    pub icon_folder: Color,
+    pub icon_folder_muted: Color,
+    pub icon_file: Color,
+    pub icon_app: Color,
+    pub active_accent: Color,
+    pub error_bg: Color,
+    pub error_border: Color,
+    pub error_text: Color,
+}
+
+/// Returns the default dark palette aligned with `design/mock.jpg`.
+#[must_use]
+pub fn dark_palette() -> Palette {
+    Palette {
+        titlebar_bg: Color::srgb(0x26282C),
+        toolbar_bg: Color::srgb(0x212327),
+        pane_bg: Color::srgb(0x1C1E22),
+        pane_header_bg: Color::srgb(0x1F2126),
+        statusbar_bg: Color::srgb(0x212327),
+        border: Color::srgb(0x32353D),
+        border_subtle: Color::srgb(0x282B32),
+        row_hover: Color::srgb(0x252830),
+        row_press: Color::srgb(0x2B2F38),
+        row_selected_active: Color::srgb(0x0D6CE8),
+        row_selected_inactive: Color::srgb(0x2B2F3A),
+        text_primary: Color::srgb(0xE6E8EC),
+        text_secondary: Color::srgb(0x99A0AD),
+        text_muted: Color::srgb(0x6D7482),
+        text_on_accent: Color::srgb(0xFFFFFF),
+        icon_folder: Color::srgb(0x4BA3FF),
+        icon_folder_muted: Color::srgb(0x3E7EC2),
+        icon_file: Color::srgb(0x9BA3B2),
+        icon_app: Color::srgb(0x6EC6FF),
+        active_accent: Color::srgb(0x3B8BFF),
+        error_bg: Color::srgb(0x2E1F23),
+        error_border: Color::srgb(0x6B323B),
+        error_text: Color::srgb(0xF49BA3),
+    }
+}
+
+// Typography tokens
+pub const FONT_TITLE: TextStyle = TextStyle::new(13.0, 600.0);
+pub const FONT_LABEL: TextStyle = TextStyle::new(12.5, 500.0);
+pub const FONT_BODY: TextStyle = TextStyle::new(13.0, 400.0);
+pub const FONT_META: TextStyle = TextStyle::new(11.5, 400.0);
+pub const FONT_HEADER: TextStyle = TextStyle::new(11.5, 500.0);
+
+// Layout dimensions
+pub const TITLEBAR_HEIGHT: f32 = 34.0;
+pub const TOOLBAR_HEIGHT: f32 = 36.0;
+pub const PANE_HEADER_HEIGHT: f32 = 34.0;
+pub const COLUMN_HEADER_HEIGHT: f32 = 26.0;
+pub const STATUSBAR_HEIGHT: f32 = 28.0;
+pub const SIZE_COL_WIDTH: f32 = 76.0;
+pub const DATE_COL_WIDTH: f32 = 96.0;
+
+/// Renders a crisp 15×15 vector folder icon.
+#[must_use]
+pub fn folder_icon(color: Color) -> El {
+    const PATH: &str = "M 1.5 3.5 C 1.5 2.67 2.17 2 3 2 H 6.2 L 7.6 3.5 H 12.5 C 13.33 3.5 14 4.17 14 5 V 11.5 C 14 12.33 13.33 13 12.5 13 H 3 C 2.17 13 1.5 12.33 1.5 11.5 Z";
+    let shape = Shape::new().fill_svg(PATH, color);
+    canvas(shape).size(15.0, 15.0).a11y_hidden()
+}
+
+/// Renders a crisp 15×15 vector document icon.
+#[must_use]
+pub fn file_icon(color: Color) -> El {
+    const OUTLINE: &str = "M 3.2 1.8 H 9.2 L 12.2 4.8 V 13.2 H 3.2 Z";
+    const FOLD: &str = "M 9.0 2.0 V 5.0 H 12.0";
+    let shape = Shape::new()
+        .stroke_svg(OUTLINE, 1.25, LineCap::Round, color)
+        .stroke_svg(FOLD, 1.15, LineCap::Round, color);
+    canvas(shape).size(15.0, 15.0).a11y_hidden()
+}
+
+/// Renders a crisp 15×15 macOS application bundle icon (rounded app tile).
+#[must_use]
+pub fn app_icon(color: Color) -> El {
+    const TILE: &str = "M 3.2 2 H 11.8 C 12.7 2 13.5 2.8 13.5 3.7 V 11.3 C 13.5 12.2 12.7 13 11.8 13 H 3.2 C 2.3 13 1.5 12.2 1.5 11.3 V 3.7 C 1.5 2.8 2.3 2 3.2 2 Z";
+    const SPARK: &str = "M 7.5 4.4 L 10.2 10.6 H 4.8 Z";
+    let shape = Shape::new()
+        .stroke_svg(TILE, 1.25, LineCap::Round, color)
+        .fill_svg(SPARK, color);
+    canvas(shape).size(15.0, 15.0).a11y_hidden()
+}
