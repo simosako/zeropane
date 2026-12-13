@@ -1,6 +1,7 @@
 //! Per-pane directory state, cursor navigation, and viewport scroll math.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -66,6 +67,11 @@ pub struct PaneState {
     /// Independent per-pane sort column and direction (defaults to `Name` ascending).
     pub sort: SortSpec,
     pub selected: usize,
+    /// Explicitly multi-selected entry paths (empty during standard single-item browsing; never
+    /// contains the synthetic `..` parent row).
+    selected_paths: HashSet<PathBuf>,
+    /// Row anchor for `Shift+Arrow` and `Shift+Click` contiguous range selection.
+    selection_anchor: Option<usize>,
     /// Latest vertical scroll offset shared lock-free with `El::on_scroll_offset` so manual
     /// scrolling triggers zero view rebuilds while keyboard navigation stays viewport-aware.
     pub scroll_y: Arc<AtomicU32>,
@@ -89,6 +95,8 @@ impl PaneState {
             hidden_entries: Vec::new(),
             sort: SortSpec::default(),
             selected: 0,
+            selected_paths: HashSet::new(),
+            selection_anchor: None,
             scroll_y: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             viewport_height: DEFAULT_PAGE_ROWS as f32 * ROW_HEIGHT,
             load_gen: 0,
@@ -113,6 +121,8 @@ impl PaneState {
             hidden_entries: Vec::new(),
             sort: SortSpec::default(),
             selected: clamped,
+            selected_paths: HashSet::new(),
+            selection_anchor: None,
             scroll_y: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             viewport_height: DEFAULT_PAGE_ROWS as f32 * ROW_HEIGHT,
             load_gen: 1,
@@ -144,6 +154,8 @@ impl PaneState {
         self.cwd = target_dir;
         self.pending_select_name = select_child_name;
         self.pending_fallback_index = None;
+        self.selected_paths.clear();
+        self.selection_anchor = None;
         self.load_state = PaneLoadState::Loading;
         self.bump_revision();
         self.load_gen
@@ -204,8 +216,11 @@ impl PaneState {
                     next_selected.min(self.entries.len() - 1)
                 };
                 if fallback_index.is_none() {
+                    self.selected_paths.clear();
+                    self.selection_anchor = None;
                     self.set_scroll_y(0.0);
                 } else {
+                    self.prune_selection_to_visible();
                     self.clamp_scroll_to_bounds();
                 }
                 self.load_state = PaneLoadState::Ready;
@@ -215,6 +230,8 @@ impl PaneState {
                 self.entries.clear();
                 self.hidden_entries.clear();
                 self.selected = 0;
+                self.selected_paths.clear();
+                self.selection_anchor = None;
                 self.set_scroll_y(0.0);
                 self.load_state = PaneLoadState::Error(message);
             }
@@ -229,6 +246,10 @@ impl PaneState {
     /// row when the selected entry becomes hidden). Returns `true` if visible rows changed.
     pub fn set_show_hidden(&mut self, show_hidden: bool) -> bool {
         let selected_name = self.selected_entry().map(|entry| entry.name.clone());
+        let anchor_path = self
+            .selection_anchor
+            .and_then(|idx| self.entries.get(idx))
+            .map(|entry| entry.path.clone());
         let prev_index = self.selected;
 
         if show_hidden {
@@ -254,6 +275,8 @@ impl PaneState {
         }
 
         self.restore_selection_after_transform(selected_name.as_deref(), prev_index);
+        self.restore_anchor_by_path(anchor_path.as_deref());
+        self.prune_selection_to_visible();
         self.clamp_scroll_to_bounds();
         self.bump_revision();
         true
@@ -272,12 +295,23 @@ impl PaneState {
             return false;
         }
         let selected_name = self.selected_entry().map(|entry| entry.name.clone());
+        let anchor_path = self
+            .selection_anchor
+            .and_then(|idx| self.entries.get(idx))
+            .map(|entry| entry.path.clone());
         let prev_index = self.selected;
         self.sort = sort;
         fs::sort_entries(&mut self.entries, self.sort);
         self.restore_selection_after_transform(selected_name.as_deref(), prev_index);
+        self.restore_anchor_by_path(anchor_path.as_deref());
+        self.prune_selection_to_visible();
         self.bump_revision();
         true
+    }
+
+    fn restore_anchor_by_path(&mut self, anchor_path: Option<&Path>) {
+        self.selection_anchor =
+            anchor_path.and_then(|path| self.entries.iter().position(|entry| entry.path == path));
     }
 
     fn restore_selection_after_transform(&mut self, selected_name: Option<&str>, fallback: usize) {
@@ -312,18 +346,246 @@ impl PaneState {
             .count()
     }
 
-    /// Selects a specific row index (clamped). Returns `true` if the selection changed.
+    /// Selects a specific row index (clamped) and clears any active multi-selection.
+    /// Returns `true` if the cursor or multi-selection changed.
     pub fn select_index(&mut self, index: usize) -> bool {
         if self.entries.is_empty() {
-            return false;
+            return self.clear_selection();
         }
         let clamped = index.min(self.entries.len() - 1);
+        let cleared = self.clear_selection();
         if clamped == self.selected {
-            return false;
+            return cleared;
         }
         self.selected = clamped;
         self.bump_revision();
         true
+    }
+
+    /// Returns `true` when explicit multi-selection is active on this pane.
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_multi_selection(&self) -> bool {
+        !self.selected_paths.is_empty()
+    }
+
+    /// Returns `true` when `index` refers to a non-parent entry in the multi-selection set.
+    #[must_use]
+    pub fn is_multi_selected(&self, index: usize) -> bool {
+        self.entries.get(index).is_some_and(|entry| {
+            entry.kind != EntryKind::Parent && self.selected_paths.contains(&entry.path)
+        })
+    }
+
+    /// Returns `true` when `index` should render as selected (in single-item mode, the cursor row;
+    /// in multi-selection mode, any row present in `selected_paths`).
+    #[must_use]
+    pub fn is_row_selected(&self, index: usize) -> bool {
+        if self.selected_paths.is_empty() {
+            index == self.selected && index < self.entries.len()
+        } else {
+            self.is_multi_selected(index)
+        }
+    }
+
+    /// Clears the multi-selection set and anchor. Returns `true` if multi-selection was active.
+    pub fn clear_selection(&mut self) -> bool {
+        self.selection_anchor = None;
+        if self.selected_paths.is_empty() {
+            return false;
+        }
+        self.selected_paths.clear();
+        self.bump_revision();
+        true
+    }
+
+    /// Drops any selected paths that are no longer present in `self.entries`.
+    pub fn prune_selection_to_visible(&mut self) {
+        if !self.selected_paths.is_empty() {
+            let visible: HashSet<&Path> = self
+                .entries
+                .iter()
+                .filter(|entry| entry.kind != EntryKind::Parent)
+                .map(|entry| entry.path.as_path())
+                .collect();
+            self.selected_paths
+                .retain(|path| visible.contains(path.as_path()));
+        }
+        if self.selected_paths.is_empty() {
+            self.selection_anchor = None;
+        } else if let Some(anchor) = self.selection_anchor
+            && anchor >= self.entries.len()
+        {
+            self.selection_anchor = self.entries.len().checked_sub(1);
+        }
+    }
+
+    /// Extends or contracts a contiguous range selection from `selection_anchor` (defaulting to
+    /// the current cursor row) to `target_index` inclusively, excluding `..`.
+    pub fn select_range_to(&mut self, target_index: usize) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let clamped = target_index.min(self.entries.len() - 1);
+        let anchor = self
+            .selection_anchor
+            .unwrap_or(self.selected)
+            .min(self.entries.len() - 1);
+        let lo = anchor.min(clamped);
+        let hi = anchor.max(clamped);
+
+        let mut next_selected = HashSet::with_capacity(hi - lo + 1);
+        for entry in &self.entries[lo..=hi] {
+            if entry.kind != EntryKind::Parent {
+                next_selected.insert(entry.path.clone());
+            }
+        }
+
+        let changed = self.selected != clamped
+            || self.selection_anchor != Some(anchor)
+            || self.selected_paths != next_selected;
+        self.selection_anchor = Some(anchor);
+        self.selected_paths = next_selected;
+        self.selected = clamped;
+        if changed {
+            self.bump_revision();
+        }
+        changed
+    }
+
+    /// Extends or contracts range selection upward by one row (`Shift+Up`).
+    pub fn extend_selection_up(&mut self) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        self.select_range_to(self.selected.saturating_sub(1))
+    }
+
+    /// Extends or contracts range selection downward by one row (`Shift+Down`).
+    pub fn extend_selection_down(&mut self) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        self.select_range_to(self.selected.saturating_add(1))
+    }
+
+    /// Toggles `index` in or out of multi-selection (`Cmd+Click`), seeding the previously focused
+    /// non-parent entry if multi-selection was not yet active. Always excludes `..`.
+    pub fn toggle_selection_at(&mut self, index: usize) -> bool {
+        let Some(clicked) = self.entries.get(index) else {
+            return false;
+        };
+        if clicked.kind == EntryKind::Parent {
+            return false;
+        }
+        let clicked_path = clicked.path.clone();
+
+        if self.selected_paths.is_empty() {
+            if self.selected != index
+                && let Some(prev) = self.entries.get(self.selected)
+                && prev.kind != EntryKind::Parent
+            {
+                self.selected_paths.insert(prev.path.clone());
+            }
+            self.selected_paths.insert(clicked_path);
+        } else if !self.selected_paths.remove(&clicked_path) {
+            self.selected_paths.insert(clicked_path);
+        }
+
+        self.selected = index;
+        self.selection_anchor = (!self.selected_paths.is_empty()).then_some(index);
+        self.bump_revision();
+        true
+    }
+
+    /// Adds all visible non-parent (`..`) entries to the multi-selection set (`Cmd+A`).
+    pub fn select_all(&mut self) -> bool {
+        let mut next = HashSet::new();
+        let mut first_non_parent = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.kind != EntryKind::Parent {
+                if first_non_parent.is_none() {
+                    first_non_parent = Some(idx);
+                }
+                next.insert(entry.path.clone());
+            }
+        }
+        let Some(first_idx) = first_non_parent else {
+            return false;
+        };
+        let next_cursor = if self
+            .entries
+            .get(self.selected)
+            .is_some_and(|entry| entry.kind == EntryKind::Parent)
+        {
+            first_idx
+        } else {
+            self.selected
+        };
+        let changed = self.selected_paths != next || self.selected != next_cursor;
+        self.selected_paths = next;
+        self.selected = next_cursor;
+        self.selection_anchor = Some(first_idx);
+        if changed {
+            self.bump_revision();
+        }
+        changed
+    }
+
+    /// Returns the entries that file operations (`F5`/`F6`/`F8`/`Cmd+C`) should act on in display
+    /// order, always excluding the synthetic `..` parent row.
+    #[must_use]
+    pub fn action_targets(&self) -> Vec<DirEntry> {
+        if !self.selected_paths.is_empty() {
+            return self
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.kind != EntryKind::Parent && self.selected_paths.contains(&entry.path)
+                })
+                .cloned()
+                .collect();
+        }
+        self.selected_entry()
+            .filter(|entry| entry.kind != EntryKind::Parent)
+            .cloned()
+            .into_iter()
+            .collect()
+    }
+
+    /// Summarizes the active selection without allocating:
+    /// `(selected_count, total_regular_file_bytes, selected_regular_file_count)`.
+    #[must_use]
+    pub fn selected_summary(&self) -> (usize, u64, usize) {
+        if !self.selected_paths.is_empty() {
+            let mut count = 0usize;
+            let mut total_bytes = 0u64;
+            let mut file_count = 0usize;
+            for entry in &self.entries {
+                if entry.kind != EntryKind::Parent && self.selected_paths.contains(&entry.path) {
+                    count += 1;
+                    if entry.kind == EntryKind::File
+                        && let Some(bytes) = entry.size_bytes
+                    {
+                        total_bytes = total_bytes.saturating_add(bytes);
+                        file_count += 1;
+                    }
+                }
+            }
+            return (count, total_bytes, file_count);
+        }
+        match self.selected_entry() {
+            Some(entry) if entry.kind != EntryKind::Parent => {
+                if entry.kind == EntryKind::File
+                    && let Some(bytes) = entry.size_bytes
+                {
+                    (1, bytes, 1)
+                } else {
+                    (1, 0, 0)
+                }
+            }
+            _ => (0, 0, 0),
+        }
     }
 
     /// Moves selection down by one row.
@@ -792,5 +1054,159 @@ mod tests {
             vec!["..", "a.txt", "b.txt"]
         );
         assert_eq!(pane.hidden_entries.len(), 1);
+    }
+
+    #[test]
+    fn shift_range_selection_extends_contracts_and_excludes_parent() {
+        let entries = named_entries(&[
+            ("alpha.txt", EntryKind::File),
+            ("beta.txt", EntryKind::File),
+            ("gamma.txt", EntryKind::File),
+            ("delta.txt", EntryKind::File),
+        ]);
+        let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 1);
+
+        // Extend downward twice: alpha, beta, gamma selected.
+        assert!(pane.extend_selection_down());
+        assert!(pane.extend_selection_down());
+        assert_eq!(pane.selected, 3);
+        let names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["alpha.txt", "beta.txt", "gamma.txt"]);
+        assert_eq!(pane.selected_summary(), (3, 384, 3));
+
+        // Contract upward back to beta.
+        assert!(pane.extend_selection_up());
+        assert_eq!(pane.selected, 2);
+        let names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["alpha.txt", "beta.txt"]);
+
+        // Extend upward past anchor onto `..` (index 0): `..` is never included.
+        assert!(pane.extend_selection_up());
+        assert!(pane.extend_selection_up());
+        assert_eq!(pane.selected, 0);
+        assert!(!pane.is_row_selected(0));
+        assert!(pane.is_row_selected(1));
+        let names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["alpha.txt"]);
+
+        // Plain move clears multi-selection cleanly.
+        assert!(pane.move_down());
+        assert!(!pane.has_multi_selection());
+        assert_eq!(pane.selected, 1);
+    }
+
+    #[test]
+    fn toggle_selection_seeds_previous_row_and_ignores_parent() {
+        let entries = named_entries(&[
+            ("alpha.txt", EntryKind::File),
+            ("beta.txt", EntryKind::File),
+            ("gamma.txt", EntryKind::File),
+        ]);
+        let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 1);
+
+        // Cmd+Click on `..` is ignored.
+        assert!(!pane.toggle_selection_at(0));
+        assert!(!pane.has_multi_selection());
+
+        // Cmd+Click on gamma seeds alpha (previously focused) and adds gamma.
+        assert!(pane.toggle_selection_at(3));
+        assert_eq!(pane.selected, 3);
+        assert!(pane.is_row_selected(1));
+        assert!(!pane.is_row_selected(2));
+        assert!(pane.is_row_selected(3));
+        let names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["alpha.txt", "gamma.txt"]);
+
+        // Cmd+Click on gamma again removes gamma while keeping alpha selected.
+        assert!(pane.toggle_selection_at(3));
+        assert!(pane.is_row_selected(1));
+        assert!(!pane.is_row_selected(3));
+        let names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["alpha.txt"]);
+
+        // Cmd+Click on alpha removes the last item and exits multi-selection.
+        assert!(pane.toggle_selection_at(1));
+        assert!(!pane.has_multi_selection());
+        assert!(pane.is_row_selected(1));
+    }
+
+    #[test]
+    fn select_all_and_preserve_or_prune_across_sort_hide_and_refresh() {
+        let entries = vec![
+            DirEntry::parent_row(PathBuf::from("/")),
+            DirEntry::from_parts(
+                "docs".to_owned(),
+                PathBuf::from("/work/docs"),
+                EntryKind::Directory,
+                None,
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                ".env".to_owned(),
+                PathBuf::from("/work/.env"),
+                EntryKind::File,
+                Some(64),
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "alpha.txt".to_owned(),
+                PathBuf::from("/work/alpha.txt"),
+                EntryKind::File,
+                Some(200),
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "zeta.bin".to_owned(),
+                PathBuf::from("/work/zeta.bin"),
+                EntryKind::File,
+                Some(5_000),
+                "1m ago".to_owned(),
+            ),
+        ];
+        let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 0);
+
+        // Cmd+A selects all 4 real entries, skips `..`, and reports directory + file summary.
+        assert!(pane.select_all());
+        assert!(!pane.is_row_selected(0));
+        assert_eq!(pane.selected_summary(), (4, 5_264, 3));
+
+        // Re-sorting by Size preserves all 4 selected paths in the new display order.
+        assert!(pane.toggle_sort_column(SortColumn::Size));
+        let sorted_names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
+        assert_eq!(sorted_names, vec!["docs", "zeta.bin", "alpha.txt", ".env"]);
+
+        // Hiding dotfiles prunes `.env` cleanly from selection.
+        assert!(pane.set_show_hidden(false));
+        let visible_names: Vec<String> =
+            pane.action_targets().into_iter().map(|e| e.name).collect();
+        assert_eq!(visible_names, vec!["docs", "zeta.bin", "alpha.txt"]);
+        assert_eq!(pane.selected_summary(), (3, 5_200, 2));
+
+        // In-place refresh prunes externally deleted `zeta.bin` while keeping surviving selections.
+        let gen_id = pane.begin_refresh(None, 1);
+        let remaining = vec![
+            DirEntry::parent_row(PathBuf::from("/")),
+            DirEntry::from_parts(
+                "docs".to_owned(),
+                PathBuf::from("/work/docs"),
+                EntryKind::Directory,
+                None,
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "alpha.txt".to_owned(),
+                PathBuf::from("/work/alpha.txt"),
+                EntryKind::File,
+                Some(200),
+                "1m ago".to_owned(),
+            ),
+        ];
+        assert!(pane.apply_load_result(gen_id, Ok(remaining), false));
+        let surviving: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
+        assert_eq!(surviving, vec!["docs", "alpha.txt"]);
+
+        // Full directory navigation clears multi-selection.
+        let _ = pane.begin_navigation(PathBuf::from("/other"), None);
+        assert!(!pane.has_multi_selection());
     }
 }

@@ -100,6 +100,11 @@ pub enum OpOutcome {
     },
     /// Entry was moved to the macOS Trash cleanly.
     Trashed { path: PathBuf },
+    /// Multiple entries were moved to the macOS Trash in a single off-thread batch.
+    TrashedBatch {
+        trashed: Vec<PathBuf>,
+        errors: Vec<String>,
+    },
     /// Entry was renamed cleanly from `old_path` to `new_path`.
     Renamed {
         old_path: PathBuf,
@@ -446,6 +451,44 @@ pub fn trash_entry(path: &Path) -> OpOutcome {
             entry_display_name(path)
         )),
     }
+}
+
+/// Moves multiple entries to the macOS Trash sequentially off the UI thread, aggregating per-item
+/// errors without aborting remaining items.
+#[must_use]
+pub fn trash_entries(paths: &[PathBuf]) -> OpOutcome {
+    let ctx = build_trash_context();
+    trash_entries_with(paths, |path| {
+        ctx.delete(path).map_err(|err| err.to_string())
+    })
+}
+
+fn trash_entries_with(
+    paths: &[PathBuf],
+    mut delete_fn: impl FnMut(&Path) -> Result<(), String>,
+) -> OpOutcome {
+    let mut trashed = Vec::with_capacity(paths.len());
+    let mut errors = Vec::new();
+
+    for path in paths {
+        if let Err(err) = fs::symlink_metadata(path) {
+            errors.push(format!(
+                "Cannot trash {}: {}",
+                entry_display_name(path),
+                concise_io_error(&err)
+            ));
+            continue;
+        }
+        match delete_fn(path) {
+            Ok(()) => trashed.push(path.clone()),
+            Err(err) => errors.push(format!(
+                "Could not move {} to Trash: {err}",
+                entry_display_name(path)
+            )),
+        }
+    }
+
+    OpOutcome::TrashedBatch { trashed, errors }
 }
 
 fn build_trash_context() -> trash::TrashContext {
@@ -900,6 +943,46 @@ mod tests {
         let missing = Path::new("/nonexistent/zeropane-trash-missing-item");
         let outcome = trash_entry(missing);
         assert!(matches!(outcome, OpOutcome::Error(msg) if msg.contains("not found")));
+    }
+
+    #[test]
+    fn trash_entries_aggregates_successes_and_per_item_errors_without_aborting() {
+        let root = temp_dir("trash-batch");
+        let file_a = root.join("alpha.txt");
+        let file_b = root.join("beta.txt");
+        let missing = root.join("missing.txt");
+        fs::write(&file_a, b"a").expect("write alpha");
+        fs::write(&file_b, b"b").expect("write beta");
+
+        // Exercise real missing-path preflight via public API without touching user Trash.
+        let missing_only = trash_entries(std::slice::from_ref(&missing));
+        assert!(matches!(
+            missing_only,
+            OpOutcome::TrashedBatch { ref trashed, ref errors }
+                if trashed.is_empty() && errors.len() == 1 && errors[0].contains("missing.txt")
+        ));
+
+        // Exercise mixed success, missing-path, and delete-error aggregation in order.
+        let batch = vec![file_a.clone(), missing.clone(), file_b.clone()];
+        let outcome = trash_entries_with(&batch, |path| {
+            if path == file_b {
+                Err("permission denied".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(
+            outcome,
+            OpOutcome::TrashedBatch {
+                trashed: vec![file_a],
+                errors: vec![
+                    "Cannot trash missing.txt: not found".to_owned(),
+                    "Could not move beta.txt to Trash: permission denied".to_owned(),
+                ],
+            }
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

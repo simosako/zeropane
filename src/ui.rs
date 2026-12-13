@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rune::{
-    Cx, El, GrowthSpec, Key, ScrollPos, ScrollSpec, SurfaceFit, col, el, rich, row, text,
+    Cx, El, GrowthSpec, Key, Mods, ScrollPos, ScrollSpec, SurfaceFit, col, el, rich, row, text,
     text_input,
 };
 
@@ -1085,13 +1085,24 @@ fn virtual_entry_list(p: Palette, state: &AppState, side: PaneSide, is_active: b
                         let Some(entry) = current_pane.entries.get(index) else {
                             return el().h(ROW_HEIGHT);
                         };
-                        let selected = index == current_pane.selected;
+                        let selected = current_pane.is_row_selected(index);
+                        let is_cursor = index == current_pane.selected;
                         let pane_active = s.active == side;
                         let renaming = s
                             .rename
                             .as_ref()
                             .filter(|r| r.side == side && r.index == index);
-                        entry_row(p, s, side, index, entry, selected, pane_active, renaming)
+                        entry_row(
+                            p,
+                            s,
+                            side,
+                            index,
+                            entry,
+                            selected,
+                            is_cursor,
+                            pane_active,
+                            renaming,
+                        )
                     },
                 ),
         )
@@ -1105,15 +1116,20 @@ fn entry_row(
     index: usize,
     entry: &DirEntry,
     selected: bool,
+    is_cursor: bool,
     pane_active: bool,
     renaming: Option<&RenameMeta>,
 ) -> El {
     let active_selected = selected && pane_active;
     let inactive_selected = selected && !pane_active;
+    let active_primary = active_selected && is_cursor;
+    let active_secondary = active_selected && !is_cursor;
     let is_renaming = renaming.is_some();
 
-    let bg = if active_selected {
+    let bg = if active_primary {
         p.row_selected_active
+    } else if active_secondary {
+        p.row_selected_active.alpha(0.55)
     } else if inactive_selected {
         p.row_selected_inactive
     } else {
@@ -1166,20 +1182,36 @@ fn entry_row(
         .radius(6.0)
         .fill(bg);
 
+    if is_cursor && !selected && pane_active {
+        row_el = row_el.border(1.0, p.active_accent.alpha(0.6));
+    }
+
     if !is_renaming {
-        row_el = row_el.on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-            s.click_row(side, index, Instant::now(), tx);
-        });
+        row_el = row_el
+            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                s.click_row(side, index, Instant::now(), tx);
+            })
+            .on_press_with(Mods::CMD, move |s: &mut AppState, tx: &mut rune::Tx| {
+                s.cmd_click_row(side, index, tx);
+            })
+            .on_press_with(Mods::SHIFT, move |s: &mut AppState, tx: &mut rune::Tx| {
+                s.shift_click_row(side, index, tx);
+            });
     }
 
     if !selected {
         row_el = row_el.hover(p.row_hover).press(p.row_press);
     }
 
-    let leading_dot = if active_selected {
+    let leading_dot = if active_primary {
         el().size(4.5, 4.5)
             .radius(2.25)
             .fill(p.text_on_accent)
+            .a11y_hidden()
+    } else if active_secondary {
+        el().size(4.5, 4.5)
+            .radius(2.25)
+            .fill(p.text_on_accent.alpha(0.75))
             .a11y_hidden()
     } else {
         el().size(4.5, 4.5).a11y_hidden()
@@ -1359,8 +1391,10 @@ fn empty_or_loading_state(
 
 fn conflict_banner(p: Palette, state: &AppState, conflict: &ConflictPrompt, hair: f32) -> El {
     let info = &conflict.info;
+    let is_batch = conflict.is_batch();
+    let has_remaining = !conflict.remaining.is_empty();
     let dst_label = fs::abbreviate_home(&info.dst_dir, state.home_dir.as_deref());
-    let prompt_text = if info.allow_overwrite {
+    let base_prompt = if info.allow_overwrite {
         format!("\"{}\" already exists in {dst_label}", info.target_name)
     } else {
         format!(
@@ -1368,14 +1402,72 @@ fn conflict_banner(p: Palette, state: &AppState, conflict: &ConflictPrompt, hair
             info.target_name
         )
     };
+    let prompt_text = if is_batch && conflict.remaining_including_current() > 1 {
+        format!(
+            "{base_prompt} ({} remaining)",
+            conflict.remaining_including_current()
+        )
+    } else {
+        base_prompt
+    };
 
-    let mut actions = row().key("conflict-actions").center_y().gap(8.0).child(
+    let mut actions =
+        row()
+            .key("conflict-actions")
+            .center_y()
+            .gap(if is_batch { 6.0 } else { 8.0 });
+
+    if is_batch && has_remaining {
+        let checked = conflict.apply_to_all_checked;
+        let toggle_fill = if checked {
+            p.row_selected_active.alpha(0.32)
+        } else {
+            p.preview_badge_bg
+        };
+        let toggle_border = if checked { p.active_accent } else { p.border };
+        let toggle_color = if checked {
+            p.text_on_accent
+        } else {
+            p.text_secondary
+        };
+        let toggle_label = if checked {
+            "✓ [A] Apply to All"
+        } else {
+            "[A] Apply to All"
+        };
+        actions = actions.child(
+            el().key("conflict-apply-all")
+                .role("checkbox")
+                .label("Apply to All")
+                .checked(checked)
+                .focusable(true)
+                .h(26.0)
+                .px(8.0)
+                .center()
+                .radius(5.0)
+                .fill(toggle_fill)
+                .hover(p.preview_badge_hover)
+                .press(p.preview_badge_press)
+                .border_sides([hair, hair, hair, hair], toggle_border)
+                .on_press(|s: &mut AppState| {
+                    s.toggle_conflict_apply_all();
+                })
+                .child(
+                    text(toggle_label)
+                        .font(theme::FONT_META)
+                        .color(toggle_color)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    actions = actions.child(
         el().key("conflict-keep-both")
             .role("button")
             .label("Keep Both")
             .focusable(true)
             .h(26.0)
-            .px(10.0)
+            .px(if is_batch { 8.0 } else { 10.0 })
             .center()
             .radius(5.0)
             .fill(p.btn_primary_bg)
@@ -1399,7 +1491,7 @@ fn conflict_banner(p: Palette, state: &AppState, conflict: &ConflictPrompt, hair
                 .label("Overwrite")
                 .focusable(true)
                 .h(26.0)
-                .px(10.0)
+                .px(if is_batch { 8.0 } else { 10.0 })
                 .center()
                 .radius(5.0)
                 .fill(p.btn_danger_bg)
@@ -1418,13 +1510,39 @@ fn conflict_banner(p: Palette, state: &AppState, conflict: &ConflictPrompt, hair
         );
     }
 
+    if is_batch {
+        actions = actions.child(
+            el().key("conflict-skip")
+                .role("button")
+                .label("Skip")
+                .focusable(true)
+                .h(26.0)
+                .px(8.0)
+                .center()
+                .radius(5.0)
+                .fill(p.preview_badge_bg)
+                .hover(p.preview_badge_hover)
+                .press(p.preview_badge_press)
+                .border_sides([hair, hair, hair, hair], p.border)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.skip_conflict(tx);
+                })
+                .child(
+                    text("[S] Skip")
+                        .font(theme::FONT_META)
+                        .color(p.text_primary)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
     actions = actions.child(
         el().key("conflict-cancel")
             .role("button")
             .label("Cancel")
             .focusable(true)
             .h(26.0)
-            .px(10.0)
+            .px(if is_batch { 8.0 } else { 10.0 })
             .center()
             .radius(5.0)
             .fill(p.preview_badge_bg)
@@ -1519,14 +1637,24 @@ fn format_status_summary(state: &AppState) -> String {
         PaneLoadState::Ready => {
             let count = pane.item_count();
             let noun = if count == 1 { "item" } else { "items" };
-            match pane.selected_entry() {
-                Some(entry) if entry.kind == EntryKind::File => {
-                    format!("{count} {noun} • 1 selected ({})", entry.size_label)
+            let (selected_count, total_file_bytes, selected_file_count) = pane.selected_summary();
+            if selected_count >= 2 {
+                if selected_file_count > 0 {
+                    let size_label = fs::format_size(EntryKind::File, Some(total_file_bytes));
+                    format!("{count} {noun} • {selected_count} selected ({size_label})")
+                } else {
+                    format!("{count} {noun} • {selected_count} selected")
                 }
-                Some(entry) if entry.kind != EntryKind::Parent => {
-                    format!("{count} {noun} • 1 selected ({})", entry.name)
+            } else {
+                match pane.selected_entry() {
+                    Some(entry) if entry.kind == EntryKind::File => {
+                        format!("{count} {noun} • 1 selected ({})", entry.size_label)
+                    }
+                    Some(entry) if entry.kind != EntryKind::Parent => {
+                        format!("{count} {noun} • 1 selected ({})", entry.name)
+                    }
+                    _ => format!("{count} {noun}"),
                 }
-                _ => format!("{count} {noun}"),
             }
         }
     }
@@ -1858,7 +1986,6 @@ mod tests {
     #[test]
     fn conflict_banner_renders_actions_hides_self_overwrite_and_handles_cancel_click() {
         use crate::ops::{ConflictInfo, TransferKind};
-        use std::collections::VecDeque;
 
         assert!(STATUS_SHORTCUT_HINTS.contains("[Tab] Switch Pane"));
         assert!(STATUS_SHORTCUT_HINTS.contains("[Space] Quick Look"));
@@ -1868,16 +1995,13 @@ mod tests {
 
         // 1. Distinct destination conflict renders Keep Both, Overwrite, and Cancel.
         let mut state = sample_state();
-        state.pending_conflict = Some(ConflictPrompt {
-            info: ConflictInfo {
-                kind: TransferKind::Copy,
-                src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
-                dst_dir: PathBuf::from("/Users/sim/Documents"),
-                target_name: "main.rs".to_owned(),
-                allow_overwrite: true,
-            },
-            remaining: VecDeque::new(),
-        });
+        state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
+            kind: TransferKind::Copy,
+            src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
+            dst_dir: PathBuf::from("/Users/sim/Documents"),
+            target_name: "main.rs".to_owned(),
+            allow_overwrite: true,
+        }));
         let mut rt = runtime(state);
         assert!(rt.find("conflict-banner").is_some());
         assert!(rt.find("conflict-keep-both").is_some());
@@ -1896,16 +2020,13 @@ mod tests {
 
         // 2. Same-dir copy hides Overwrite button to prevent destructive self-overwrite.
         let mut same_state = sample_state();
-        same_state.pending_conflict = Some(ConflictPrompt {
-            info: ConflictInfo {
-                kind: TransferKind::Copy,
-                src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
-                dst_dir: PathBuf::from("/Users/sim/Projects/zeropane"),
-                target_name: "main.rs".to_owned(),
-                allow_overwrite: false,
-            },
-            remaining: VecDeque::new(),
-        });
+        same_state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
+            kind: TransferKind::Copy,
+            src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
+            dst_dir: PathBuf::from("/Users/sim/Projects/zeropane"),
+            target_name: "main.rs".to_owned(),
+            allow_overwrite: false,
+        }));
         let rt_same = runtime(same_state);
         assert!(rt_same.find("conflict-banner").is_some());
         assert!(rt_same.find("conflict-keep-both").is_some());
@@ -2276,5 +2397,137 @@ mod tests {
         assert!(rt.find("new-folder-bar").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_selection_modifier_clicks_status_summary_and_batch_conflict_banner() {
+        use crate::app::{BatchProgress, QueuedTransfer};
+        use crate::ops::{ConflictInfo, TransferItem, TransferKind};
+        use rune::PhysicalInput;
+        use std::collections::VecDeque;
+
+        let left_entries = vec![
+            DirEntry::parent_row(PathBuf::from("/Users/sim/Projects")),
+            DirEntry::from_parts(
+                "docs".to_owned(),
+                PathBuf::from("/Users/sim/Projects/zeropane/docs"),
+                EntryKind::Directory,
+                None,
+                "5m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "src".to_owned(),
+                PathBuf::from("/Users/sim/Projects/zeropane/src"),
+                EntryKind::Directory,
+                None,
+                "5m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "Cargo.toml".to_owned(),
+                PathBuf::from("/Users/sim/Projects/zeropane/Cargo.toml"),
+                EntryKind::File,
+                Some(1_024),
+                "2m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "README.md".to_owned(),
+                PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+                EntryKind::File,
+                Some(2_048),
+                "1m ago".to_owned(),
+            ),
+        ];
+        let right_entries = vec![
+            DirEntry::parent_row(PathBuf::from("/Users/sim")),
+            DirEntry::from_parts(
+                "notes.md".to_owned(),
+                PathBuf::from("/Users/sim/Documents/notes.md"),
+                EntryKind::File,
+                Some(512),
+                "1d ago".to_owned(),
+            ),
+        ];
+        let state = AppState::with_panes(
+            PaneState::with_entries(
+                PathBuf::from("/Users/sim/Projects/zeropane"),
+                left_entries,
+                1,
+            ),
+            PaneState::with_entries(PathBuf::from("/Users/sim/Documents"), right_entries, 1),
+            PaneSide::Left,
+            Some(PathBuf::from("/Users/sim")),
+        );
+        let mut rt = runtime(state);
+
+        // 1. Folders-only multi-selection via Shift+Click on row 2 ("src") omits file size suffix.
+        let (x2, y2) = rt.find("l-2").expect("left row 2");
+        rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+        rt.pointer_move(x2, y2);
+        rt.pointer_down(x2, y2);
+        rt.pointer_up(x2, y2);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+        rt.frame(0.0);
+        assert_eq!(rt.state.left.action_targets().len(), 2);
+        assert_eq!(format_status_summary(&rt.state), "4 items • 2 selected");
+
+        // 2. Cmd+Click on row 3 ("Cargo.toml") and row 4 ("README.md") sums regular file sizes.
+        for key in ["l-3", "l-4"] {
+            let (rx, ry) = rt.find(key).expect("left row");
+            rt.physical_input(PhysicalInput::Modifiers(Mods::CMD));
+            rt.pointer_move(rx, ry);
+            rt.pointer_down(rx, ry);
+            rt.pointer_up(rx, ry);
+            rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+            rt.frame(0.0);
+        }
+        assert_eq!(rt.state.left.action_targets().len(), 4);
+        assert_eq!(
+            format_status_summary(&rt.state),
+            "4 items • 4 selected (3.1 KB)"
+        );
+
+        // 3. Batch conflict banner renders Skip and Apply to All controls and handles clicks.
+        rt.update(|s, _| {
+            s.pending_conflict = Some(ConflictPrompt {
+                info: ConflictInfo {
+                    kind: TransferKind::Copy,
+                    src: PathBuf::from("/Users/sim/Projects/zeropane/Cargo.toml"),
+                    dst_dir: PathBuf::from("/Users/sim/Documents"),
+                    target_name: "Cargo.toml".to_owned(),
+                    allow_overwrite: true,
+                },
+                remaining: VecDeque::from([QueuedTransfer {
+                    kind: TransferKind::Copy,
+                    item: TransferItem {
+                        src: PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+                        dst_dir: PathBuf::from("/Users/sim/Documents"),
+                    },
+                }]),
+                progress: BatchProgress::batch(TransferKind::Copy, 2, Some(PaneSide::Left)),
+                apply_to_all_checked: false,
+            });
+        });
+        rt.frame(0.0);
+        assert!(rt.find("conflict-banner").is_some());
+        assert!(rt.find("conflict-apply-all").is_some());
+        assert!(rt.find("conflict-keep-both").is_some());
+        assert!(rt.find("conflict-overwrite").is_some());
+        assert!(rt.find("conflict-skip").is_some());
+        assert!(rt.find("conflict-cancel").is_some());
+
+        // Clicking Apply to All toggles the checked flag on ConflictPrompt.
+        rt.click("conflict-apply-all");
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .pending_conflict
+                .as_ref()
+                .is_some_and(|p| p.apply_to_all_checked)
+        );
+
+        // Clicking Skip skips the first item and advances to the remaining queued item.
+        rt.click("conflict-skip");
+        rt.frame(0.0);
+        assert!(rt.state.pending_conflict.is_none());
     }
 }

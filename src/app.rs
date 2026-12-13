@@ -84,11 +84,68 @@ pub struct QueuedTransfer {
     pub item: TransferItem,
 }
 
+/// Conflict resolution remembered when "Apply to All" is enabled during a batch transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchConflictAction {
+    KeepBoth,
+    Overwrite,
+    Skip,
+}
+
+/// Aggregated progress and conflict policy for a single or multi-item file transfer batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchProgress {
+    pub kind: TransferKind,
+    pub total: usize,
+    pub completed: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+    pub apply_all: Option<BatchConflictAction>,
+    pub source_pane: Option<PaneSide>,
+}
+
+impl BatchProgress {
+    /// Creates progress tracking for a single transfer item.
+    #[must_use]
+    pub const fn single(kind: TransferKind) -> Self {
+        Self {
+            kind,
+            total: 1,
+            completed: 0,
+            skipped: 0,
+            errors: Vec::new(),
+            apply_all: None,
+            source_pane: None,
+        }
+    }
+
+    /// Creates progress tracking for a batch of `total` transfer items.
+    #[must_use]
+    pub fn batch(kind: TransferKind, total: usize, source_pane: Option<PaneSide>) -> Self {
+        Self {
+            kind,
+            total: total.max(1),
+            completed: 0,
+            skipped: 0,
+            errors: Vec::new(),
+            apply_all: None,
+            source_pane,
+        }
+    }
+
+    /// Returns `true` when this transfer originated from a multi-item batch (`total > 1`).
+    #[must_use]
+    pub const fn is_batch(&self) -> bool {
+        self.total > 1
+    }
+}
+
 /// Tracks an in-flight background file operation so concurrent conflicting mutations are guarded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveOp {
     pub label: String,
     pub remaining: VecDeque<QueuedTransfer>,
+    pub progress: Option<BatchProgress>,
 }
 
 /// Active destination name-conflict prompt rendered in the inline confirmation banner.
@@ -96,6 +153,34 @@ pub struct ActiveOp {
 pub struct ConflictPrompt {
     pub info: ConflictInfo,
     pub remaining: VecDeque<QueuedTransfer>,
+    pub progress: BatchProgress,
+    pub apply_to_all_checked: bool,
+}
+
+impl ConflictPrompt {
+    /// Creates a single-item conflict prompt without batch controls.
+    #[must_use]
+    pub fn single(info: ConflictInfo) -> Self {
+        let kind = info.kind;
+        Self {
+            info,
+            remaining: VecDeque::new(),
+            progress: BatchProgress::single(kind),
+            apply_to_all_checked: false,
+        }
+    }
+
+    /// Returns `true` when this conflict occurred inside a multi-item batch transfer.
+    #[must_use]
+    pub const fn is_batch(&self) -> bool {
+        self.progress.is_batch()
+    }
+
+    /// Returns the number of items left in the batch including the currently conflicting entry.
+    #[must_use]
+    pub fn remaining_including_current(&self) -> usize {
+        self.remaining.len() + 1
+    }
 }
 
 /// Root state for the zeropane window.
@@ -789,6 +874,7 @@ impl AppState {
         if entry.kind == EntryKind::Parent {
             return false;
         }
+        self.pane_mut(side).clear_selection();
 
         self.sync_active_scroll(tx);
 
@@ -882,6 +968,7 @@ impl AppState {
         self.active_op = Some(ActiveOp {
             label,
             remaining: VecDeque::new(),
+            progress: None,
         });
 
         let Some(handle) = self.app_handle.clone() else {
@@ -997,6 +1084,7 @@ impl AppState {
         self.active_op = Some(ActiveOp {
             label,
             remaining: VecDeque::new(),
+            progress: None,
         });
 
         let Some(handle) = self.app_handle.clone() else {
@@ -1015,61 +1103,95 @@ impl AppState {
         true
     }
 
-    /// Initiates a cross-pane copy (`F5`) or move (`F6`) from the active pane to the opposite pane.
+    /// Initiates a cross-pane copy (`F5`) or move (`F6`) from the active pane to the opposite pane,
+    /// operating on all multi-selected entries (or the focused entry) in display order.
     pub fn trigger_cross_pane_transfer(&mut self, kind: TransferKind, tx: &mut Tx) {
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
         }
-        let Some(entry) = self.active_pane().selected_entry().cloned() else {
-            self.status_notice = Some("No item selected".to_owned());
-            return;
-        };
-        if entry.kind == EntryKind::Parent {
-            self.status_notice = Some(format!(
-                "Cannot {} parent directory (..)",
-                kind.infinitive()
-            ));
+        let targets = self.active_pane().action_targets();
+        if targets.is_empty() {
+            if self
+                .active_pane()
+                .selected_entry()
+                .is_some_and(|entry| entry.kind == EntryKind::Parent)
+            {
+                self.status_notice = Some(format!(
+                    "Cannot {} parent directory (..)",
+                    kind.infinitive()
+                ));
+            } else {
+                self.status_notice = Some("No item selected".to_owned());
+            }
             return;
         }
         let dst_dir = self.pane(self.active.opposite()).cwd.clone();
-        let queue = VecDeque::from([QueuedTransfer {
-            kind,
-            item: TransferItem {
-                src: entry.path,
-                dst_dir,
-            },
-        }]);
-        self.start_transfer_queue(queue, tx);
+        let queue: VecDeque<QueuedTransfer> = targets
+            .into_iter()
+            .map(|entry| QueuedTransfer {
+                kind,
+                item: TransferItem {
+                    src: entry.path,
+                    dst_dir: dst_dir.clone(),
+                },
+            })
+            .collect();
+        self.start_transfer_queue(queue, Some(self.active), tx);
     }
 
-    /// Immediately moves the active pane's selected entry to the macOS Trash (`F8` / `⌘⌫`).
+    /// Immediately moves the active pane's selected entry (or all multi-selected entries) to the
+    /// macOS Trash (`F8` / `⌘⌫`).
     pub fn trigger_trash_selected(&mut self) {
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
         }
-        let Some(entry) = self.active_pane().selected_entry().cloned() else {
-            return;
-        };
-        if entry.kind == EntryKind::Parent {
+        let targets = self.active_pane().action_targets();
+        if targets.is_empty() {
             return;
         }
 
-        let label = format!("Moving \"{}\" to Trash…", entry.name);
+        if targets.len() == 1 {
+            let entry = &targets[0];
+            let label = format!("Moving \"{}\" to Trash…", entry.name);
+            self.status_notice = Some(label.clone());
+            self.active_op = Some(ActiveOp {
+                label,
+                remaining: VecDeque::new(),
+                progress: None,
+            });
+
+            let Some(handle) = self.app_handle.clone() else {
+                return;
+            };
+
+            let path = entry.path.clone();
+            let _ = rune::task::spawn("zeropane trash", move || {
+                let outcome = ops::trash_entry(&path);
+                handle.update_if(move |state, tx| {
+                    state.finish_op_outcome(outcome, tx);
+                    true
+                });
+            });
+            return;
+        }
+
+        let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
+        let label = format!("Moving {} items to Trash…", paths.len());
         self.status_notice = Some(label.clone());
         self.active_op = Some(ActiveOp {
             label,
             remaining: VecDeque::new(),
+            progress: None,
         });
 
         let Some(handle) = self.app_handle.clone() else {
             return;
         };
 
-        let path = entry.path;
-        let _ = rune::task::spawn("zeropane trash", move || {
-            let outcome = ops::trash_entry(&path);
+        let _ = rune::task::spawn("zeropane trash batch", move || {
+            let outcome = ops::trash_entries(&paths);
             handle.update_if(move |state, tx| {
                 state.finish_op_outcome(outcome, tx);
                 true
@@ -1077,20 +1199,43 @@ impl AppState {
         });
     }
 
-    /// Copies the active pane's selected entry as a macOS file URL to the system clipboard (`⌘C`).
+    /// Copies the active pane's selected entry (or all multi-selected entries) as macOS file URLs
+    /// to the system clipboard (`⌘C`).
     pub fn copy_selected_to_clipboard(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
-        let Some(entry) = self.active_pane().selected_entry().cloned() else {
-            self.status_notice = Some("No item selected".to_owned());
-            return;
-        };
-        if entry.kind == EntryKind::Parent {
-            self.status_notice = Some("Cannot copy parent directory (..)".to_owned());
+        let targets = self.active_pane().action_targets();
+        if targets.is_empty() {
+            if self
+                .active_pane()
+                .selected_entry()
+                .is_some_and(|entry| entry.kind == EntryKind::Parent)
+            {
+                self.status_notice = Some("Cannot copy parent directory (..)".to_owned());
+            } else {
+                self.status_notice = Some("No item selected".to_owned());
+            }
             return;
         }
-        let content = ClipboardContent::new(entry.name.clone()).with_files([entry.path]);
+
+        if targets.len() == 1 {
+            let entry = &targets[0];
+            let content =
+                ClipboardContent::new(entry.name.clone()).with_files([entry.path.clone()]);
+            tx.copy_rich(content);
+            self.status_notice = Some(format!("Copied \"{}\" to clipboard", entry.name));
+            return;
+        }
+
+        let label = targets
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
+        let count = paths.len();
+        let content = ClipboardContent::new(label).with_files(paths);
         tx.copy_rich(content);
-        self.status_notice = Some(format!("Copied \"{}\" to clipboard", entry.name));
+        self.status_notice = Some(format!("Copied {count} items to clipboard"));
     }
 
     /// Reads file URLs from the macOS clipboard asynchronously and copies (`⌘V`) or moves (`⌥⌘V`)
@@ -1128,7 +1273,7 @@ impl AppState {
                 },
             })
             .collect();
-        self.start_transfer_queue(queue, tx);
+        self.start_transfer_queue(queue, None, tx);
     }
 
     /// Resolves the active inline destination conflict prompt (`KeepBoth` or `Overwrite`).
@@ -1140,6 +1285,13 @@ impl AppState {
             self.pending_conflict = Some(prompt);
             return;
         }
+        let mut progress = prompt.progress;
+        if prompt.apply_to_all_checked && progress.is_batch() {
+            progress.apply_all = Some(match resolution {
+                ConflictResolution::KeepBoth => BatchConflictAction::KeepBoth,
+                ConflictResolution::Overwrite => BatchConflictAction::Overwrite,
+            });
+        }
         let step = QueuedTransfer {
             kind: prompt.info.kind,
             item: TransferItem {
@@ -1147,32 +1299,116 @@ impl AppState {
                 dst_dir: prompt.info.dst_dir,
             },
         };
-        self.run_transfer_step(step, Some(resolution), prompt.remaining, tx);
+        self.run_transfer_step(step, Some(resolution), prompt.remaining, progress, tx);
     }
 
-    /// Dismisses the active conflict banner without mutating the filesystem.
+    /// Skips the conflicting entry in a batch transfer and continues remaining queued items (`S`).
+    pub fn skip_conflict(&mut self, tx: &mut Tx) {
+        let Some(prompt) = self.pending_conflict.take() else {
+            return;
+        };
+        let mut progress = prompt.progress;
+        if prompt.apply_to_all_checked && progress.is_batch() {
+            progress.apply_all = Some(BatchConflictAction::Skip);
+        }
+        progress.skipped += 1;
+        self.advance_or_finish_batch(prompt.remaining, progress, None, tx);
+    }
+
+    /// Toggles the "Apply to All" option on an active batch conflict prompt (`A`).
+    pub fn toggle_conflict_apply_all(&mut self) {
+        if let Some(prompt) = self.pending_conflict.as_mut()
+            && prompt.is_batch()
+            && !prompt.remaining.is_empty()
+        {
+            prompt.apply_to_all_checked = !prompt.apply_to_all_checked;
+        }
+    }
+
+    /// Dismisses the active conflict banner without mutating remaining queued items.
     pub fn cancel_conflict(&mut self) {
-        if self.pending_conflict.take().is_some() {
-            self.status_notice = Some("Operation cancelled".to_owned());
+        if let Some(prompt) = self.pending_conflict.take() {
+            if prompt.progress.completed > 0 {
+                let verb = prompt.progress.kind.past_tense().to_lowercase();
+                let count = prompt.progress.completed;
+                let noun = if count == 1 { "item" } else { "items" };
+                self.status_notice = Some(format!(
+                    "Operation cancelled ({count} {noun} {verb} before cancelling)"
+                ));
+            } else {
+                self.status_notice = Some("Operation cancelled".to_owned());
+            }
         }
     }
 
     /// Applies the outcome of a finished background file operation, refreshes affected panes,
     /// and drains any remaining queued transfers.
     pub fn finish_op_outcome(&mut self, outcome: OpOutcome, tx: &mut Tx) {
-        let mut remaining = self
-            .active_op
-            .take()
-            .map(|op| op.remaining)
-            .unwrap_or_default();
+        let (remaining, progress) = match self.active_op.take() {
+            Some(op) => (op.remaining, op.progress),
+            None => (VecDeque::new(), None),
+        };
 
         match outcome {
             OpOutcome::Conflict(info) => {
+                let mut progress = progress.unwrap_or_else(|| BatchProgress::single(info.kind));
+                match progress.apply_all {
+                    Some(BatchConflictAction::Skip) => {
+                        progress.skipped += 1;
+                        self.advance_or_finish_batch(remaining, progress, None, tx);
+                        return;
+                    }
+                    Some(BatchConflictAction::KeepBoth) => {
+                        let step = QueuedTransfer {
+                            kind: info.kind,
+                            item: TransferItem {
+                                src: info.src,
+                                dst_dir: info.dst_dir,
+                            },
+                        };
+                        self.run_transfer_step(
+                            step,
+                            Some(ConflictResolution::KeepBoth),
+                            remaining,
+                            progress,
+                            tx,
+                        );
+                        return;
+                    }
+                    Some(BatchConflictAction::Overwrite) if info.allow_overwrite => {
+                        let step = QueuedTransfer {
+                            kind: info.kind,
+                            item: TransferItem {
+                                src: info.src,
+                                dst_dir: info.dst_dir,
+                            },
+                        };
+                        self.run_transfer_step(
+                            step,
+                            Some(ConflictResolution::Overwrite),
+                            remaining,
+                            progress,
+                            tx,
+                        );
+                        return;
+                    }
+                    Some(BatchConflictAction::Overwrite) => {
+                        // Never allow "Apply to All" Overwrite to self-overwrite a same-dir copy.
+                        progress.apply_all = None;
+                    }
+                    None => {}
+                }
+
                 self.clear_type_ahead();
                 self.cancel_path_jump(tx);
                 self.cancel_rename(tx);
                 self.cancel_new_folder(tx);
-                self.pending_conflict = Some(ConflictPrompt { info, remaining });
+                self.pending_conflict = Some(ConflictPrompt {
+                    info,
+                    remaining,
+                    progress,
+                    apply_to_all_checked: false,
+                });
                 self.status_notice = None;
             }
             OpOutcome::Transferred { kind, src, dst } => {
@@ -1181,19 +1417,25 @@ impl AppState {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| dst.display().to_string());
                 self.refresh_panes_after_transfer(kind, &src, &dst, tx);
-                if let Some(next) = remaining.pop_front() {
-                    self.run_transfer_step(next, None, remaining, tx);
-                } else {
-                    self.status_notice = Some(format!("{} \"{dst_name}\"", kind.past_tense()));
-                }
+                let mut progress = progress.unwrap_or_else(|| BatchProgress::single(kind));
+                progress.completed += 1;
+                self.advance_or_finish_batch(remaining, progress, Some(dst_name), tx);
             }
             OpOutcome::Trashed { path } => {
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
+                self.active_pane_mut().clear_selection();
                 self.refresh_panes_after_removal(&path, tx);
                 self.status_notice = Some(format!("Moved \"{name}\" to Trash"));
+            }
+            OpOutcome::TrashedBatch { trashed, errors } => {
+                self.active_pane_mut().clear_selection();
+                if !trashed.is_empty() {
+                    self.refresh_panes_after_batch_removal(&trashed, tx);
+                }
+                self.status_notice = Some(format_trash_batch_summary(&trashed, &errors));
             }
             OpOutcome::Renamed { old_path, new_path } => {
                 let new_name = new_path
@@ -1218,14 +1460,24 @@ impl AppState {
                 }
             }
             OpOutcome::NoOp(msg) => {
-                if let Some(next) = remaining.pop_front() {
-                    self.run_transfer_step(next, None, remaining, tx);
+                if let Some(mut progress) = progress
+                    && progress.is_batch()
+                {
+                    progress.skipped += 1;
+                    self.advance_or_finish_batch(remaining, progress, None, tx);
                 } else {
                     self.status_notice = Some(msg);
                 }
             }
             OpOutcome::Error(msg) => {
-                self.status_notice = Some(msg);
+                if let Some(mut progress) = progress
+                    && progress.is_batch()
+                {
+                    progress.errors.push(msg);
+                    self.advance_or_finish_batch(remaining, progress, None, tx);
+                } else {
+                    self.status_notice = Some(msg);
+                }
             }
         }
     }
@@ -1238,11 +1490,38 @@ impl AppState {
         self.pending_conflict.is_none()
     }
 
-    fn start_transfer_queue(&mut self, mut queue: VecDeque<QueuedTransfer>, tx: &mut Tx) {
+    fn start_transfer_queue(
+        &mut self,
+        mut queue: VecDeque<QueuedTransfer>,
+        source_pane: Option<PaneSide>,
+        tx: &mut Tx,
+    ) {
+        let total = queue.len();
         let Some(first) = queue.pop_front() else {
             return;
         };
-        self.run_transfer_step(first, None, queue, tx);
+        let progress = BatchProgress::batch(first.kind, total, source_pane);
+        self.run_transfer_step(first, None, queue, progress, tx);
+    }
+
+    fn advance_or_finish_batch(
+        &mut self,
+        mut remaining: VecDeque<QueuedTransfer>,
+        progress: BatchProgress,
+        last_dst_name: Option<String>,
+        tx: &mut Tx,
+    ) {
+        if let Some(next) = remaining.pop_front() {
+            self.run_transfer_step(next, None, remaining, progress, tx);
+            return;
+        }
+        if let Some(source_side) = progress.source_pane {
+            self.pane_mut(source_side).clear_selection();
+        }
+        self.status_notice = Some(format_batch_transfer_summary(
+            &progress,
+            last_dst_name.as_deref(),
+        ));
     }
 
     fn run_transfer_step(
@@ -1250,6 +1529,7 @@ impl AppState {
         step: QueuedTransfer,
         resolution: Option<ConflictResolution>,
         remaining: VecDeque<QueuedTransfer>,
+        progress: BatchProgress,
         tx: &mut Tx,
     ) {
         let name = step
@@ -1258,9 +1538,23 @@ impl AppState {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| step.item.src.display().to_string());
-        let label = format!("{} \"{name}\"…", step.kind.progressive());
+        let label = if progress.is_batch() {
+            let current = (progress.completed + progress.skipped + progress.errors.len() + 1)
+                .min(progress.total);
+            format!(
+                "{} {current}/{} \"{name}\"…",
+                step.kind.progressive(),
+                progress.total
+            )
+        } else {
+            format!("{} \"{name}\"…", step.kind.progressive())
+        };
         self.status_notice = Some(label.clone());
-        self.active_op = Some(ActiveOp { label, remaining });
+        self.active_op = Some(ActiveOp {
+            label,
+            remaining,
+            progress: Some(progress),
+        });
 
         let kind = step.kind;
         let src = step.item.src;
@@ -1318,6 +1612,21 @@ impl AppState {
             let in_parent = removed_parent.is_some_and(|dir| same_directory(&cwd, dir));
             let inside_removed = path_is_same_or_descendant(&cwd, removed_path);
             if in_parent || inside_removed {
+                self.refresh_pane(side, None, tx);
+            }
+        }
+    }
+
+    fn refresh_panes_after_batch_removal(&mut self, removed_paths: &[PathBuf], tx: &mut Tx) {
+        for side in [PaneSide::Left, PaneSide::Right] {
+            let cwd = self.pane(side).cwd.clone();
+            let affected = removed_paths.iter().any(|removed_path| {
+                let in_parent = removed_path
+                    .parent()
+                    .is_some_and(|dir| same_directory(&cwd, dir));
+                in_parent || path_is_same_or_descendant(&cwd, removed_path)
+            });
+            if affected {
                 self.refresh_pane(side, None, tx);
             }
         }
@@ -1415,6 +1724,81 @@ impl AppState {
         }
     }
 
+    /// Handles a `⌘+Click` on a row: activates `side`, toggles `index` in multi-selection without
+    /// triggering double-click activation, and updates Quick Look to the focused cursor entry.
+    pub fn cmd_click_row(&mut self, side: PaneSide, index: usize, tx: &mut Tx) {
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.set_active_pane(side);
+        self.status_notice = None;
+        self.last_click = None;
+
+        if self.pane_mut(side).toggle_selection_at(index) {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() && side == self.active {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+    }
+
+    /// Handles a `⇧+Click` on a row: activates `side`, selects a contiguous range from the pane's
+    /// anchor to `index` inclusively (excluding `..`), and updates Quick Look to the cursor entry.
+    pub fn shift_click_row(&mut self, side: PaneSide, index: usize, tx: &mut Tx) {
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.set_active_pane(side);
+        self.status_notice = None;
+        self.last_click = None;
+
+        if self.pane_mut(side).select_range_to(index) {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() && side == self.active {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+    }
+
+    /// Extends or contracts contiguous multi-selection upward by one row (`⇧↑`).
+    pub fn extend_selection_up(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        self.status_notice = None;
+        if self.active_pane_mut().extend_selection_up() {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+    }
+
+    /// Extends or contracts contiguous multi-selection downward by one row (`⇧↓`).
+    pub fn extend_selection_down(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        self.status_notice = None;
+        if self.active_pane_mut().extend_selection_down() {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+    }
+
+    /// Selects all visible non-parent entries in the active pane (`⌘A`).
+    pub fn select_all_active(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        self.status_notice = None;
+        let prev_selected = self.active_pane().selected;
+        if self.active_pane_mut().select_all() && self.active_pane().selected != prev_selected {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+    }
+
     /// Scrolls the active pane's viewport if keyboard navigation moved selection off-screen.
     pub fn sync_active_scroll(&mut self, tx: &mut Tx) {
         let side = self.active;
@@ -1493,6 +1877,7 @@ impl AppState {
         }
 
         let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let shift_only = ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
         let type_ahead_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
         let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
         let cmd_shift_only = ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt;
@@ -1503,6 +1888,8 @@ impl AppState {
         // while keeping standard macOS Command window/app shortcuts passing through.
         if let Some(conflict) = self.pending_conflict.as_ref() {
             let allow_overwrite = conflict.info.allow_overwrite;
+            let is_batch = conflict.is_batch();
+            let has_remaining = !conflict.remaining.is_empty();
             if ev.mods.cmd {
                 return false;
             }
@@ -1520,6 +1907,16 @@ impl AppState {
                     if allow_overwrite {
                         self.resolve_conflict(ConflictResolution::Overwrite, tx);
                     }
+                    true
+                }
+                Key::Text(s) if no_mods && is_batch && s.eq_ignore_ascii_case("s") => {
+                    self.skip_conflict(tx);
+                    true
+                }
+                Key::Text(s)
+                    if no_mods && is_batch && has_remaining && s.eq_ignore_ascii_case("a") =>
+                {
+                    self.toggle_conflict_apply_all();
                     true
                 }
                 Key::Escape if no_mods => {
@@ -1570,6 +1967,10 @@ impl AppState {
             self.open_path_jump(tx);
             return true;
         }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'a') {
+            self.select_all_active(tx);
+            return true;
+        }
 
         match &ev.key {
             Key::Function(2) if no_mods => {
@@ -1613,6 +2014,9 @@ impl AppState {
                 if self.preview.is_some() {
                     self.close_preview(tx);
                     true
+                } else if self.active_pane_mut().clear_selection() {
+                    self.status_notice = None;
+                    true
                 } else {
                     had_type_ahead
                 }
@@ -1624,6 +2028,14 @@ impl AppState {
             Key::Up if cmd_only => {
                 self.clear_type_ahead();
                 self.navigate_parent(self.active);
+                true
+            }
+            Key::Up if shift_only => {
+                self.extend_selection_up(tx);
+                true
+            }
+            Key::Down if shift_only => {
+                self.extend_selection_down(tx);
                 true
             }
             Key::Up if no_mods => {
@@ -1707,6 +2119,108 @@ impl AppState {
     #[must_use]
     pub fn display_path(&self, side: PaneSide) -> String {
         fs::abbreviate_home(&self.pane(side).cwd, self.home_dir.as_deref())
+    }
+}
+
+fn format_batch_transfer_summary(progress: &BatchProgress, last_dst_name: Option<&str>) -> String {
+    if !progress.is_batch() {
+        if progress.completed > 0 {
+            let name = last_dst_name.unwrap_or_default();
+            return format!("{} \"{name}\"", progress.kind.past_tense());
+        }
+        if progress.skipped > 0 {
+            return "Skipped 1 item".to_owned();
+        }
+        if let Some(err) = progress.errors.first() {
+            return err.clone();
+        }
+        return "Operation completed".to_owned();
+    }
+
+    let noun = |n: usize| if n == 1 { "item" } else { "items" };
+    let mut details = Vec::new();
+    if progress.skipped > 0 {
+        details.push(format!("{} skipped", progress.skipped));
+    }
+    if !progress.errors.is_empty() {
+        details.push(format!(
+            "{} failed: {}",
+            progress.errors.len(),
+            progress.errors[0]
+        ));
+    }
+
+    if progress.completed > 0 {
+        let base = format!(
+            "{} {} {}",
+            progress.kind.past_tense(),
+            progress.completed,
+            noun(progress.completed)
+        );
+        if details.is_empty() {
+            base
+        } else {
+            format!("{base} ({})", details.join(", "))
+        }
+    } else if progress.skipped > 0 {
+        let base = format!("Skipped {} {}", progress.skipped, noun(progress.skipped));
+        if progress.errors.is_empty() {
+            base
+        } else {
+            format!(
+                "{base} ({} failed: {})",
+                progress.errors.len(),
+                progress.errors[0]
+            )
+        }
+    } else if progress.errors.len() == 1 {
+        progress.errors[0].clone()
+    } else if !progress.errors.is_empty() {
+        format!(
+            "Failed to {} {} items ({})",
+            progress.kind.infinitive(),
+            progress.errors.len(),
+            progress.errors[0]
+        )
+    } else {
+        "Operation completed".to_owned()
+    }
+}
+
+fn format_trash_batch_summary(trashed: &[PathBuf], errors: &[String]) -> String {
+    let noun = |n: usize| if n == 1 { "item" } else { "items" };
+    if errors.is_empty() {
+        return match trashed.len() {
+            0 => "No items moved to Trash".to_owned(),
+            1 => {
+                let name = trashed[0]
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| trashed[0].display().to_string());
+                format!("Moved \"{name}\" to Trash")
+            }
+            n => format!("Moved {n} items to Trash"),
+        };
+    }
+
+    if !trashed.is_empty() {
+        let n = trashed.len();
+        return format!(
+            "Moved {n} {} to Trash ({} failed: {})",
+            noun(n),
+            errors.len(),
+            errors[0]
+        );
+    }
+
+    if errors.len() == 1 {
+        errors[0].clone()
+    } else {
+        format!(
+            "Failed to move {} items to Trash ({})",
+            errors.len(),
+            errors[0]
+        )
     }
 }
 
@@ -3219,6 +3733,333 @@ mod tests {
             SortSpec::new(SortColumn::Modified, SortDirection::Descending)
         );
         assert_eq!(rt.state.right.sort, SortSpec::default());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_selection_keyboard_and_pointer_routing_and_text_input_cmd_a() {
+        let (root, left, right) = temp_workspace("multi-select-nav");
+        std::fs::write(left.join("a.txt"), b"alpha").expect("write a");
+        std::fs::write(left.join("b.txt"), b"beta").expect("write b");
+        std::fs::write(left.join("c.txt"), b"gamma").expect("write c");
+        std::fs::write(right.join("r1.txt"), b"r1").expect("write r1");
+        std::fs::write(right.join("r2.txt"), b"r2").expect("write r2");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        assert!(rt.state.left.select_by_prefix("a.txt"));
+
+        // Open Quick Look, then Shift+Down extends selection and updates Quick Look to focused row.
+        send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some("a.txt")
+        );
+
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        send_key(&mut rt, Key::Down, shift);
+        assert_eq!(
+            rt.state
+                .left
+                .action_targets()
+                .into_iter()
+                .map(|e| e.name)
+                .collect::<Vec<_>>(),
+            vec!["a.txt", "b.txt"]
+        );
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some("b.txt")
+        );
+
+        // First Escape closes Quick Look while preserving multi-selection; second clears selection.
+        send_key(&mut rt, Key::Escape, Mods::default());
+        assert!(rt.state.preview.is_none());
+        assert!(rt.state.left.has_multi_selection());
+        send_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.left.has_multi_selection());
+
+        // Cmd+A selects all visible non-parent entries.
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        send_key(&mut rt, Key::Command('a'), cmd);
+        assert_eq!(rt.state.left.action_targets().len(), 3);
+        assert!(!rt.state.left.is_row_selected(0));
+
+        // Cmd+Click on right pane activates right pane and preserves left pane's selection.
+        rt.update(|s, tx| s.cmd_click_row(PaneSide::Right, 1, tx));
+        assert_eq!(rt.state.active, PaneSide::Right);
+        assert_eq!(rt.state.left.action_targets().len(), 3);
+        rt.update(|s, tx| s.shift_click_row(PaneSide::Right, 2, tx));
+        assert_eq!(rt.state.right.action_targets().len(), 2);
+
+        // When a text input is focused, Cmd+A must NOT alter pane selection.
+        rt.update(|s, _| {
+            let _ = s.pane_mut(PaneSide::Right).clear_selection();
+        });
+        assert!(!rt.state.right.has_multi_selection());
+        let input_state = real_dir_state(&left, &right);
+        let spec = AppSpec::new("test-input", (900.0, 600.0), fixture_state, crate::ui::view);
+        let mut rt_input = App::new(spec)
+            .init(move || input_state)
+            .on_key_capture(AppState::on_key_capture)
+            .headless_runtime((900.0, 600.0), Env::new(true, 1.0));
+        rt_input.frame(0.0);
+        rt_input.update(|s, tx| s.open_path_jump(tx));
+        rt_input.frame(0.0);
+        // Move text caret to end first, then Cmd+A selects the input text without selecting pane rows.
+        send_key(&mut rt_input, Key::Right, Mods::default());
+        send_key(&mut rt_input, Key::Command('a'), cmd);
+        assert!(!rt_input.state.left.has_multi_selection());
+        assert_eq!(rt_input.state.path_jump_edit.anchor, 0);
+        assert_eq!(
+            rt_input.state.path_jump_edit.focus,
+            rt_input.state.path_jump_edit.text.len()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_copy_move_trash_and_clipboard_act_on_all_selected_entries() {
+        let (root, left, right) = temp_workspace("batch-ops");
+        std::fs::write(left.join("one.txt"), b"1").expect("write one");
+        std::fs::write(left.join("two.txt"), b"22").expect("write two");
+        std::fs::write(left.join("three.txt"), b"333").expect("write three");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+
+        // 1. Select all 3 files and press F5 -> copies all 3 in display order & clears selection.
+        send_key(&mut rt, Key::Command('a'), cmd);
+        assert_eq!(rt.state.left.action_targets().len(), 3);
+        send_key(&mut rt, Key::Function(5), Mods::default());
+        assert!(right.join("one.txt").is_file());
+        assert!(right.join("two.txt").is_file());
+        assert!(right.join("three.txt").is_file());
+        assert!(!rt.state.left.has_multi_selection());
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Copied 3 items"));
+
+        // 2. Cmd+C with 2 selected items writes both paths to clipboard and reports count.
+        assert!(rt.state.left.select_by_prefix("one.txt"));
+        send_key(
+            &mut rt,
+            Key::Down,
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        send_key(&mut rt, Key::Command('c'), cmd);
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Copied 2 items to clipboard")
+        );
+
+        // 3. Move 2 selected files to a fresh right directory via F6.
+        let move_dst = root.join("move-dst");
+        std::fs::create_dir(&move_dst).expect("create move dst");
+        rt.state.right.cwd = move_dst.clone();
+        send_key(&mut rt, Key::Function(6), Mods::default());
+        assert!(!left.join("one.txt").exists());
+        assert!(!left.join("three.txt").exists());
+        assert!(move_dst.join("one.txt").is_file());
+        assert!(move_dst.join("three.txt").is_file());
+        assert!(!rt.state.left.has_multi_selection());
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Moved 2 items"));
+
+        // 4. TrashedBatch outcome clears selection, refreshes once, and reports partial errors.
+        std::fs::remove_file(move_dst.join("one.txt")).expect("sim trash one");
+        std::fs::remove_file(move_dst.join("three.txt")).expect("sim trash three");
+        rt.state.active = PaneSide::Right;
+        rt.update(|s, tx| {
+            s.finish_op_outcome(
+                OpOutcome::TrashedBatch {
+                    trashed: vec![move_dst.join("one.txt"), move_dst.join("three.txt")],
+                    errors: Vec::new(),
+                },
+                tx,
+            );
+        });
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Moved 2 items to Trash")
+        );
+
+        rt.update(|s, tx| {
+            s.finish_op_outcome(
+                OpOutcome::TrashedBatch {
+                    trashed: vec![move_dst.join("one.txt")],
+                    errors: vec!["Cannot trash missing.txt: not found".to_owned()],
+                },
+                tx,
+            );
+        });
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Moved 1 item to Trash (1 failed: Cannot trash missing.txt: not found)")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_conflict_resolution_supports_skip_apply_to_all_cancel_and_same_dir_guard() {
+        let (root, left, right) = temp_workspace("batch-conflict");
+        std::fs::write(left.join("a.txt"), b"src-a").expect("write src a");
+        std::fs::write(left.join("b.txt"), b"src-b").expect("write src b");
+        std::fs::write(left.join("c.txt"), b"src-c").expect("write src c");
+        std::fs::write(right.join("a.txt"), b"dst-a").expect("write dst a");
+        std::fs::write(right.join("b.txt"), b"dst-b").expect("write dst b");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+
+        // 1. Copy all 3: a.txt conflicts -> press S (Skip) -> b.txt conflicts -> press A + K -> c.txt copies.
+        send_key(&mut rt, Key::Command('a'), cmd);
+        send_key(&mut rt, Key::Function(5), Mods::default());
+        assert_eq!(
+            rt.state.pending_conflict.as_ref().map(|p| (
+                p.info.target_name.as_str(),
+                p.is_batch(),
+                p.remaining.len()
+            )),
+            Some(("a.txt", true, 2))
+        );
+
+        send_key(&mut rt, Key::Text("s".to_owned()), Mods::default());
+        assert_eq!(
+            std::fs::read(right.join("a.txt")).expect("read dst a"),
+            b"dst-a"
+        );
+        assert_eq!(
+            rt.state
+                .pending_conflict
+                .as_ref()
+                .map(|p| (p.info.target_name.as_str(), p.remaining.len())),
+            Some(("b.txt", 1))
+        );
+
+        // Toggle Apply to All (A) then Keep Both (K).
+        send_key(&mut rt, Key::Text("a".to_owned()), Mods::default());
+        assert!(
+            rt.state
+                .pending_conflict
+                .as_ref()
+                .is_some_and(|p| p.apply_to_all_checked)
+        );
+        send_key(&mut rt, Key::Text("k".to_owned()), Mods::default());
+        assert!(rt.state.pending_conflict.is_none());
+        assert_eq!(
+            std::fs::read(right.join("b 2.txt")).expect("read kept b"),
+            b"src-b"
+        );
+        assert_eq!(
+            std::fs::read(right.join("c.txt")).expect("read copied c"),
+            b"src-c"
+        );
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Copied 2 items (1 skipped)")
+        );
+
+        // 2. Apply to All + Overwrite resolves both a.txt and b.txt without re-prompting.
+        assert!(rt.state.left.select_by_prefix("a.txt"));
+        send_key(
+            &mut rt,
+            Key::Down,
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        send_key(&mut rt, Key::Function(5), Mods::default());
+        assert_eq!(
+            rt.state
+                .pending_conflict
+                .as_ref()
+                .map(|p| p.info.target_name.as_str()),
+            Some("a.txt")
+        );
+        send_key(&mut rt, Key::Text("a".to_owned()), Mods::default());
+        send_key(&mut rt, Key::Text("o".to_owned()), Mods::default());
+        assert!(rt.state.pending_conflict.is_none());
+        assert_eq!(
+            std::fs::read(right.join("a.txt")).expect("read overwritten a"),
+            b"src-a"
+        );
+        assert_eq!(
+            std::fs::read(right.join("b.txt")).expect("read overwritten b"),
+            b"src-b"
+        );
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Copied 2 items"));
+
+        // 3. Cancel mid-batch discards remaining unstarted items cleanly while keeping completed ones.
+        let cancel_dst = root.join("cancel-dst");
+        std::fs::create_dir(&cancel_dst).expect("create cancel dst");
+        std::fs::write(cancel_dst.join("b.txt"), b"keep-existing-b").expect("write existing b");
+        rt.state.right.cwd = cancel_dst.clone();
+        send_key(&mut rt, Key::Command('a'), cmd);
+        send_key(&mut rt, Key::Function(5), Mods::default());
+        // a.txt copied, b.txt hit conflict, c.txt still queued.
+        assert!(cancel_dst.join("a.txt").is_file());
+        assert!(!cancel_dst.join("c.txt").exists());
+        assert_eq!(
+            rt.state
+                .pending_conflict
+                .as_ref()
+                .map(|p| p.info.target_name.as_str()),
+            Some("b.txt")
+        );
+        send_key(&mut rt, Key::Escape, Mods::default());
+        assert!(rt.state.pending_conflict.is_none());
+        assert_eq!(
+            std::fs::read(cancel_dst.join("b.txt")).expect("read untouched b"),
+            b"keep-existing-b"
+        );
+        assert!(!cancel_dst.join("c.txt").exists());
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Operation cancelled (1 item copied before cancelling)")
+        );
+
+        // 4. Safety guard: Apply to All Overwrite never self-overwrites a same-directory copy.
+        rt.update(|s, tx| {
+            let mut progress = BatchProgress::batch(TransferKind::Copy, 2, None);
+            progress.apply_all = Some(BatchConflictAction::Overwrite);
+            s.active_op = Some(ActiveOp {
+                label: "Copying…".to_owned(),
+                remaining: VecDeque::new(),
+                progress: Some(progress),
+            });
+            s.finish_op_outcome(
+                OpOutcome::Conflict(ConflictInfo {
+                    kind: TransferKind::Copy,
+                    src: left.join("a.txt"),
+                    dst_dir: left.clone(),
+                    target_name: "a.txt".to_owned(),
+                    allow_overwrite: false,
+                }),
+                tx,
+            );
+        });
+        assert!(
+            rt.state
+                .pending_conflict
+                .as_ref()
+                .is_some_and(|p| !p.info.allow_overwrite && p.progress.apply_all.is_none())
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

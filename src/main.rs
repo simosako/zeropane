@@ -16,9 +16,12 @@ use std::sync::Arc;
 use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MenuItem, Shortcut, TextEdit};
 use rune_highlights::Lang;
 
-use crate::app::{AppState, ConflictPrompt, NewFolderMeta, PathJumpMeta, RenameMeta};
+use crate::app::{
+    AppState, BatchProgress, ConflictPrompt, NewFolderMeta, PathJumpMeta, QueuedTransfer,
+    RenameMeta,
+};
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
-use crate::ops::{ConflictInfo, TransferKind};
+use crate::ops::{ConflictInfo, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState};
 
@@ -311,31 +314,25 @@ fn scene_preview_metadata(state: &mut AppState) {
 
 fn scene_conflict_banner(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
-    state.pending_conflict = Some(ConflictPrompt {
-        info: ConflictInfo {
-            kind: TransferKind::Copy,
-            src: PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
-            dst_dir: PathBuf::from("/Users/sim/Applications"),
-            target_name: "README.md".to_owned(),
-            allow_overwrite: true,
-        },
-        remaining: VecDeque::new(),
-    });
+    state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
+        kind: TransferKind::Copy,
+        src: PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+        dst_dir: PathBuf::from("/Users/sim/Applications"),
+        target_name: "README.md".to_owned(),
+        allow_overwrite: true,
+    }));
 }
 
 fn scene_conflict_same_dir(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     state.right = demo_left_pane();
-    state.pending_conflict = Some(ConflictPrompt {
-        info: ConflictInfo {
-            kind: TransferKind::Copy,
-            src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
-            dst_dir: PathBuf::from("/Users/sim/Projects/zeropane"),
-            target_name: "main.rs".to_owned(),
-            allow_overwrite: false,
-        },
-        remaining: VecDeque::new(),
-    });
+    state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
+        kind: TransferKind::Copy,
+        src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
+        dst_dir: PathBuf::from("/Users/sim/Projects/zeropane"),
+        target_name: "main.rs".to_owned(),
+        allow_overwrite: false,
+    }));
 }
 
 fn scene_path_jump(state: &mut AppState) {
@@ -395,6 +392,45 @@ fn scene_sorted_hidden(state: &mut AppState) {
         .set_sort(SortSpec::new(SortColumn::Name, SortDirection::Descending));
 }
 
+fn scene_multi_select(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let _ = state.left.select_index(3);
+    let _ = state.left.select_range_to(6);
+    let _ = state.right.select_index(2);
+    let _ = state.right.select_range_to(3);
+}
+
+fn scene_conflict_batch(state: &mut AppState) {
+    scene_multi_select(state);
+    state.pending_conflict = Some(ConflictPrompt {
+        info: ConflictInfo {
+            kind: TransferKind::Copy,
+            src: PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+            dst_dir: PathBuf::from("/Users/sim/Applications"),
+            target_name: "README.md".to_owned(),
+            allow_overwrite: true,
+        },
+        remaining: VecDeque::from([
+            QueuedTransfer {
+                kind: TransferKind::Copy,
+                item: TransferItem {
+                    src: PathBuf::from("/Users/sim/Projects/zeropane/Cargo.toml"),
+                    dst_dir: PathBuf::from("/Users/sim/Applications"),
+                },
+            },
+            QueuedTransfer {
+                kind: TransferKind::Copy,
+                item: TransferItem {
+                    src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
+                    dst_dir: PathBuf::from("/Users/sim/Applications"),
+                },
+            },
+        ]),
+        progress: BatchProgress::batch(TransferKind::Copy, 3, Some(PaneSide::Left)),
+        apply_to_all_checked: true,
+    });
+}
+
 fn fallback_state() -> AppState {
     AppState::new(fs::default_start_dir(), fs::home_dir(), None)
 }
@@ -434,6 +470,8 @@ fn main() {
             ("inline-rename", scene_inline_rename),
             ("new-folder", scene_new_folder),
             ("sorted-hidden", scene_sorted_hidden),
+            ("multi-select", scene_multi_select),
+            ("conflict-batch", scene_conflict_batch),
         ],
         ..AppSpec::new("zeropane", DEFAULT_WINDOW_SIZE, fallback_state, ui::view)
     };

@@ -86,7 +86,7 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 - **Hidden files toggle (`⇧⌘.`)**: Default to showing dotfiles and allow toggling visibility of dotfiles/hidden entries (while always keeping `..` when not at `/`) with a subtle clickable top-bar indicator when hidden and a macOS menu action.
 - **Per-pane column sorting**: Interactive `Name`, `Size`, and `Date Modified` column headers (plus `⌃⌘1` / `⌃⌘2` / `⌃⌘3` keyboard shortcuts) supporting ascending/descending order independently per pane (keeping folders grouped first and `..` pinned at the top), with live sort direction indicators.
 
-#### Change 10: `multi-selection-and-batch-ops` *(Priority 2 — Group B)*
+#### Change 10: `multi-selection-and-batch-ops` *(Priority 2 — Group B — Completed & Archived)*
 **Goal**: Unlock multi-file selection and safe batch operations across panes.
 - **Multi-selection model (per pane)**: Extend pane state to track an anchor and selected item set (excluding `..`) via `⇧↑`/`⇧↓` (range extend), `⌘+Click` (toggle individual), `⇧+Click` (range click), `⌘A` (select all), and `Esc` (clear selection). Single-item navigation resets to standard cursor selection.
 - **Selection feedback**: Distinct row highlight for all selected items plus status bar summary (e.g., item count and total size).
