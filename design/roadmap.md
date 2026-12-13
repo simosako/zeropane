@@ -60,7 +60,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 - Manual refresh: `⌘R` refreshes the active pane in place; `⇧⌘R` refreshes both panes simultaneously, preserving cursor proximity, scroll, and Quick Look synchronization.
 - Go to Folder (direct path input): `⇧⌘G` (and `⌘L`) focuses an inline path input field in the top bar prefilled with the active pane's path; supports absolute paths (`/Users/...`), tilde expansion (`~/...`), and relative paths; `Return` navigates (selecting the file if a file path is entered) and `Esc` cancels cleanly.
 
-### Change 6: `inline-file-rename`
+### Change 6: `inline-file-rename` *(Completed & Archived)*
 **Goal**: Safe inline renaming of files and folders directly in the active pane.
 - `F2` starts inline rename on the selected entry (excluding `..`), pre-selecting the base name before the file extension (matching Finder).
 - `Return` commits the rename off the UI thread with validation (rejecting empty names, `/`, and collisions) and refreshes matching panes and Quick Look; `Esc` cancels.

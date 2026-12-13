@@ -15,7 +15,7 @@ use std::sync::Arc;
 use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, TextEdit};
 use rune_highlights::Lang;
 
-use crate::app::{AppState, ConflictPrompt, PathJumpMeta};
+use crate::app::{AppState, ConflictPrompt, PathJumpMeta, RenameMeta};
 use crate::fs::{DirEntry, EntryKind};
 use crate::ops::{ConflictInfo, TransferKind};
 use crate::pane::{PaneSide, PaneState};
@@ -161,6 +161,8 @@ fn apply_demo_scene(state: &mut AppState, active: PaneSide) {
     state.pending_conflict = None;
     state.path_jump = None;
     state.path_jump_edit = TextEdit::default();
+    state.rename = None;
+    state.rename_edit = TextEdit::default();
 }
 
 fn scene_default(state: &mut AppState) {
@@ -333,6 +335,26 @@ fn scene_path_jump(state: &mut AppState) {
     });
 }
 
+fn scene_inline_rename(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let index = state.left.selected;
+    if let Some(entry) = state.left.selected_entry().cloned() {
+        let selection_end = ops::rename_selection_end(&entry.name, entry.kind);
+        let mut edit = TextEdit::new(entry.name.clone());
+        edit.anchor = 0;
+        edit.focus = selection_end;
+        edit.focused = true;
+        state.rename_edit = edit;
+        state.rename = Some(RenameMeta {
+            side: PaneSide::Left,
+            index,
+            src_path: entry.path,
+            original_name: entry.name,
+            error: None,
+        });
+    }
+}
+
 fn fallback_state() -> AppState {
     AppState::new(fs::default_start_dir(), fs::home_dir(), None)
 }
@@ -354,6 +376,7 @@ fn main() {
             ("conflict-banner", scene_conflict_banner),
             ("conflict-same-dir", scene_conflict_same_dir),
             ("path-jump", scene_path_jump),
+            ("inline-rename", scene_inline_rename),
         ],
         ..AppSpec::new("zeropane", DEFAULT_WINDOW_SIZE, fallback_state, ui::view)
     };

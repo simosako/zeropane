@@ -1,13 +1,15 @@
 //! Non-blocking macOS file operations: recursive copy, cross-volume move, staged overwrite,
 //! unique sibling naming, and native `NSFileManager` Trash deletion.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::fs as zp_fs;
+use crate::fs::{self as zp_fs, EntryKind};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -98,6 +100,11 @@ pub enum OpOutcome {
     },
     /// Entry was moved to the macOS Trash cleanly.
     Trashed { path: PathBuf },
+    /// Entry was renamed cleanly from `old_path` to `new_path`.
+    Renamed {
+        old_path: PathBuf,
+        new_path: PathBuf,
+    },
     /// Operation was a safe no-op with a concise user-facing message.
     NoOp(String),
     /// Destination conflict detected (or appeared concurrently before write).
@@ -220,6 +227,116 @@ pub fn split_name_for_duplicate(name: &str, is_dir: bool) -> (&str, &str) {
         return (&name[..dot_idx], &name[dot_idx..]);
     }
     (name, "")
+}
+
+/// Computes the byte offset where Finder-style initial rename selection should end.
+///
+/// Selects the base name before the extension for regular files and `.app` bundles, and selects
+/// the full name for regular directories and extensionless dotfiles (such as `.gitignore`).
+#[must_use]
+pub fn rename_selection_end(name: &str, kind: EntryKind) -> usize {
+    match kind {
+        EntryKind::Parent | EntryKind::Directory => name.len(),
+        EntryKind::AppBundle => {
+            if zp_fs::is_app_bundle_name(name) {
+                name.len() - 4
+            } else {
+                name.len()
+            }
+        }
+        EntryKind::File => {
+            if let Some(dot_idx) = name.rfind('.')
+                && dot_idx > 0
+                && dot_idx + 1 < name.len()
+            {
+                dot_idx
+            } else {
+                name.len()
+            }
+        }
+    }
+}
+
+/// Validates a candidate filename for inline renaming, returning the trimmed name on success.
+pub fn validate_rename_name(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Name cannot be empty".to_owned());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(format!("Invalid name \"{trimmed}\""));
+    }
+    if trimmed.contains('/') || trimmed.contains('\0') {
+        return Err("Name cannot contain '/' or NUL".to_owned());
+    }
+    Ok(trimmed)
+}
+
+/// Returns `true` when renaming `src` to `new_name` in its parent directory would collide with a
+/// distinct existing entry.
+///
+/// Compares `(dev, ino)` so macOS APFS case-only renames (e.g., `readme.md` to `README.md`) refer
+/// to the same inode and are allowed without a false collision.
+#[must_use]
+pub fn rename_would_collide(src: &Path, new_name: &str) -> bool {
+    let Ok(src_meta) = fs::symlink_metadata(src) else {
+        return false;
+    };
+    let Some(parent) = src.parent() else {
+        return false;
+    };
+    let dst = parent.join(new_name);
+    let Ok(dst_meta) = fs::symlink_metadata(&dst) else {
+        return false;
+    };
+    (src_meta.dev(), src_meta.ino()) != (dst_meta.dev(), dst_meta.ino())
+}
+
+/// Executes an in-place rename of `src` to `new_name` within the same parent directory.
+#[must_use]
+pub fn execute_rename(src: &Path, new_name: &str) -> OpOutcome {
+    let trimmed = match validate_rename_name(new_name) {
+        Ok(name) => name,
+        Err(msg) => return OpOutcome::Error(msg),
+    };
+
+    let src_meta = match fs::symlink_metadata(src) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return OpOutcome::Error(format!(
+                "Cannot rename {}: {}",
+                entry_display_name(src),
+                concise_io_error(&err)
+            ));
+        }
+    };
+
+    let (Some(parent), Some(current_name)) = (src.parent(), src.file_name()) else {
+        return OpOutcome::Error("Cannot rename filesystem root".to_owned());
+    };
+
+    if current_name == OsStr::new(trimmed) {
+        return OpOutcome::NoOp("Name unchanged".to_owned());
+    }
+
+    let dst = parent.join(trimmed);
+    if let Ok(dst_meta) = fs::symlink_metadata(&dst)
+        && (src_meta.dev(), src_meta.ino()) != (dst_meta.dev(), dst_meta.ino())
+    {
+        return OpOutcome::Error(format!("\"{trimmed}\" already exists"));
+    }
+
+    match fs::rename(src, &dst) {
+        Ok(()) => OpOutcome::Renamed {
+            old_path: src.to_path_buf(),
+            new_path: dst,
+        },
+        Err(err) => OpOutcome::Error(format!(
+            "Could not rename {}: {}",
+            entry_display_name(src),
+            concise_io_error(&err)
+        )),
+    }
 }
 
 /// Executes a copy or move transfer off the UI thread, honoring optional conflict resolution.
@@ -730,5 +847,80 @@ mod tests {
         let missing = Path::new("/nonexistent/zeropane-trash-missing-item");
         let outcome = trash_entry(missing);
         assert!(matches!(outcome, OpOutcome::Error(msg) if msg.contains("not found")));
+    }
+
+    #[test]
+    fn rename_selection_end_matches_finder_rules() {
+        assert_eq!(rename_selection_end("README.md", EntryKind::File), 6);
+        assert_eq!(rename_selection_end("archive.tar.gz", EntryKind::File), 11);
+        assert_eq!(rename_selection_end(".gitignore", EntryKind::File), 10);
+        assert_eq!(rename_selection_end(".env.local", EntryKind::File), 4);
+        assert_eq!(rename_selection_end("Makefile", EntryKind::File), 8);
+        assert_eq!(rename_selection_end("Notes.app", EntryKind::AppBundle), 5);
+        assert_eq!(rename_selection_end("v1.2.3", EntryKind::Directory), 6);
+        assert_eq!(rename_selection_end("src", EntryKind::Directory), 3);
+    }
+
+    #[test]
+    fn validate_rename_name_rejects_invalid_and_trims_valid_names() {
+        assert_eq!(validate_rename_name("  report.md  "), Ok("report.md"));
+        assert!(validate_rename_name("").is_err());
+        assert!(validate_rename_name("   ").is_err());
+        assert!(validate_rename_name(".").is_err());
+        assert!(validate_rename_name("..").is_err());
+        assert!(validate_rename_name("a/b").is_err());
+        assert!(validate_rename_name("bad\0name").is_err());
+    }
+
+    #[test]
+    fn execute_rename_supports_valid_noop_collision_and_case_only_rename() {
+        let root = temp_dir("rename");
+        let file_a = root.join("readme.md");
+        let file_b = root.join("other.md");
+        fs::write(&file_a, b"alpha").expect("write readme");
+        fs::write(&file_b, b"beta").expect("write other");
+
+        // Unchanged name returns NoOp without mutating.
+        assert!(matches!(
+            execute_rename(&file_a, "readme.md"),
+            OpOutcome::NoOp(_)
+        ));
+
+        // Collision with distinct entry is rejected without overwriting.
+        assert!(rename_would_collide(&file_a, "other.md"));
+        assert!(matches!(
+            execute_rename(&file_a, "other.md"),
+            OpOutcome::Error(msg) if msg.contains("already exists")
+        ));
+        assert_eq!(fs::read(&file_b).expect("read other"), b"beta");
+
+        // Case-only rename succeeds on macOS APFS without false collision.
+        assert!(!rename_would_collide(&file_a, "README.md"));
+        let upper = root.join("README.md");
+        assert_eq!(
+            execute_rename(&file_a, "README.md"),
+            OpOutcome::Renamed {
+                old_path: file_a.clone(),
+                new_path: upper.clone(),
+            }
+        );
+        let entries: Vec<String> = fs::read_dir(&root)
+            .expect("read dir")
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert!(entries.iter().any(|name| name == "README.md"));
+
+        // Normal rename to a new unused name succeeds.
+        let renamed = root.join("GUIDE.md");
+        assert_eq!(
+            execute_rename(&upper, "GUIDE.md"),
+            OpOutcome::Renamed {
+                old_path: upper,
+                new_path: renamed.clone(),
+            }
+        );
+        assert_eq!(fs::read(&renamed).expect("read renamed"), b"alpha");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

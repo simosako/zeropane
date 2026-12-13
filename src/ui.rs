@@ -9,18 +9,19 @@ use rune::{
     text_input,
 };
 
-use crate::app::{AppState, ConflictPrompt, PATH_JUMP_INPUT_KEY, PathJumpMeta};
+use crate::app::{
+    AppState, ConflictPrompt, PATH_JUMP_INPUT_KEY, PathJumpMeta, RENAME_INPUT_KEY, RenameMeta,
+};
 use crate::fs::{self, DirEntry, EntryKind};
 use crate::ops::ConflictResolution;
-use crate::pane::{PaneLoadState, PaneSide, PaneState, ROW_HEIGHT};
+use crate::pane::{PaneLoadState, PaneSide, ROW_HEIGHT};
 use crate::preview::{
     ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState, TextPreview,
 };
 use crate::theme::{self, Palette};
 
 /// Bottom status bar shortcut hint text.
-pub const STATUS_SHORTCUT_HINTS: &str =
-    "[Tab] Switch Pane   [Space] Quick Look   [F5] Copy   [F6] Move   [F8 / ⌘⌫] Trash";
+pub const STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane   [Space] Quick Look   [F2] Rename   [F5] Copy   [F6] Move   [F8 / ⌘⌫] Trash";
 
 /// Root view for the zeropane window.
 #[must_use]
@@ -732,8 +733,6 @@ fn pane_header(
 /// Separated from `pane_shell` so Change 2 (`quick-look-preview`) can swap the opposite pane
 /// body into a Quick Look preview without disturbing pane chrome or retained directory state.
 fn pane_body(p: Palette, state: &AppState, side: PaneSide, is_active: bool, hair: f32) -> El {
-    let pane = state.pane(side);
-
     col()
         .key(match side {
             PaneSide::Left => "pane-left-body",
@@ -743,7 +742,7 @@ fn pane_body(p: Palette, state: &AppState, side: PaneSide, is_active: bool, hair
         .grow(1.0)
         .min_h(0.0)
         .child(column_headers(p, side, hair))
-        .child(pane_content(p, pane, side, is_active))
+        .child(pane_content(p, state, side, is_active))
 }
 
 fn column_headers(p: Palette, side: PaneSide, hair: f32) -> El {
@@ -806,7 +805,8 @@ fn column_headers(p: Palette, side: PaneSide, hair: f32) -> El {
         )
 }
 
-fn pane_content(p: Palette, pane: &PaneState, side: PaneSide, is_active: bool) -> El {
+fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -> El {
+    let pane = state.pane(side);
     match &pane.load_state {
         PaneLoadState::Error(message) => error_state(p, side, message),
         PaneLoadState::Loading if pane.entries.is_empty() => empty_or_loading_state(
@@ -827,13 +827,19 @@ fn pane_content(p: Palette, pane: &PaneState, side: PaneSide, is_active: bool) -
                 PaneSide::Right => "pane-right-empty",
             },
         ),
-        _ => virtual_entry_list(p, pane, side, is_active),
+        _ => virtual_entry_list(p, state, side, is_active),
     }
 }
 
-fn virtual_entry_list(p: Palette, pane: &PaneState, side: PaneSide, is_active: bool) -> El {
+fn virtual_entry_list(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -> El {
+    let pane = state.pane(side);
     let count = pane.entries.len();
-    let version = (pane.revision, is_active, pane.selected);
+    let rename_ver = state
+        .rename
+        .as_ref()
+        .filter(|r| r.side == side)
+        .map(|r| (r.index, r.error.is_some(), &state.rename_edit));
+    let version = (pane.revision, is_active, pane.selected, rename_ver);
     let scroll_tracker = pane.scroll_y.clone();
 
     col()
@@ -879,22 +885,30 @@ fn virtual_entry_list(p: Palette, pane: &PaneState, side: PaneSide, is_active: b
                         };
                         let selected = index == current_pane.selected;
                         let pane_active = s.active == side;
-                        entry_row(p, side, index, entry, selected, pane_active)
+                        let renaming = s
+                            .rename
+                            .as_ref()
+                            .filter(|r| r.side == side && r.index == index);
+                        entry_row(p, s, side, index, entry, selected, pane_active, renaming)
                     },
                 ),
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn entry_row(
     p: Palette,
+    state: &AppState,
     side: PaneSide,
     index: usize,
     entry: &DirEntry,
     selected: bool,
     pane_active: bool,
+    renaming: Option<&RenameMeta>,
 ) -> El {
     let active_selected = selected && pane_active;
     let inactive_selected = selected && !pane_active;
+    let is_renaming = renaming.is_some();
 
     let bg = if active_selected {
         p.row_selected_active
@@ -948,10 +962,13 @@ fn entry_row(
         .center_y()
         .gap(8.0)
         .radius(6.0)
-        .fill(bg)
-        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+        .fill(bg);
+
+    if !is_renaming {
+        row_el = row_el.on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
             s.click_row(side, index, Instant::now(), tx);
         });
+    }
 
     if !selected {
         row_el = row_el.hover(p.row_hover).press(p.row_press);
@@ -966,19 +983,60 @@ fn entry_row(
         el().size(4.5, 4.5).a11y_hidden()
     };
 
+    let name_cell = if let Some(meta) = renaming {
+        let border_color = if meta.error.is_some() {
+            p.error_border
+        } else {
+            p.active_accent
+        };
+        row()
+            .key("inline-rename-box")
+            .grow(1.0)
+            .min_w(0.0)
+            .h(22.0)
+            .px(6.0)
+            .center_y()
+            .radius(4.0)
+            .fill(p.pane_bg)
+            .border(1.0, border_color)
+            .child(
+                text_input(&state.rename_edit, theme::FONT_BODY)
+                    .key(RENAME_INPUT_KEY)
+                    .label(format!("Rename {}", entry.name))
+                    .single_line()
+                    .color(p.text_primary)
+                    .caret(p.active_accent, p.row_selected_active.alpha(0.45))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_edit(|s: &mut AppState| &mut s.rename_edit)
+                    .on_input_change(|s: &mut AppState, _| s.clear_rename_error())
+                    .on_submit(|s: &mut AppState, tx| {
+                        let _ = s.submit_rename(tx);
+                    })
+                    .on_input_key(|s: &mut AppState, ev, tx| {
+                        if ev.key == Key::Escape {
+                            s.cancel_rename(tx);
+                            true
+                        } else {
+                            false
+                        }
+                    }),
+            )
+    } else {
+        text(display_name)
+            .grow(1.0)
+            .min_w(0.0)
+            .font(theme::FONT_BODY)
+            .color(name_color)
+            .truncate()
+            .a11y_hidden()
+    };
+
     row().w_full().h(ROW_HEIGHT).px(6.0).child(
         row_el
             .child(leading_dot)
             .child(icon)
-            .child(
-                text(display_name)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .font(theme::FONT_BODY)
-                    .color(name_color)
-                    .truncate()
-                    .a11y_hidden(),
-            )
+            .child(name_cell)
             .child(
                 row()
                     .w(theme::SIZE_COL_WIDTH)
@@ -1214,6 +1272,11 @@ fn conflict_banner(p: Palette, state: &AppState, conflict: &ConflictPrompt, hair
 
 fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
     let summary = format_status_summary(state);
+    let summary_color = if state.rename.as_ref().is_some_and(|r| r.error.is_some()) {
+        p.error_text
+    } else {
+        p.text_secondary
+    };
 
     row()
         .key("status-bar")
@@ -1232,7 +1295,7 @@ fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .font(theme::FONT_META)
-                .color(p.text_secondary)
+                .color(summary_color)
                 .truncate(),
         )
         .child(
@@ -1300,6 +1363,7 @@ impl std::fmt::Write for StackKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pane::PaneState;
     use rune::{App, AppSpec, Env, Key, KeyEvent, Mods, Runtime};
     use std::path::PathBuf;
 
@@ -1784,6 +1848,115 @@ mod tests {
         assert!(rt.state.path_jump.is_none());
         assert_eq!(rt.state.left.cwd, target);
         assert_eq!(rt.state.right.cwd, root);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inline_rename_ui_preselects_stem_renames_preserves_errors_and_cancels_with_escape() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("zeropane-ui-rename-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create root dir");
+        let main_file = root.join("main.rs");
+        let other_file = root.join("other.rs");
+        std::fs::write(&main_file, b"fn main() {}").expect("write main.rs");
+        std::fs::write(&other_file, b"fn other() {}").expect("write other.rs");
+
+        let left_entries =
+            fs::read_directory_entries(&root, SystemTime::now()).expect("read root dir");
+        let main_idx = left_entries
+            .iter()
+            .position(|e| e.name == "main.rs")
+            .expect("main.rs index");
+        let left = PaneState::with_entries(root.clone(), left_entries, main_idx);
+        let right = PaneState::with_entries(root.clone(), Vec::new(), 0);
+        let mut rt = runtime(AppState::with_panes(
+            left,
+            right,
+            PaneSide::Left,
+            Some(root.clone()),
+        ));
+
+        // Closed by default: inline rename editor is unmounted.
+        assert!(rt.find(RENAME_INPUT_KEY).is_none());
+
+        // 1. F2 opens inline rename inside the selected row with stem "main" (0..4) selected.
+        rt.key(KeyEvent {
+            key: Key::Function(2),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("inline-rename-box").is_some());
+        assert!(rt.find(RENAME_INPUT_KEY).is_some());
+        assert_eq!(rt.state.rename_edit.text, "main.rs");
+        assert_eq!(
+            (rt.state.rename_edit.anchor, rt.state.rename_edit.focus),
+            (0, 4)
+        );
+
+        // 2. Typing "entry" replaces only the pre-selected stem -> "entry.rs"; Enter renames on disk.
+        rt.key(KeyEvent {
+            key: Key::Text("entry".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.rename_edit.text, "entry.rs");
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.rename.is_none());
+        assert!(rt.find(RENAME_INPUT_KEY).is_none());
+        assert!(root.join("entry.rs").exists());
+        assert!(!main_file.exists());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("entry.rs")
+        );
+
+        // 3. F2 again -> typing "other" collides with other.rs; Enter keeps editor open with error.
+        rt.key(KeyEvent {
+            key: Key::Function(2),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text("other".to_owned()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.rename_edit.text, "other.rs");
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.rename.is_some());
+        assert!(rt.find(RENAME_INPUT_KEY).is_some());
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("already exists"))
+        );
+
+        // 4. Escape cancels cleanly, unmounts text_input, and leaves entry.rs untouched.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.rename.is_none());
+        assert!(rt.find(RENAME_INPUT_KEY).is_none());
+        assert!(root.join("entry.rs").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

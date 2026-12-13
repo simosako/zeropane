@@ -33,10 +33,23 @@ pub const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(700);
 /// Stable element key for the inline top-bar direct path navigation text input.
 pub const PATH_JUMP_INPUT_KEY: &str = "path-jump-input";
 
+/// Stable element key for the inline filename rename text input inside the active selected row.
+pub const RENAME_INPUT_KEY: &str = "inline-rename-input";
+
 /// Active direct path navigation session shown in the top bar (`⇧⌘G` / `⌘L`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathJumpMeta {
     pub target_pane: PaneSide,
+    pub error: Option<String>,
+}
+
+/// Active inline filename rename session shown inside the active pane's selected row (`F2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameMeta {
+    pub side: PaneSide,
+    pub index: usize,
+    pub src_path: PathBuf,
+    pub original_name: String,
     pub error: Option<String>,
 }
 
@@ -92,6 +105,10 @@ pub struct AppState {
     pub path_jump: Option<PathJumpMeta>,
     /// Owned single-line text editor state bound to `path_jump` so `on_edit` never panics.
     pub path_jump_edit: TextEdit,
+    /// Active inline filename rename session metadata (when open via `F2`).
+    pub rename: Option<RenameMeta>,
+    /// Owned single-line text editor state bound to `rename` so `on_edit` never panics.
+    pub rename_edit: TextEdit,
     preview_loader: Latest<PreviewOutcome>,
     preview_rev: u64,
     image_cache: Option<ImageCache>,
@@ -119,6 +136,8 @@ impl AppState {
             pending_conflict: None,
             path_jump: None,
             path_jump_edit: TextEdit::default(),
+            rename: None,
+            rename_edit: TextEdit::default(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             preview_rev: 0,
             image_cache: None,
@@ -148,6 +167,8 @@ impl AppState {
             pending_conflict: None,
             path_jump: None,
             path_jump_edit: TextEdit::default(),
+            rename: None,
+            rename_edit: TextEdit::default(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             preview_rev: 0,
             image_cache: None,
@@ -222,6 +243,7 @@ impl AppState {
     pub fn switch_active_pane(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
         self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
         if self.preview.is_some() {
             self.close_preview(tx);
         }
@@ -234,6 +256,9 @@ impl AppState {
             self.clear_type_ahead();
             if self.path_jump.take().is_some() {
                 self.path_jump_edit = TextEdit::default();
+            }
+            if self.rename.take().is_some() {
+                self.rename_edit = TextEdit::default();
             }
             if self.preview.as_ref().is_some_and(|p| p.target_pane == side) {
                 self.preview_loader.cancel();
@@ -403,6 +428,10 @@ impl AppState {
         select_child_name: Option<String>,
     ) {
         self.clear_type_ahead();
+        if self.rename.as_ref().is_some_and(|r| r.side == side) {
+            self.rename = None;
+            self.rename_edit = TextEdit::default();
+        }
         self.status_notice = None;
         let generation = self
             .pane_mut(side)
@@ -467,6 +496,7 @@ impl AppState {
     /// open Quick Look preview.
     pub fn refresh_active_pane(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
+        self.cancel_rename(tx);
         let side = self.active;
         let selected_name = self
             .pane(side)
@@ -480,6 +510,7 @@ impl AppState {
     /// Manually refreshes both left and right panes simultaneously in place (`⇧⌘R`).
     pub fn refresh_both_panes(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
+        self.cancel_rename(tx);
         let active_side = self.active;
         for side in [PaneSide::Left, PaneSide::Right] {
             let selected_name = self
@@ -589,6 +620,7 @@ impl AppState {
             return;
         }
         self.clear_type_ahead();
+        self.cancel_rename(tx);
         let side = self.active;
         let initial = self.display_path(side);
         let mut edit = TextEdit::new(initial);
@@ -650,6 +682,134 @@ impl AppState {
                 false
             }
         }
+    }
+
+    /// Starts inline renaming (`F2`) on the active pane's selected entry with Finder-style base-name
+    /// pre-selection. Ignores the synthetic `..` parent row and active busy/conflict states.
+    pub fn start_rename(&mut self, tx: &mut Tx) -> bool {
+        self.clear_type_ahead();
+        if !self.ensure_not_busy() {
+            return false;
+        }
+        self.cancel_path_jump(tx);
+
+        let side = self.active;
+        let index = self.pane(side).selected;
+        let Some(entry) = self.pane(side).selected_entry().cloned() else {
+            return false;
+        };
+        if entry.kind == EntryKind::Parent {
+            return false;
+        }
+
+        self.sync_active_scroll(tx);
+
+        let selection_end = ops::rename_selection_end(&entry.name, entry.kind);
+        let mut edit = TextEdit::new(entry.name.clone());
+        edit.anchor = 0;
+        edit.focus = selection_end;
+
+        self.rename_edit = edit;
+        self.rename = Some(RenameMeta {
+            side,
+            index,
+            src_path: entry.path,
+            original_name: entry.name,
+            error: None,
+        });
+        self.status_notice = None;
+        tx.focus(RENAME_INPUT_KEY, false);
+        true
+    }
+
+    /// Clears any inline rename validation error once the user edits the filename text.
+    pub fn clear_rename_error(&mut self) {
+        if let Some(meta) = self.rename.as_mut()
+            && meta.error.take().is_some()
+        {
+            self.status_notice = None;
+        }
+    }
+
+    /// Cancels inline renaming without modifying the filesystem and returns focus to the workspace.
+    pub fn cancel_rename(&mut self, tx: &mut Tx) {
+        if let Some(meta) = self.rename.take() {
+            self.rename_edit = TextEdit::default();
+            if meta.error.is_some() {
+                self.status_notice = None;
+            }
+            tx.blur();
+        }
+    }
+
+    /// Validates and executes the active inline rename off the UI thread.
+    ///
+    /// Returns `true` when the editor closed (either as a no-op or after dispatching rename);
+    /// returns `false` when validation or collision checks fail, preserving the user's text.
+    pub fn submit_rename(&mut self, tx: &mut Tx) -> bool {
+        let Some(meta) = self.rename.as_ref() else {
+            return false;
+        };
+        let src_path = meta.src_path.clone();
+        let original_name = meta.original_name.clone();
+        let raw = self.rename_edit.text.clone();
+
+        let trimmed = match ops::validate_rename_name(&raw) {
+            Ok(name) => name.to_owned(),
+            Err(msg) => {
+                if let Some(meta_mut) = self.rename.as_mut() {
+                    meta_mut.error = Some(msg.clone());
+                }
+                self.status_notice = Some(msg);
+                tx.focus(RENAME_INPUT_KEY, false);
+                return false;
+            }
+        };
+
+        if trimmed == original_name {
+            self.cancel_rename(tx);
+            return true;
+        }
+
+        if ops::rename_would_collide(&src_path, &trimmed) {
+            let msg = format!("\"{trimmed}\" already exists");
+            if let Some(meta_mut) = self.rename.as_mut() {
+                meta_mut.error = Some(msg.clone());
+            }
+            self.status_notice = Some(msg);
+            tx.focus(RENAME_INPUT_KEY, false);
+            return false;
+        }
+
+        if !self.ensure_not_busy() {
+            return false;
+        }
+
+        self.rename = None;
+        self.rename_edit = TextEdit::default();
+        tx.blur();
+
+        let label = format!("Renaming \"{original_name}\"…");
+        self.status_notice = Some(label.clone());
+        self.active_op = Some(ActiveOp {
+            label,
+            remaining: VecDeque::new(),
+        });
+
+        let Some(handle) = self.app_handle.clone() else {
+            let outcome = ops::execute_rename(&src_path, &trimmed);
+            self.finish_op_outcome(outcome, tx);
+            return true;
+        };
+
+        let _ = rune::task::spawn("zeropane rename", move || {
+            let outcome = ops::execute_rename(&src_path, &trimmed);
+            handle.update_if(move |state, tx| {
+                state.finish_op_outcome(outcome, tx);
+                true
+            });
+        });
+        true
     }
 
     /// Initiates a cross-pane copy (`F5`) or move (`F6`) from the active pane to the opposite pane.
@@ -807,6 +967,7 @@ impl AppState {
             OpOutcome::Conflict(info) => {
                 self.clear_type_ahead();
                 self.cancel_path_jump(tx);
+                self.cancel_rename(tx);
                 self.pending_conflict = Some(ConflictPrompt { info, remaining });
                 self.status_notice = None;
             }
@@ -829,6 +990,14 @@ impl AppState {
                     .unwrap_or_else(|| path.display().to_string());
                 self.refresh_panes_after_removal(&path, tx);
                 self.status_notice = Some(format!("Moved \"{name}\" to Trash"));
+            }
+            OpOutcome::Renamed { old_path, new_path } => {
+                let new_name = new_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| new_path.display().to_string());
+                self.refresh_panes_after_rename(&old_path, &new_path, &new_name, tx);
+                self.status_notice = Some(format!("Renamed to \"{new_name}\""));
             }
             OpOutcome::NoOp(msg) => {
                 if let Some(next) = remaining.pop_front() {
@@ -936,6 +1105,25 @@ impl AppState {
         }
     }
 
+    fn refresh_panes_after_rename(
+        &mut self,
+        old_path: &Path,
+        new_path: &Path,
+        new_name: &str,
+        tx: &mut Tx,
+    ) {
+        let parent = new_path.parent();
+        for side in [PaneSide::Left, PaneSide::Right] {
+            let cwd = self.pane(side).cwd.clone();
+            if parent.is_some_and(|dir| same_directory(&cwd, dir)) {
+                self.refresh_pane(side, Some(new_name.to_owned()), tx);
+            } else if let Some(updated_cwd) = rewrite_path_prefix(&cwd, old_path, new_path) {
+                self.pane_mut(side).cwd = updated_cwd;
+                self.refresh_pane(side, None, tx);
+            }
+        }
+    }
+
     /// Activates the currently selected row in `side` (enter directory or launch file/`.app` natively).
     pub fn activate_selected(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
         let Some(entry) = self.pane(side).selected_entry().cloned() else {
@@ -966,6 +1154,7 @@ impl AppState {
     pub fn click_row(&mut self, side: PaneSide, index: usize, now: Instant, tx: &mut Tx) {
         self.clear_type_ahead();
         self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
         self.set_active_pane(side);
         self.status_notice = None;
 
@@ -1128,6 +1317,10 @@ impl AppState {
         }
 
         match &ev.key {
+            Key::Function(2) if no_mods => {
+                self.start_rename(tx);
+                true
+            }
             Key::Function(5) if no_mods => {
                 self.trigger_cross_pane_transfer(TransferKind::Copy, tx);
                 true
@@ -1286,6 +1479,36 @@ fn path_is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
         (Ok(cc), Ok(ca)) => cc == ca || cc.starts_with(&ca),
         _ => false,
     }
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canon) = std::fs::canonicalize(ancestor) {
+            return match path.strip_prefix(ancestor) {
+                Ok(rest) if !rest.as_os_str().is_empty() => canon.join(rest),
+                _ => canon,
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
+fn rewrite_path_prefix(cwd: &Path, old_prefix: &Path, new_prefix: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = cwd.strip_prefix(old_prefix) {
+        return Some(if rel.as_os_str().is_empty() {
+            new_prefix.to_path_buf()
+        } else {
+            new_prefix.join(rel)
+        });
+    }
+    let canon_cwd = canonicalize_existing_prefix(cwd);
+    let canon_old = canonicalize_existing_prefix(old_prefix);
+    let rel = canon_cwd.strip_prefix(&canon_old).ok()?;
+    Some(if rel.as_os_str().is_empty() {
+        new_prefix.to_path_buf()
+    } else {
+        new_prefix.join(rel)
+    })
 }
 
 #[cfg(test)]
@@ -2310,6 +2533,199 @@ mod tests {
         assert!(rt_conflict.state.pending_conflict.is_some());
         send_key(&mut rt_conflict, Key::Command('l'), cmd);
         assert!(rt_conflict.state.path_jump.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f2_inline_rename_selection_validation_collision_and_case_only_rename() {
+        let (root, left, right) = temp_workspace("inline-rename");
+        std::fs::create_dir_all(left.join("v1.2.3")).expect("create version dir");
+        std::fs::create_dir_all(left.join("Notes.app")).expect("create app bundle");
+        std::fs::write(left.join("readme.md"), b"hello").expect("write readme");
+        std::fs::write(left.join("existing.md"), b"keep").expect("write existing");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+
+        // 1. Parent row (..) ignores F2.
+        rt.state.left.select_index(0);
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.kind),
+            Some(EntryKind::Parent)
+        );
+        send_key(&mut rt, Key::Function(2), Mods::default());
+        assert!(rt.state.rename.is_none());
+
+        // 2. Directory selects full name even when it contains dots (v1.2.3).
+        assert!(rt.state.left.select_by_prefix("v1.2.3"));
+        send_key(&mut rt, Key::Function(2), Mods::default());
+        assert_eq!(rt.state.rename_edit.text, "v1.2.3");
+        assert_eq!(
+            (rt.state.rename_edit.anchor, rt.state.rename_edit.focus),
+            (0, 6)
+        );
+        rt.update(|s, tx| s.cancel_rename(tx));
+        assert!(rt.state.rename.is_none());
+
+        // 3. App bundle selects base name before ".app".
+        assert!(rt.state.left.select_by_prefix("notes.app"));
+        send_key(&mut rt, Key::Function(2), Mods::default());
+        assert_eq!(rt.state.rename_edit.text, "Notes.app");
+        assert_eq!(
+            (rt.state.rename_edit.anchor, rt.state.rename_edit.focus),
+            (0, 5)
+        );
+        rt.update(|s, tx| s.cancel_rename(tx));
+
+        // 4. Regular file selects stem before extension ("readme").
+        assert!(rt.state.left.select_by_prefix("readme.md"));
+        send_key(&mut rt, Key::Function(2), Mods::default());
+        assert_eq!(rt.state.rename_edit.text, "readme.md");
+        assert_eq!(
+            (rt.state.rename_edit.anchor, rt.state.rename_edit.focus),
+            (0, 6)
+        );
+
+        // 5. Invalid name keeps editor open with user text intact and surfaces error; editing clears it.
+        let mut ok = true;
+        rt.update(|s, tx| {
+            s.rename_edit.text = "bad/name.md".to_owned();
+            ok = s.submit_rename(tx);
+        });
+        assert!(!ok);
+        assert!(rt.state.rename.is_some());
+        assert_eq!(rt.state.rename_edit.text, "bad/name.md");
+        assert!(
+            rt.state
+                .rename
+                .as_ref()
+                .and_then(|r| r.error.as_deref())
+                .is_some_and(|msg| msg.contains("'/'"))
+        );
+        rt.update(|s, _| s.clear_rename_error());
+        assert!(
+            rt.state
+                .rename
+                .as_ref()
+                .and_then(|r| r.error.as_ref())
+                .is_none()
+        );
+
+        // 6. Distinct-entry collision keeps editor open and does not overwrite existing.md.
+        rt.update(|s, tx| {
+            s.rename_edit.text = "existing.md".to_owned();
+            ok = s.submit_rename(tx);
+        });
+        assert!(!ok);
+        assert!(rt.state.rename.is_some());
+        assert_eq!(
+            std::fs::read(left.join("existing.md")).expect("read existing"),
+            b"keep"
+        );
+
+        // 7. Unchanged name closes editor cleanly as a no-op.
+        rt.update(|s, tx| {
+            s.rename_edit.text = "readme.md".to_owned();
+            ok = s.submit_rename(tx);
+        });
+        assert!(ok);
+        assert!(rt.state.rename.is_none());
+
+        // 8. Case-only rename on APFS succeeds and refreshes pane with updated casing.
+        send_key(&mut rt, Key::Function(2), Mods::default());
+        rt.update(|s, tx| {
+            s.rename_edit.text = "README.md".to_owned();
+            ok = s.submit_rename(tx);
+        });
+        assert!(ok);
+        assert!(rt.state.rename.is_none());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("README.md")
+        );
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Renamed to \"README.md\"")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inline_rename_synchronizes_quick_look_opposite_pane_and_cancel_triggers() {
+        let (root, left, _right) = temp_workspace("inline-rename-sync");
+        let docs = left.join("docs");
+        let nested = docs.join("sub");
+        std::fs::create_dir_all(&nested).expect("create nested docs");
+        std::fs::write(nested.join("child.txt"), b"inside").expect("write child");
+        std::fs::write(left.join("guide.txt"), b"v1").expect("write guide");
+
+        // Opposite (Right) pane is currently browsing inside left/docs/sub.
+        let mut rt = runtime_with_keys(real_dir_state(&left, &nested));
+
+        // 1. Renaming docs -> manual rewrites Right pane's cwd to .../manual/sub and refreshes.
+        assert!(rt.state.left.select_by_prefix("docs"));
+        send_key(&mut rt, Key::Function(2), Mods::default());
+        let mut ok = false;
+        rt.update(|s, tx| {
+            s.rename_edit.text = "manual".to_owned();
+            ok = s.submit_rename(tx);
+        });
+        assert!(ok);
+        assert_eq!(rt.state.right.cwd, left.join("manual").join("sub"));
+        assert!(rt.state.right.entries.iter().any(|e| e.name == "child.txt"));
+
+        // 2. Renaming a file while Quick Look is open reloads Quick Look for the new path.
+        assert!(rt.state.left.select_by_prefix("guide.txt"));
+        send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some("guide.txt")
+        );
+        send_key(&mut rt, Key::Function(2), Mods::default());
+        rt.update(|s, tx| {
+            s.rename_edit.text = "handbook.txt".to_owned();
+            ok = s.submit_rename(tx);
+        });
+        assert!(ok);
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("handbook.txt")
+        );
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
+            Some("handbook.txt")
+        );
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.source_path.as_path()),
+            Some(left.join("handbook.txt").as_path())
+        );
+
+        // 3. Switching panes, clicking another row, or opening path jump cancels inline rename.
+        send_key(&mut rt, Key::Function(2), Mods::default());
+        assert!(rt.state.rename.is_some());
+        rt.update(|s, tx| s.open_path_jump(tx));
+        assert!(rt.state.rename.is_none());
+        assert!(rt.state.path_jump.is_some());
+
+        // Opening rename cancels path jump.
+        rt.update(|s, tx| {
+            assert!(s.start_rename(tx));
+        });
+        assert!(rt.state.path_jump.is_none());
+        assert!(rt.state.rename.is_some());
+
+        // Clicking another row cancels rename.
+        rt.update(|s, tx| s.click_row(PaneSide::Left, 0, Instant::now(), tx));
+        assert!(rt.state.rename.is_none());
+
+        // Conflict banner blocks F2.
+        std::fs::write(left.join("manual/sub/handbook.txt"), b"dup").expect("write dup");
+        assert!(rt.state.left.select_by_prefix("handbook.txt"));
+        send_key(&mut rt, Key::Function(5), Mods::default());
+        assert!(rt.state.pending_conflict.is_some());
+        send_key(&mut rt, Key::Function(2), Mods::default());
+        assert!(rt.state.rename.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }
