@@ -195,7 +195,7 @@ fn scene_preview_code(state: &mut AppState) {
         "/// Launches the lightweight dual-pane macOS file manager.\n",
         "fn main() {\n",
         "    rune::prewarm_gpu();\n",
-        "    let start_dir = PathBuf::from(\"/Users/sim/Projects/zeropane\");\n",
+        "    let start_dir = PathBuf::from(\"/Users/demo/Projects/zeropane\");\n",
         "    let spec = AppSpec::new(\"zeropane\", (1200.0, 760.0), init, view);\n",
         "    App::new(spec)\n",
         "        .color_scheme(ColorScheme::Dark)\n",

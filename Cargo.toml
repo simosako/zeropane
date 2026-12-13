@@ -2,8 +2,13 @@
 name = "zeropane"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+authors = ["Akira Shimosako"]
+license = "MIT OR Apache-2.0"
 description = "Lightweight native macOS dual-pane file manager written in Rust with Rune"
+repository = "https://github.com/simosako/zeropane"
+readme = "README.md"
+keywords = ["macos", "file-manager", "finder", "dual-pane", "midnight-commander"]
+categories = ["os::macos-apis", "gui", "filesystem"]
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }

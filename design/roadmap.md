@@ -70,7 +70,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 - Application icon assets (PNG for `rune::set_app_icon` at runtime + `.icns` source for `.app` bundling).
 - Version sourced from `Cargo.toml` (`CARGO_PKG_VERSION`) displayed in the native macOS About panel via Rune's `MenuItem::about` + `AboutPanel` along with copyright and license summary.
 
-### Change 8: `oss-release-and-ci`
+### Change 8: `oss-release-and-ci` *(Completed & Archived)*
 **Goal**: Public open-source repository readiness and automated macOS `.dmg` release pipeline.
 - Dual OSS license (`MIT OR Apache-2.0`) with `LICENSE-MIT`, `LICENSE-APACHE`, `Cargo.toml` package metadata, and a public-facing `README.md` (overview, shortcuts, screenshots, build/install notes).
 - Reproducible macOS `.app` bundle + `.dmg` packaging script (`Info.plist` version injection, `AppIcon.icns`).

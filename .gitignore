@@ -1,5 +1,6 @@
 # Rust build & profiling artifacts (keep Cargo.lock tracked for binary apps)
 /target/
+/dist/
 **/*.rs.bk
 *.profraw
 *.profdata
