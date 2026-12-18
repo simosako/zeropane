@@ -878,7 +878,7 @@ impl AppState {
             PaneSide::Right => "zeropane read right dir",
         };
         let _ = rune::task::spawn(task_name, move || {
-            let result = fs::read_directory_entries(&target_dir, SystemTime::now());
+            let result = read_directory_entries_safe(&target_dir);
             handle.update_if(move |state, tx| {
                 let changed = state.apply_load_result(side, generation, result);
                 if changed {
@@ -1100,7 +1100,7 @@ impl AppState {
             PaneSide::Right => "zeropane refresh right dir",
         };
         let _ = rune::task::spawn(task_name, move || {
-            let result = fs::read_directory_entries(&target_dir, SystemTime::now());
+            let result = read_directory_entries_safe(&target_dir);
             handle.update_if(move |state, tx| {
                 state.finish_pane_refresh_with_options(
                     side,
@@ -3332,6 +3332,13 @@ impl AppState {
     #[must_use]
     pub fn display_path(&self, side: PaneSide) -> String {
         fs::abbreviate_home(&self.pane(side).cwd, self.home_dir.as_deref())
+    }
+}
+
+fn read_directory_entries_safe(dir: &Path) -> Result<Vec<DirEntry>, String> {
+    match std::panic::catch_unwind(|| fs::read_directory_entries(dir, SystemTime::now())) {
+        Ok(result) => result,
+        Err(_) => Err(format!("Unexpected error reading {}", dir.display())),
     }
 }
 
