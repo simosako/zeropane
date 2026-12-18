@@ -295,7 +295,11 @@ pub fn classify_entry(name: &str, is_dir: bool) -> EntryKind {
 /// Returns true if `name` ends with `.app` (case-insensitive) and has a non-empty stem.
 #[must_use]
 pub fn is_app_bundle_name(name: &str) -> bool {
-    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".app")
+    let bytes = name.as_bytes();
+    bytes.len() > 4
+        && bytes
+            .last_chunk::<4>()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".app"))
 }
 
 /// Resolved destination for keyboard direct path navigation (`⇧⌘G` / `⌘L`).
@@ -585,6 +589,56 @@ mod tests {
         assert_eq!(classify_entry("src", true), EntryKind::Directory);
         assert_eq!(classify_entry("notes.app", false), EntryKind::File);
         assert_eq!(classify_entry("main.rs", false), EntryKind::File);
+    }
+
+    #[test]
+    fn is_app_bundle_name_handles_multibyte_names() {
+        // Multi-byte UTF-8 names where byte offset `len - 4` falls mid-character must not panic.
+        assert!(!is_app_bundle_name("会社関連ドキュメント"));
+        assert!(!is_app_bundle_name("ドキュメント"));
+        // NFD decomposed form (macOS APFS/HFS+ style combining dakuten).
+        assert!(!is_app_bundle_name("ト\u{3099}キュメント"));
+        // 4-byte emoji + Japanese characters.
+        assert!(!is_app_bundle_name("📁フォルダ"));
+        assert!(!is_app_bundle_name("あ"));
+        assert!(!is_app_bundle_name(""));
+        assert!(!is_app_bundle_name(".app"));
+        assert!(is_app_bundle_name("アプリ.app"));
+        assert!(is_app_bundle_name("アプリ.APP"));
+        assert_eq!(
+            classify_entry("会社関連ドキュメント", true),
+            EntryKind::Directory
+        );
+        assert_eq!(classify_entry("アプリ.app", true), EntryKind::AppBundle);
+    }
+
+    #[test]
+    fn read_directory_handles_multibyte_folder_and_app_names() {
+        let dir = temp_test_dir("multibyte");
+        fs::create_dir(dir.join("会社関連ドキュメント")).expect("create jp dir");
+        fs::create_dir(dir.join("アプリ.app")).expect("create jp app bundle");
+        fs::write(dir.join("議事録.md"), b"# notes").expect("write jp file");
+
+        let entries = read_directory_entries(&dir, SystemTime::now()).expect("read dir");
+        let dir_entry = entries
+            .iter()
+            .find(|e| e.name == "会社関連ドキュメント")
+            .expect("jp folder present");
+        assert_eq!(dir_entry.kind, EntryKind::Directory);
+
+        let app_entry = entries
+            .iter()
+            .find(|e| e.name == "アプリ.app")
+            .expect("jp app present");
+        assert_eq!(app_entry.kind, EntryKind::AppBundle);
+
+        let file_entry = entries
+            .iter()
+            .find(|e| e.name == "議事録.md")
+            .expect("jp file present");
+        assert_eq!(file_entry.kind, EntryKind::File);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

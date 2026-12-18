@@ -723,6 +723,22 @@ mod tests {
             split_name_for_duplicate("Notes.APP", true),
             ("Notes", ".APP")
         );
+        assert_eq!(
+            split_name_for_duplicate("会社関連ドキュメント", true),
+            ("会社関連ドキュメント", "")
+        );
+        assert_eq!(
+            split_name_for_duplicate("アプリ.app", true),
+            ("アプリ", ".app")
+        );
+        assert_eq!(
+            rename_selection_end("会社関連ドキュメント", EntryKind::Directory),
+            "会社関連ドキュメント".len()
+        );
+        assert_eq!(
+            rename_selection_end("アプリ.app", EntryKind::AppBundle),
+            "アプリ".len()
+        );
     }
 
     #[test]
