@@ -10,14 +10,16 @@ use rune::{
     AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, PointerPress,
     PopupItem, PopupMenu, Shortcut, TextEdit, Tx, Waker, WindowGeometry,
 };
+use rune_kit_core::ansi_log::AnsiLog;
+use rune_kit_core::diff::{DiffMode, DiffState};
 
 use crate::fs::{self, DirEntry, EntryKind, JumpTarget, SortColumn, SortDirection, SortSpec};
 use crate::ops::{self, ConflictInfo, ConflictResolution, OpOutcome, TransferItem, TransferKind};
 use crate::pane::{PaneLoadState, PaneSide, PaneState};
 use crate::preview::{
-    self, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus, MarkdownPreview, MarkdownViewMode,
-    PdfDocumentPreview, PdfPageOutcome, PdfPageStatus, PreviewContent, PreviewOutcome,
-    PreviewPayload, PreviewState,
+    self, AnsiLogPreviewMeta, DiffPreviewMeta, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus,
+    MarkdownPreview, MarkdownViewMode, MermaidPreview, MermaidViewMode, PdfDocumentPreview,
+    PdfPageOutcome, PdfPageStatus, PreviewContent, PreviewOutcome, PreviewPayload, PreviewState,
 };
 use crate::state_store::{self, MAX_BOOKMARKS, PersistedState};
 use crate::watcher::DirWatcher;
@@ -361,6 +363,10 @@ pub struct AppState {
     pub left_filter_edit: TextEdit,
     /// Owned single-line text editor state for the right pane's inline quick filter (`⌘F`).
     pub right_filter_edit: TextEdit,
+    /// Owned diff viewer state backing active Quick Look `.diff` / `.patch` previews.
+    pub diff_preview_state: DiffState,
+    /// Owned ANSI log buffer backing active Quick Look ANSI log previews.
+    pub ansi_log_state: AnsiLog,
     preview_loader: Latest<PreviewOutcome>,
     pdf_page_loader: Latest<PdfPageOutcome>,
     preview_rev: u64,
@@ -445,6 +451,8 @@ impl AppState {
             new_folder_edit: TextEdit::default(),
             left_filter_edit: TextEdit::default(),
             right_filter_edit: TextEdit::default(),
+            diff_preview_state: DiffState::default(),
+            ansi_log_state: AnsiLog::new(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             pdf_page_loader: Latest::default(),
             preview_rev: 0,
@@ -491,6 +499,8 @@ impl AppState {
             new_folder_edit: TextEdit::default(),
             left_filter_edit: TextEdit::default(),
             right_filter_edit: TextEdit::default(),
+            diff_preview_state: DiffState::default(),
+            ansi_log_state: AnsiLog::new(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             pdf_page_loader: Latest::default(),
             preview_rev: 0,
@@ -629,6 +639,7 @@ impl AppState {
             if self.preview.as_ref().is_some_and(|p| p.target_pane == side) {
                 self.preview_loader.cancel();
                 self.pdf_page_loader.cancel();
+                self.clear_aux_preview_states();
                 self.preview = None;
             }
             self.active = side;
@@ -656,10 +667,21 @@ impl AppState {
         self.refresh_preview_for_active(tx);
     }
 
+    /// Clears owned auxiliary preview buffers (`DiffState` and `AnsiLog`) to release memory promptly.
+    fn clear_aux_preview_states(&mut self) {
+        if !self.diff_preview_state.files().is_empty() {
+            self.diff_preview_state.set_files(Vec::new());
+        }
+        if !self.ansi_log_state.is_empty() {
+            self.ansi_log_state.clear();
+        }
+    }
+
     /// Closes Quick Look, cancels in-flight work, drops payload memory, and restores opposite scroll.
     pub fn close_preview(&mut self, tx: &mut Tx) {
         self.preview_loader.cancel();
         self.pdf_page_loader.cancel();
+        self.clear_aux_preview_states();
         if let Some(prev) = self.preview.take() {
             let was_markdown = matches!(prev.content, PreviewContent::Markdown(_));
             let target = prev.target_pane;
@@ -674,12 +696,13 @@ impl AppState {
         }
     }
 
-    /// Toggles soft line wrapping for Quick Look text and source code previews (`⌥Z`).
+    /// Toggles soft line wrapping for Quick Look text, source, diff, and ANSI log previews (`⌥Z`).
     pub fn toggle_preview_wrap(&mut self, tx: &mut Tx) {
         if self.pending_conflict.is_some() {
             return;
         }
         self.preview_wrap = !self.preview_wrap;
+        self.diff_preview_state.set_wrap(self.preview_wrap);
         if let Some(preview) = self.preview.as_mut() {
             preview.revision = preview.revision.wrapping_add(1);
             if self.preview_wrap {
@@ -718,6 +741,53 @@ impl AppState {
         }
         preview.revision = preview.revision.wrapping_add(1);
         tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+        tx.instant();
+    }
+
+    /// Switches a standalone Mermaid Quick Look preview between `Rendered` and raw `Source` views.
+    pub fn toggle_mermaid_view_mode(&mut self, tx: &mut Tx) {
+        if self.pending_conflict.is_some() {
+            return;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return;
+        };
+        let scroll_key = preview.scroll_key();
+        let PreviewContent::Mermaid(mmd) = &mut preview.content else {
+            return;
+        };
+        match mmd.mode {
+            MermaidViewMode::Rendered => {
+                mmd.ensure_source_cache();
+                mmd.mode = MermaidViewMode::Source;
+            }
+            MermaidViewMode::Source => {
+                mmd.mode = MermaidViewMode::Rendered;
+            }
+        }
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+        tx.instant();
+    }
+
+    /// Switches an active Diff Quick Look preview between `Unified` and `Split` layouts.
+    pub fn toggle_diff_view_mode(&mut self, tx: &mut Tx) {
+        if self.pending_conflict.is_some() {
+            return;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return;
+        };
+        let PreviewContent::Diff(diff_meta) = &mut preview.content else {
+            return;
+        };
+        let next_mode = match diff_meta.mode {
+            DiffMode::Unified => DiffMode::Split,
+            DiffMode::Split => DiffMode::Unified,
+        };
+        diff_meta.mode = next_mode;
+        self.diff_preview_state.set_mode(next_mode);
+        preview.revision = preview.revision.wrapping_add(1);
         tx.instant();
     }
 
@@ -809,6 +879,7 @@ impl AppState {
         let target = self.active.opposite();
         self.preview_loader.cancel();
         self.pdf_page_loader.cancel();
+        self.clear_aux_preview_states();
         let was_markdown = self
             .preview
             .as_ref()
@@ -850,91 +921,118 @@ impl AppState {
         }
 
         let scroll_key = preview.scroll_key();
-        let content = match outcome.payload {
-            PreviewPayload::Text(text) => PreviewContent::Text(text),
-            PreviewPayload::Markdown(loaded) => {
-                let images = if loaded.local_images.is_empty() {
-                    Vec::new()
-                } else {
+        self.clear_aux_preview_states();
+        let content =
+            match outcome.payload {
+                PreviewPayload::Text(text) => PreviewContent::Text(text),
+                PreviewPayload::Markdown(loaded) => {
+                    let images = if loaded.local_images.is_empty() {
+                        Vec::new()
+                    } else {
+                        let cache = self
+                            .image_cache
+                            .get_or_insert_with(|| ImageCache::new(std::sync::Arc::new(|| {})));
+                        let limits = ImageLimits::new().with_first_frame_only(true);
+                        loaded
+                            .local_images
+                            .into_iter()
+                            .map(|img_ref| {
+                                let image = cache.file_scaled_with_limits(
+                                    &img_ref.resolved_path,
+                                    IMAGE_PREVIEW_MAX_PT,
+                                    IMAGE_DECODE_SCALE,
+                                    limits,
+                                );
+                                (img_ref.raw_src, image)
+                            })
+                            .collect()
+                    };
+                    PreviewContent::Markdown(MarkdownPreview::rendered(
+                        loaded.source,
+                        loaded.total_bytes,
+                        loaded.truncated,
+                        images,
+                    ))
+                }
+                PreviewPayload::Mermaid(loaded) => PreviewContent::Mermaid(
+                    MermaidPreview::rendered(loaded.source, loaded.total_bytes, loaded.truncated),
+                ),
+                PreviewPayload::Diff(loaded) => {
+                    self.diff_preview_state.set_files(loaded.files);
+                    self.diff_preview_state.set_mode(DiffMode::Unified);
+                    self.diff_preview_state.set_wrap(self.preview_wrap);
+                    PreviewContent::Diff(DiffPreviewMeta {
+                        file_count: loaded.file_count,
+                        additions: loaded.additions,
+                        deletions: loaded.deletions,
+                        total_bytes: loaded.total_bytes,
+                        shown_bytes: loaded.shown_bytes,
+                        truncated: loaded.truncated,
+                        mode: DiffMode::Unified,
+                    })
+                }
+                PreviewPayload::AnsiLog(loaded) => {
+                    self.ansi_log_state = loaded.log;
+                    PreviewContent::AnsiLog(AnsiLogPreviewMeta {
+                        total_bytes: loaded.total_bytes,
+                        shown_bytes: loaded.shown_bytes,
+                        truncated: loaded.truncated,
+                    })
+                }
+                PreviewPayload::Pdf(loaded) => {
+                    let cache = self
+                        .image_cache
+                        .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
+                    let dims = [loaded.page_image.width, loaded.page_image.height];
+                    let image = cache.rgba(
+                        loaded.page_image.width,
+                        loaded.page_image.height,
+                        loaded.page_image.rgba,
+                    );
+                    let status = if let Some(err) = image.error() {
+                        PdfPageStatus::Error(err.to_string())
+                    } else if image.is_ready() {
+                        PdfPageStatus::Ready(dims)
+                    } else {
+                        PdfPageStatus::Loading
+                    };
+                    PreviewContent::Pdf(PdfDocumentPreview {
+                        doc: Some(loaded.doc),
+                        page_count: loaded.page_count,
+                        page_index: loaded.page_index,
+                        image: Some(image),
+                        status,
+                        fallback_meta: loaded.fallback_meta,
+                    })
+                }
+                PreviewPayload::Archive(archive) => PreviewContent::Archive(archive),
+                PreviewPayload::Metadata(meta) => PreviewContent::Metadata(meta),
+                PreviewPayload::Error(msg) => PreviewContent::Error(msg),
+                PreviewPayload::StartImage { fallback_meta } => {
                     let cache = self
                         .image_cache
                         .get_or_insert_with(|| ImageCache::new(std::sync::Arc::new(|| {})));
                     let limits = ImageLimits::new().with_first_frame_only(true);
-                    loaded
-                        .local_images
-                        .into_iter()
-                        .map(|img_ref| {
-                            let image = cache.file_scaled_with_limits(
-                                &img_ref.resolved_path,
-                                IMAGE_PREVIEW_MAX_PT,
-                                IMAGE_DECODE_SCALE,
-                                limits,
-                            );
-                            (img_ref.raw_src, image)
-                        })
-                        .collect()
-                };
-                PreviewContent::Markdown(MarkdownPreview::rendered(
-                    loaded.source,
-                    loaded.total_bytes,
-                    loaded.truncated,
-                    images,
-                ))
-            }
-            PreviewPayload::Pdf(loaded) => {
-                let cache = self
-                    .image_cache
-                    .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
-                let dims = [loaded.page_image.width, loaded.page_image.height];
-                let image = cache.rgba(
-                    loaded.page_image.width,
-                    loaded.page_image.height,
-                    loaded.page_image.rgba,
-                );
-                let status = if let Some(err) = image.error() {
-                    PdfPageStatus::Error(err.to_string())
-                } else if image.is_ready() {
-                    PdfPageStatus::Ready(dims)
-                } else {
-                    PdfPageStatus::Loading
-                };
-                PreviewContent::Pdf(PdfDocumentPreview {
-                    doc: Some(loaded.doc),
-                    page_count: loaded.page_count,
-                    page_index: loaded.page_index,
-                    image: Some(image),
-                    status,
-                    fallback_meta: loaded.fallback_meta,
-                })
-            }
-            PreviewPayload::Archive(archive) => PreviewContent::Archive(archive),
-            PreviewPayload::Metadata(meta) => PreviewContent::Metadata(meta),
-            PreviewPayload::Error(msg) => PreviewContent::Error(msg),
-            PreviewPayload::StartImage { fallback_meta } => {
-                let cache = self
-                    .image_cache
-                    .get_or_insert_with(|| ImageCache::new(std::sync::Arc::new(|| {})));
-                let limits = ImageLimits::new().with_first_frame_only(true);
-                let image = cache.file_scaled_with_limits(
-                    &outcome.path,
-                    IMAGE_PREVIEW_MAX_PT,
-                    IMAGE_DECODE_SCALE,
-                    limits,
-                );
-                let status = if let Some(err) = image.error() {
-                    ImageStatus::Error(err.to_string())
-                } else if image.is_ready() {
-                    ImageStatus::Ready(image.size().unwrap_or([0, 0]))
-                } else {
-                    ImageStatus::Pending
-                };
-                PreviewContent::Image(ImagePreview {
-                    image,
-                    status,
-                    fallback_meta,
-                })
-            }
-        };
+                    let image = cache.file_scaled_with_limits(
+                        &outcome.path,
+                        IMAGE_PREVIEW_MAX_PT,
+                        IMAGE_DECODE_SCALE,
+                        limits,
+                    );
+                    let status = if let Some(err) = image.error() {
+                        ImageStatus::Error(err.to_string())
+                    } else if image.is_ready() {
+                        ImageStatus::Ready(image.size().unwrap_or([0, 0]))
+                    } else {
+                        ImageStatus::Pending
+                    };
+                    PreviewContent::Image(ImagePreview {
+                        image,
+                        status,
+                        fallback_meta,
+                    })
+                }
+            };
 
         let rev = self.next_preview_rev();
         if let Some(preview_mut) = self.preview.as_mut() {
@@ -7277,6 +7375,141 @@ mod tests {
         // Closing Quick Look releases the PDF preview payload.
         rt.update(|s, tx| s.close_preview(tx));
         assert!(rt.state.preview.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn developer_rich_previews_apply_toggle_modes_sync_wrap_and_clear_buffers() {
+        let (root, left, right) = temp_workspace("dev-rich-app");
+        let mmd_path = left.join("diagram.mmd");
+        let diff_path = left.join("fix.diff");
+        let log_path = left.join("build.log");
+        std::fs::write(&mmd_path, "flowchart LR\n  A --> B\n").expect("write mmd");
+        std::fs::write(
+            &diff_path,
+            concat!(
+                "diff --git a/src/a.rs b/src/a.rs\n",
+                "--- a/src/a.rs\n",
+                "+++ b/src/a.rs\n",
+                "@@ -1,2 +1,3 @@\n",
+                " fn a() {\n",
+                "-    old();\n",
+                "+    new1();\n",
+                "+    new2();\n",
+                " }\n",
+            ),
+        )
+        .expect("write diff");
+        std::fs::write(&log_path, "\x1b[32mPASS\x1b[0m a\n\x1b[31mFAIL\x1b[0m b\n")
+            .expect("write log");
+
+        let state = real_dir_state(&left, &right);
+        let spec = AppSpec::new("test", (1200.0, 760.0), fixture_state, crate::ui::view);
+        let mut rt = App::new(spec)
+            .init(move || state)
+            .on_key_capture(AppState::on_key_capture)
+            .headless_runtime((1200.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // 1. Standalone Mermaid: defaults to Rendered, toggles lazily to Source and back.
+        let mmd_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "diagram.mmd")
+            .expect("diagram.mmd index");
+        let _ = rt.state.left.select_index(mmd_idx);
+        rt.update(|s, tx| s.toggle_preview(tx));
+        let mmd_outcome =
+            preview::load_preview(&mmd_path, EntryKind::File, None, SystemTime::now());
+        rt.update(|s, tx| {
+            assert!(s.apply_preview_outcome(mmd_outcome, tx));
+        });
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Mermaid(m) if m.mode == MermaidViewMode::Rendered && m.source_cache.is_none()
+        ));
+        rt.update(|s, tx| s.toggle_mermaid_view_mode(tx));
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Mermaid(m) if m.mode == MermaidViewMode::Source && m.source_cache.is_some()
+        ));
+        rt.update(|s, tx| s.toggle_mermaid_view_mode(tx));
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Mermaid(m) if m.mode == MermaidViewMode::Rendered
+        ));
+
+        // 2. Diff: applies files into diff_preview_state, toggles Unified <-> Split, syncs Wrap.
+        let diff_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "fix.diff")
+            .expect("fix.diff index");
+        let _ = rt.state.left.select_index(diff_idx);
+        rt.update(|s, tx| s.refresh_preview_for_active(tx));
+        let diff_outcome =
+            preview::load_preview(&diff_path, EntryKind::File, None, SystemTime::now());
+        rt.update(|s, tx| {
+            assert!(s.apply_preview_outcome(diff_outcome, tx));
+        });
+        assert_eq!(rt.state.diff_preview_state.files().len(), 1);
+        assert_eq!(rt.state.diff_preview_state.mode(), DiffMode::Unified);
+        assert!(rt.state.diff_preview_state.wrap());
+        assert!(
+            rt.state
+                .preview
+                .as_ref()
+                .expect("preview")
+                .subtitle()
+                .contains("1 file • +2 −1")
+        );
+
+        rt.update(|s, tx| s.toggle_diff_view_mode(tx));
+        assert_eq!(rt.state.diff_preview_state.mode(), DiffMode::Split);
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Diff(d) if d.mode == DiffMode::Split
+        ));
+
+        rt.update(|s, tx| s.toggle_preview_wrap(tx));
+        assert!(!rt.state.preview_wrap);
+        assert!(!rt.state.diff_preview_state.wrap());
+
+        // 3. ANSI log: clears previous diff_preview_state and populates ansi_log_state.
+        let log_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "build.log")
+            .expect("build.log index");
+        let _ = rt.state.left.select_index(log_idx);
+        rt.update(|s, tx| s.refresh_preview_for_active(tx));
+        assert!(
+            rt.state.diff_preview_state.files().is_empty(),
+            "refresh_preview_for_active must clear stale DiffState"
+        );
+        let log_outcome =
+            preview::load_preview(&log_path, EntryKind::File, None, SystemTime::now());
+        rt.update(|s, tx| {
+            assert!(s.apply_preview_outcome(log_outcome, tx));
+        });
+        assert_eq!(rt.state.ansi_log_state.line_count(), 2);
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::AnsiLog(_)
+        ));
+
+        // 4. Closing Quick Look clears ansi_log_state and diff_preview_state cleanly.
+        rt.update(|s, tx| s.close_preview(tx));
+        assert!(rt.state.preview.is_none());
+        assert!(rt.state.ansi_log_state.is_empty());
+        assert!(rt.state.diff_preview_state.files().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

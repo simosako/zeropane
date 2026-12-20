@@ -9,7 +9,9 @@ use rune::{
     Align, Color, Cx, El, GrowthSpec, Key, Mods, PointerPress, ScrollPos, ScrollSpec, Side,
     SurfaceFit, col, el, rich, row, text, text_input,
 };
-use rune_kit_core::{Markdown, MarkdownStyle, MissingImage};
+use rune_kit_core::ansi_log::LogView;
+use rune_kit_core::diff::{DiffMode, DiffView};
+use rune_kit_core::{Kit, Markdown, MarkdownStyle, MissingImage, mermaid};
 
 use crate::app::{
     AppState, BookmarksPopoverState, ConflictPrompt, NEW_FOLDER_INPUT_KEY, NewFolderMeta,
@@ -19,8 +21,9 @@ use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
 use crate::ops::ConflictResolution;
 use crate::pane::{PaneLoadState, PaneSide, ROW_HEIGHT};
 use crate::preview::{
-    self, ArchivePreview, ImagePreview, ImageStatus, MarkdownPreview, MarkdownViewMode,
-    MetadataPreview, PdfDocumentPreview, PdfPageStatus, PreviewContent, PreviewState, TextPreview,
+    self, AnsiLogPreviewMeta, ArchivePreview, DiffPreviewMeta, ImagePreview, ImageStatus,
+    MarkdownPreview, MarkdownViewMode, MermaidPreview, MermaidViewMode, MetadataPreview,
+    PdfDocumentPreview, PdfPageStatus, PreviewContent, PreviewState, TextPreview,
 };
 use crate::theme::{self, Palette};
 
@@ -716,7 +719,7 @@ fn dual_panes(p: Palette, state: &AppState, hair: f32) -> El {
 
 fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
     if let Some(preview) = state.preview_for(side) {
-        return preview_pane_shell(p, preview, state.preview_wrap, side, hair);
+        return preview_pane_shell(p, state, preview, side, hair);
     }
 
     let is_active = state.active == side;
@@ -754,8 +757,8 @@ fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
 
 fn preview_pane_shell(
     p: Palette,
+    state: &AppState,
     preview: &PreviewState,
-    preview_wrap: bool,
     side: PaneSide,
     hair: f32,
 ) -> El {
@@ -767,9 +770,10 @@ fn preview_pane_shell(
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
+        .clip_rounded(0.0)
         .fill(p.preview_bg)
-        .child(preview_header(p, preview, preview_wrap, hair))
-        .child(preview_body(p, preview, preview_wrap, hair))
+        .child(preview_header(p, preview, state.preview_wrap, hair))
+        .child(preview_body(p, state, preview, hair))
 }
 
 fn preview_header(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: f32) -> El {
@@ -784,8 +788,19 @@ fn preview_header(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: 
         PreviewContent::Markdown(md) => Some(md.mode),
         _ => None,
     };
-    let show_wrap = matches!(preview.content, PreviewContent::Text(_))
-        || md_mode == Some(MarkdownViewMode::Source);
+    let mermaid_mode = match &preview.content {
+        PreviewContent::Mermaid(mmd) => Some(mmd.mode),
+        _ => None,
+    };
+    let diff_mode = match &preview.content {
+        PreviewContent::Diff(diff) => Some(diff.mode),
+        _ => None,
+    };
+    let show_wrap = matches!(
+        preview.content,
+        PreviewContent::Text(_) | PreviewContent::Diff(_) | PreviewContent::AnsiLog(_)
+    ) || md_mode == Some(MarkdownViewMode::Source)
+        || mermaid_mode == Some(MermaidViewMode::Source);
 
     let mut actions = row().key("quick-look-actions").center_y().gap(8.0);
     if let Some(mode) = md_mode {
@@ -801,11 +816,10 @@ fn preview_header(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: 
         } else {
             p.text_secondary
         };
-        let mode_caption = if is_source { "Rendered" } else { "Source" };
         let mode_label = if is_source {
-            "Switch to Rendered Markdown"
+            "Raw Markdown Source: On (switch to Rendered)"
         } else {
-            "Switch to Raw Markdown Source"
+            "Raw Markdown Source: Off (switch to Source)"
         };
         actions = actions.child(
             el().key("quick-look-md-mode")
@@ -825,7 +839,95 @@ fn preview_header(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: 
                     s.toggle_markdown_view_mode(tx);
                 })
                 .child(
-                    text(mode_caption)
+                    text("Source")
+                        .font(theme::FONT_META)
+                        .color(mode_text_color)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    if let Some(mode) = mermaid_mode {
+        let is_source = mode == MermaidViewMode::Source;
+        let mode_border = if is_source { p.active_accent } else { p.border };
+        let mode_fill = if is_source {
+            p.preview_badge_hover
+        } else {
+            p.preview_badge_bg
+        };
+        let mode_text_color = if is_source {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        let mode_label = if is_source {
+            "Raw Mermaid Source: On (switch to Rendered)"
+        } else {
+            "Raw Mermaid Source: Off (switch to Source)"
+        };
+        actions = actions.child(
+            el().key("quick-look-mermaid-mode")
+                .role("button")
+                .label(mode_label)
+                .checked(is_source)
+                .focusable(true)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(mode_fill)
+                .hover(p.preview_badge_hover)
+                .press(p.preview_badge_press)
+                .border_sides([hair, hair, hair, hair], mode_border)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.toggle_mermaid_view_mode(tx);
+                })
+                .child(
+                    text("Source")
+                        .font(theme::FONT_META)
+                        .color(mode_text_color)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    if let Some(mode) = diff_mode {
+        let is_split = mode == DiffMode::Split;
+        let mode_border = if is_split { p.active_accent } else { p.border };
+        let mode_fill = if is_split {
+            p.preview_badge_hover
+        } else {
+            p.preview_badge_bg
+        };
+        let mode_text_color = if is_split {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        let mode_label = if is_split {
+            "Split Diff Layout: On (switch to Unified)"
+        } else {
+            "Split Diff Layout: Off (switch to Split)"
+        };
+        actions = actions.child(
+            el().key("quick-look-diff-mode")
+                .role("button")
+                .label(mode_label)
+                .checked(is_split)
+                .focusable(true)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(mode_fill)
+                .hover(p.preview_badge_hover)
+                .press(p.preview_badge_press)
+                .border_sides([hair, hair, hair, hair], mode_border)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.toggle_diff_view_mode(tx);
+                })
+                .child(
+                    text("Split")
                         .font(theme::FONT_META)
                         .color(mode_text_color)
                         .a11y_hidden(),
@@ -951,7 +1053,8 @@ fn preview_header(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: 
         .child(actions)
 }
 
-fn preview_body(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: f32) -> El {
+fn preview_body(p: Palette, state: &AppState, preview: &PreviewState, hair: f32) -> El {
+    let preview_wrap = state.preview_wrap;
     match &preview.content {
         PreviewContent::Loading => {
             preview_status_placeholder(p, "quick-look-loading", "Loading preview…")
@@ -965,6 +1068,13 @@ fn preview_body(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: f3
         }
         PreviewContent::Markdown(md_preview) => {
             preview_markdown_body(p, preview, md_preview, preview_wrap, hair)
+        }
+        PreviewContent::Mermaid(mmd_preview) => {
+            preview_mermaid_body(p, preview, mmd_preview, preview_wrap, hair)
+        }
+        PreviewContent::Diff(diff_meta) => preview_diff_body(p, state, preview, *diff_meta, hair),
+        PreviewContent::AnsiLog(log_meta) => {
+            preview_ansi_log_body(p, state, preview, *log_meta, preview_wrap, hair)
         }
         PreviewContent::Image(img_preview) => preview_image_body(p, preview, img_preview, hair),
         PreviewContent::Pdf(pdf_preview) => preview_pdf_body(p, preview, pdf_preview, hair),
@@ -1082,6 +1192,10 @@ fn preview_text_body(
                     Some(tp) => tp,
                     None => return el().h(theme::CODE_LINE_HEIGHT),
                 },
+                Some(PreviewContent::Mermaid(mmd)) => match mmd.source_cache.as_ref() {
+                    Some(tp) => tp,
+                    None => return el().h(theme::CODE_LINE_HEIGHT),
+                },
                 _ => return el().h(theme::CODE_LINE_HEIGHT),
             };
             let Some(line) = tp.lines.get(index) else {
@@ -1149,6 +1263,9 @@ fn zeropane_markdown_style(p: Palette) -> MarkdownStyle {
         .paragraph_margin(0.0, 10.0)
         .image_margin(12.0, 12.0)
         .code_margin(10.0, 14.0)
+        // Disable rune-mermaid's hover glow overlay so hovering nodes never obscures or shifts
+        // scaled diagram labels and mouse movement over diagrams avoids extra repaints.
+        .diagram_hover(Color::TRANSPARENT, false)
 }
 
 fn preview_markdown_body(
@@ -1225,6 +1342,200 @@ fn preview_markdown_body(
         .child(doc);
 
     container.child(viewport)
+}
+
+fn preview_truncated_banner(p: Palette, shown_bytes: usize, total_bytes: u64, hair: f32) -> El {
+    let shown = fs::format_bytes(shown_bytes as u64);
+    let total = fs::format_bytes(total_bytes);
+    row()
+        .key("quick-look-truncated")
+        .role("status")
+        .w_full()
+        .px(16.0)
+        .py(6.0)
+        .fill(p.preview_banner_bg)
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .child(
+            text(format!(
+                "Showing first {shown} of {total} (truncated for fast preview)"
+            ))
+            .font(theme::FONT_META)
+            .color(p.preview_banner_text)
+            .truncate(),
+        )
+}
+
+fn preview_mermaid_body(
+    p: Palette,
+    preview: &PreviewState,
+    mmd: &MermaidPreview,
+    preview_wrap: bool,
+    hair: f32,
+) -> El {
+    if mmd.mode == MermaidViewMode::Source
+        && let Some(source_tp) = mmd.source_cache.as_ref()
+    {
+        return preview_text_body(p, preview, source_tp, preview_wrap, hair);
+    }
+
+    let mut container = col()
+        .key("quick-look-mermaid-body")
+        .w_full()
+        .min_w(0.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .clip_rounded(0.0);
+
+    if mmd.truncated {
+        container = container.child(preview_truncated_banner(
+            p,
+            mmd.shown_bytes,
+            mmd.total_bytes,
+            hair,
+        ));
+    }
+
+    // Fit typical diagrams inside a half-window preview pane while allowing smooth horizontal
+    // and vertical scrolling for very wide flowcharts without overflowing into the opposite pane.
+    let style = zeropane_markdown_style(p)
+        .diagram_max_width(520.0)
+        .diagram_min_scale(0.5);
+    match mermaid::try_drawing(&mmd.source, &style, 520.0) {
+        Ok(drawing) => {
+            let card_w = drawing.size[0] + 32.0;
+            let card = col()
+                .key("quick-look-mermaid-card")
+                .w(card_w)
+                .min_w(card_w)
+                .padding(16.0)
+                .items_center()
+                .radius(6.0)
+                .fill(drawing.surface)
+                .border_sides([hair, hair, hair, hair], drawing.surface_border)
+                .child(drawing.el);
+            let viewport = col()
+                .key(preview.scroll_key())
+                .role("document")
+                .label(format!("Mermaid diagram preview of {}", preview.entry_name))
+                .w_full()
+                .min_w(0.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .px(20.0)
+                .py(16.0)
+                .scroll_xy()
+                .child(card);
+            container.child(viewport)
+        }
+        Err(err) => {
+            container = container.child(
+                row()
+                    .key("quick-look-mermaid-error")
+                    .role("status")
+                    .w_full()
+                    .px(16.0)
+                    .py(6.0)
+                    .fill(p.conflict_bg)
+                    .border_sides([0.0, 0.0, hair, 0.0], p.conflict_border)
+                    .child(
+                        text(format!("Could not render Mermaid diagram: {err}"))
+                            .font(theme::FONT_META)
+                            .color(p.conflict_accent)
+                            .truncate(),
+                    ),
+            );
+            let viewport = col()
+                .key(preview.scroll_key())
+                .role("document")
+                .label(format!("Mermaid source fallback of {}", preview.entry_name))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(16.0)
+                .py(12.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    text(mmd.source.as_ref())
+                        .font(theme::FONT_CODE)
+                        .color(p.code_text)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                );
+            container.child(viewport)
+        }
+    }
+}
+
+fn preview_diff_body(
+    p: Palette,
+    state: &AppState,
+    preview: &PreviewState,
+    diff_meta: DiffPreviewMeta,
+    hair: f32,
+) -> El {
+    let mut container = col()
+        .key("quick-look-diff-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0);
+
+    if diff_meta.truncated {
+        container = container.child(preview_truncated_banner(
+            p,
+            diff_meta.shown_bytes,
+            diff_meta.total_bytes,
+            hair,
+        ));
+    }
+
+    let kit = Kit::neutral(true);
+    let diff_el = DiffView::new(
+        |s: &AppState| &s.diff_preview_state,
+        |s: &mut AppState| &mut s.diff_preview_state,
+    )
+    .key(preview.scroll_key())
+    .build(state, &kit);
+
+    container.child(col().w_full().grow(1.0).min_h(0.0).child(diff_el))
+}
+
+fn preview_ansi_log_body(
+    p: Palette,
+    state: &AppState,
+    preview: &PreviewState,
+    log_meta: AnsiLogPreviewMeta,
+    preview_wrap: bool,
+    hair: f32,
+) -> El {
+    let mut container = col()
+        .key("quick-look-ansi-log-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0);
+
+    if log_meta.truncated {
+        container = container.child(preview_truncated_banner(
+            p,
+            log_meta.shown_bytes,
+            log_meta.total_bytes,
+            hair,
+        ));
+    }
+
+    let kit = Kit::neutral(true);
+    let log_el = LogView::new(|s: &AppState| &s.ansi_log_state)
+        .style(theme::FONT_CODE)
+        .wrap(preview_wrap)
+        .wrap_anywhere(preview_wrap)
+        .line_numbers(true)
+        .plain()
+        .pad_x(16.0)
+        .pad_y(12.0)
+        .label(format!("ANSI log preview of {}", preview.entry_name))
+        .build(state, &kit);
+
+    container.child(col().w_full().grow(1.0).min_h(0.0).child(log_el))
 }
 
 fn preview_image_body(
@@ -4436,5 +4747,173 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("quick-look-metadata-body").is_some());
+    }
+
+    #[test]
+    fn quick_look_renders_mermaid_diff_and_ansi_log_with_header_toggles_and_fallbacks() {
+        let mut rt = runtime(sample_state());
+
+        // 1. Standalone Mermaid renders diagram, hides Wrap in Rendered mode, and toggles to Source with Wrap.
+        let mmd_entry = DirEntry::from_parts(
+            "flow.mmd".to_owned(),
+            PathBuf::from("/Users/sim/Projects/zeropane/docs/flow.mmd"),
+            EntryKind::File,
+            Some(96),
+            "just now".to_owned(),
+        );
+        rt.state.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &mmd_entry,
+            "Mermaid diagram",
+            PreviewContent::Mermaid(MermaidPreview::rendered(
+                "flowchart LR\n  A[Start] --> B[End]\n",
+                96,
+                false,
+            )),
+        ));
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-mermaid-body").is_some());
+        assert!(rt.find("quick-look-mermaid-card").is_some());
+        assert!(rt.find("quick-look-mermaid-mode").is_some());
+        assert!(rt.find("quick-look-wrap").is_none());
+        assert!(rt.find("quick-look-mermaid-error").is_none());
+
+        // Wide flowchart must stay inside the preview pane origin and enable horizontal scrolling.
+        let wide_mmd = concat!(
+            "flowchart TD\n",
+            "  A[Active Pane Selection] --> B1[Markdown + Mermaid + Local Images]\n",
+            "  A --> B2[Native Mermaid Vector Diagram]\n",
+            "  A --> B3[Virtualized Unified and Split Diff]\n",
+            "  A --> B4[ANSI SGR Colored Build Log]\n",
+            "  A --> B5[CoreGraphics On-Demand PDF Page]\n",
+            "  A --> B6[Zero-Decompress ZIP Central Directory]\n",
+            "  A --> B7[Scaled ImageCache Raster Decode]\n",
+            "  B1 & B2 & B3 & B4 & B5 & B6 & B7 --> Z[Opposite Pane GPU Render]\n",
+        );
+        rt.update(|s, _| {
+            s.preview = Some(PreviewState::ready(
+                PaneSide::Left,
+                &mmd_entry,
+                "Mermaid diagram",
+                PreviewContent::Mermaid(MermaidPreview::rendered(
+                    wide_mmd,
+                    wide_mmd.len() as u64,
+                    false,
+                )),
+            ));
+        });
+        rt.frame(0.0);
+        let card_rect = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("quick-look-mermaid-card"))
+            .expect("mermaid card")
+            .rect;
+        assert!(
+            card_rect[0] >= 0.0,
+            "wide Mermaid card must not overflow left past pane origin, got x={}",
+            card_rect[0]
+        );
+        let (max_x, _) = rt
+            .scroll_max_f64("preview-left-scroll")
+            .expect("mermaid scroll max");
+        assert!(
+            max_x > 10.0,
+            "wide Mermaid diagram should enable horizontal scrolling, got max_x={max_x}"
+        );
+
+        rt.click("quick-look-mermaid-mode");
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-text-body").is_some());
+        assert!(rt.find("quick-look-wrap").is_some());
+
+        // Invalid Mermaid renders error notice + source fallback without crashing.
+        rt.update(|s, _| {
+            s.preview = Some(PreviewState::ready(
+                PaneSide::Right,
+                &mmd_entry,
+                "Mermaid diagram",
+                PreviewContent::Mermaid(MermaidPreview::rendered(
+                    "notAValidDiagramType\n  foo bar\n",
+                    32,
+                    true,
+                )),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-mermaid-error").is_some());
+        assert!(rt.find("quick-look-truncated").is_some());
+
+        // 2. Diff preview shows Split toggle and Wrap toggle, and switches layout on click.
+        let diff_entry = DirEntry::from_parts(
+            "fix.diff".to_owned(),
+            PathBuf::from("/Users/sim/Projects/zeropane/fix.diff"),
+            EntryKind::File,
+            Some(320),
+            "just now".to_owned(),
+        );
+        let parsed = rune_kit_core::diff::parse(concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-let old = 1;\n",
+            "+let new = 2;\n",
+        ));
+        rt.update(|s, _| {
+            s.diff_preview_state.set_files(parsed);
+            s.diff_preview_state.set_mode(DiffMode::Unified);
+            s.diff_preview_state.set_wrap(true);
+            s.preview = Some(PreviewState::ready(
+                PaneSide::Right,
+                &diff_entry,
+                "Diff patch",
+                PreviewContent::Diff(DiffPreviewMeta {
+                    file_count: 1,
+                    additions: 1,
+                    deletions: 1,
+                    total_bytes: 320,
+                    shown_bytes: 320,
+                    truncated: false,
+                    mode: DiffMode::Unified,
+                }),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-diff-body").is_some());
+        assert!(rt.find("quick-look-diff-mode").is_some());
+        assert!(rt.find("quick-look-wrap").is_some());
+
+        rt.click("quick-look-diff-mode");
+        rt.frame(0.0);
+        assert_eq!(rt.state.diff_preview_state.mode(), DiffMode::Split);
+
+        // 3. ANSI log preview renders virtualized LogView with Wrap toggle and truncation banner.
+        let log_entry = DirEntry::from_parts(
+            "build.log".to_owned(),
+            PathBuf::from("/Users/sim/Projects/zeropane/build.log"),
+            EntryKind::File,
+            Some(1_024),
+            "just now".to_owned(),
+        );
+        rt.update(|s, _| {
+            s.ansi_log_state = rune_kit_core::ansi_log::AnsiLog::parse(
+                "\x1b[1;32mPASS\x1b[0m all tests\n\x1b[33mWARN\x1b[0m minor hint\n",
+            );
+            s.preview = Some(PreviewState::ready(
+                PaneSide::Right,
+                &log_entry,
+                "ANSI log",
+                PreviewContent::AnsiLog(AnsiLogPreviewMeta {
+                    total_bytes: 300_000,
+                    shown_bytes: 262_144,
+                    truncated: true,
+                }),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-ansi-log-body").is_some());
+        assert!(rt.find("quick-look-wrap").is_some());
+        assert!(rt.find("quick-look-truncated").is_some());
     }
 }

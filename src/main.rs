@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, TextEdit};
 use rune_highlights::Lang;
+use rune_kit_core::ansi_log::AnsiLog;
+use rune_kit_core::diff::{self, DiffMode};
 
 use crate::app::{
     AppState, BatchProgress, ConflictPrompt, NewFolderMeta, PathJumpMeta, QueuedTransfer,
@@ -27,8 +29,9 @@ use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
 use crate::ops::{ConflictInfo, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{
-    ArchiveEntry, ArchivePreview, ImagePreview, ImageStatus, MarkdownPreview, MetadataPreview,
-    PdfDocumentPreview, PreviewContent, PreviewState,
+    AnsiLogPreviewMeta, ArchiveEntry, ArchivePreview, DiffPreviewMeta, ImagePreview, ImageStatus,
+    MarkdownPreview, MermaidPreview, MetadataPreview, PdfDocumentPreview, PreviewContent,
+    PreviewState,
 };
 
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1200.0, 760.0);
@@ -416,6 +419,11 @@ fn scene_preview_markdown(state: &mut AppState) {
         "    println!(\"Hello, {name}!\");\n",
         "}\n",
         "```\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "  A[Active Pane] -->|Space| B[Quick Look]\n",
+        "  B --> C[Zero Idle Redraws]\n",
+        "```\n\n",
         "![Banner preview](assets/banner.png)\n",
     );
 
@@ -429,6 +437,118 @@ fn scene_preview_markdown(state: &mut AppState) {
             false,
             vec![("assets/banner.png".to_owned(), image)],
         )),
+    ));
+}
+
+fn scene_preview_mermaid(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let entry = DirEntry::from_parts(
+        "architecture.mmd".to_owned(),
+        PathBuf::from("/Users/sim/Projects/zeropane/docs/architecture.mmd"),
+        EntryKind::File,
+        Some(256),
+        "2m ago".to_owned(),
+    );
+    let sample_mmd = concat!(
+        "flowchart TD\n",
+        "  A[Cursor Moves] --> B[Latest Debounce]\n",
+        "  B --> C{Classify File}\n",
+        "  C -->|PDF| D[CoreGraphics Page]\n",
+        "  C -->|Diff| E[Virtualized DiffView]\n",
+        "  C -->|Mermaid| F[Native Rune Diagram]\n",
+        "  D & E & F --> G[0 FPS at Rest]\n",
+    );
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &entry,
+        "Mermaid diagram",
+        PreviewContent::Mermaid(MermaidPreview::rendered(
+            sample_mmd,
+            sample_mmd.len() as u64,
+            false,
+        )),
+    ));
+}
+
+fn scene_preview_diff(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let entry = DirEntry::from_parts(
+        "quick-look-improvements.diff".to_owned(),
+        PathBuf::from("/Users/sim/Projects/zeropane/quick-look-improvements.diff"),
+        EntryKind::File,
+        Some(640),
+        "1m ago".to_owned(),
+    );
+    let sample_diff = concat!(
+        "diff --git a/src/preview.rs b/src/preview.rs\n",
+        "--- a/src/preview.rs\n",
+        "+++ b/src/preview.rs\n",
+        "@@ -410,7 +410,12 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {\n",
+        "     if matches!(ext.as_str(), \"md\" | \"markdown\") {\n",
+        "         return PreviewKind::Markdown { kind_label: \"Markdown document\" };\n",
+        "     }\n",
+        "-    if matches!(ext.as_str(), \"diff\" | \"patch\") {\n",
+        "-        return PreviewKind::PlainText { kind_label: \"Plain text\" };\n",
+        "+    if matches!(ext.as_str(), \"mmd\" | \"mermaid\") {\n",
+        "+        return PreviewKind::Mermaid { kind_label: \"Mermaid diagram\" };\n",
+        "+    }\n",
+        "+    if matches!(ext.as_str(), \"diff\" | \"patch\") {\n",
+        "+        return PreviewKind::Diff { kind_label: \"Diff patch\" };\n",
+        "     }\n",
+    );
+    let files = diff::parse(sample_diff);
+    let file_count = files.len();
+    let (additions, deletions) = preview::count_diff_lines(&files);
+    state.diff_preview_state.set_files(files);
+    state.diff_preview_state.set_mode(DiffMode::Unified);
+    state.diff_preview_state.set_wrap(state.preview_wrap);
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &entry,
+        "Diff patch",
+        PreviewContent::Diff(DiffPreviewMeta {
+            file_count,
+            additions,
+            deletions,
+            total_bytes: sample_diff.len() as u64,
+            shown_bytes: sample_diff.len(),
+            truncated: false,
+            mode: DiffMode::Unified,
+        }),
+    ));
+}
+
+fn scene_preview_ansi_log(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let entry = DirEntry::from_parts(
+        "cargo-test.log".to_owned(),
+        PathBuf::from("/Users/sim/Projects/zeropane/cargo-test.log"),
+        EntryKind::File,
+        Some(512),
+        "just now".to_owned(),
+    );
+    let sample_log = concat!(
+        "\x1b[1;36m   Compiling\x1b[0m zeropane v0.2.4 (/Users/sim/Projects/zeropane)\n",
+        "\x1b[1;32m    Finished\x1b[0m `test` profile [unoptimized + debuginfo] in 1.12s\n",
+        "\x1b[1m     Running\x1b[0m unittests src/main.rs\n",
+        "\n",
+        "test preview::tests::load_pdf_preview ... \x1b[32mok\x1b[0m\n",
+        "test preview::tests::load_mermaid_preview ... \x1b[32mok\x1b[0m\n",
+        "test preview::tests::load_diff_preview ... \x1b[32mok\x1b[0m\n",
+        "test ui::tests::quick_look_ansi_log ... \x1b[33mwarn: slow io\x1b[0m \x1b[32mok\x1b[0m\n",
+        "\n",
+        "test result: \x1b[1;32mok\x1b[0m. 122 passed; \x1b[31m0 failed\x1b[0m; 0 ignored\n",
+    );
+    state.ansi_log_state = AnsiLog::parse(sample_log);
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &entry,
+        "ANSI log",
+        PreviewContent::AnsiLog(AnsiLogPreviewMeta {
+            total_bytes: sample_log.len() as u64,
+            shown_bytes: sample_log.len(),
+            truncated: false,
+        }),
     ));
 }
 
@@ -758,6 +878,9 @@ fn main() {
             ("error", scene_error),
             ("preview-code", scene_preview_code),
             ("preview-markdown", scene_preview_markdown),
+            ("preview-mermaid", scene_preview_mermaid),
+            ("preview-diff", scene_preview_diff),
+            ("preview-ansi-log", scene_preview_ansi_log),
             ("preview-image", scene_preview_image),
             ("preview-pdf", scene_preview_pdf),
             ("preview-archive", scene_preview_archive),

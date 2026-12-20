@@ -12,6 +12,8 @@ use std::time::SystemTime;
 
 use rune::{Image, PageImage, PdfPreview, PdfPreviewError, Span};
 use rune_highlights::{Highlighter, Lang};
+use rune_kit_core::ansi_log::AnsiLog;
+use rune_kit_core::diff::{self, DiffMode, FileDiff, LineKind};
 use rune_kit_core::markdown::{self, Block};
 
 use crate::fs::{self as zfs, DirEntry, EntryKind};
@@ -58,6 +60,15 @@ pub enum PreviewKind {
     Markdown {
         kind_label: &'static str,
     },
+    Mermaid {
+        kind_label: &'static str,
+    },
+    Diff {
+        kind_label: &'static str,
+    },
+    AnsiLog {
+        kind_label: &'static str,
+    },
     PlainText {
         kind_label: &'static str,
     },
@@ -82,6 +93,9 @@ impl PreviewKind {
         match self {
             Self::Code { kind_label, .. }
             | Self::Markdown { kind_label }
+            | Self::Mermaid { kind_label }
+            | Self::Diff { kind_label }
+            | Self::AnsiLog { kind_label }
             | Self::PlainText { kind_label }
             | Self::Image { kind_label }
             | Self::Pdf { kind_label }
@@ -291,12 +305,107 @@ impl PdfDocumentPreview {
     }
 }
 
+/// Active presentation mode for a standalone Quick Look Mermaid preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MermaidViewMode {
+    Rendered,
+    Source,
+}
+
+/// Off-thread loaded Mermaid diagram source handed to the UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MermaidLoaded {
+    pub source: Arc<str>,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+}
+
+/// Active standalone Mermaid diagram preview with lazy raw source highlighting.
+#[derive(Clone, Debug)]
+pub struct MermaidPreview {
+    pub source: Arc<str>,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+    pub mode: MermaidViewMode,
+    pub source_cache: Option<TextPreview>,
+}
+
+impl MermaidPreview {
+    /// Builds a rendered standalone Mermaid preview ready for display or scenes/tests.
+    #[must_use]
+    pub fn rendered(source: impl Into<Arc<str>>, total_bytes: u64, truncated: bool) -> Self {
+        let source = source.into();
+        let shown_bytes = source.len();
+        Self {
+            source,
+            total_bytes,
+            shown_bytes,
+            truncated,
+            mode: MermaidViewMode::Rendered,
+            source_cache: None,
+        }
+    }
+
+    /// Lazily builds and caches raw monospace lines on first switch to `Source` mode (or fallback).
+    pub fn ensure_source_cache(&mut self) -> &TextPreview {
+        self.source_cache.get_or_insert_with(|| {
+            highlight_text_source(&self.source, Lang::PLAIN, self.total_bytes, self.truncated)
+        })
+    }
+}
+
+/// Off-thread parsed unified diff/patch payload handed to the UI thread.
+#[derive(Clone, Debug)]
+pub struct DiffLoaded {
+    pub files: Vec<FileDiff>,
+    pub file_count: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+}
+
+/// Lightweight metadata for an active Quick Look diff preview (rows live in `AppState::diff_preview_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffPreviewMeta {
+    pub file_count: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+    pub mode: DiffMode,
+}
+
+/// Off-thread parsed ANSI-colored log payload handed to the UI thread.
+#[derive(Clone, Debug)]
+pub struct AnsiLogLoaded {
+    pub log: AnsiLog,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+}
+
+/// Lightweight metadata for an active Quick Look ANSI log preview (rows live in `AppState::ansi_log_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnsiLogPreviewMeta {
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+}
+
 /// Body content currently rendered inside the Quick Look pane.
 #[derive(Clone, Debug)]
 pub enum PreviewContent {
     Loading,
     Text(TextPreview),
     Markdown(MarkdownPreview),
+    Mermaid(MermaidPreview),
+    Diff(DiffPreviewMeta),
+    AnsiLog(AnsiLogPreviewMeta),
     Image(ImagePreview),
     Pdf(PdfDocumentPreview),
     Archive(ArchivePreview),
@@ -400,6 +509,13 @@ impl PreviewState {
             PreviewContent::Pdf(pdf) => {
                 parts.push(format_page_count(pdf.page_count));
             }
+            PreviewContent::Diff(diff) => {
+                parts.push(format_diff_summary(
+                    diff.file_count,
+                    diff.additions,
+                    diff.deletions,
+                ));
+            }
             _ => {}
         }
         parts.join(" • ")
@@ -429,6 +545,9 @@ pub struct PreviewOutcome {
 pub enum PreviewPayload {
     Text(TextPreview),
     Markdown(MarkdownLoaded),
+    Mermaid(MermaidLoaded),
+    Diff(Box<DiffLoaded>),
+    AnsiLog(Box<AnsiLogLoaded>),
     /// Signals the UI thread to kick off scaled decoding on `ImageCache` after debounce settles.
     StartImage {
         fallback_meta: MetadataPreview,
@@ -503,6 +622,24 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {
     if matches!(ext.as_str(), "md" | "markdown") {
         return PreviewKind::Markdown {
             kind_label: "Markdown document",
+        };
+    }
+
+    if matches!(ext.as_str(), "mmd" | "mermaid") {
+        return PreviewKind::Mermaid {
+            kind_label: "Mermaid diagram",
+        };
+    }
+
+    if matches!(ext.as_str(), "diff" | "patch") {
+        return PreviewKind::Diff {
+            kind_label: "Diff patch",
+        };
+    }
+
+    if matches!(ext.as_str(), "ansi" | "ans") {
+        return PreviewKind::AnsiLog {
+            kind_label: "ANSI log",
         };
     }
 
@@ -635,7 +772,6 @@ fn classify_code_extension(ext: &str) -> Option<(Lang, &'static str)> {
         "xml" | "plist" | "xsd" => ("xml", "XML document"),
         "zig" | "zon" => ("zig", "Zig source file"),
         "lua" => ("lua", "Lua script"),
-        "diff" | "patch" => ("diff", "Diff patch"),
         "wgsl" => ("wgsl", "WGSL shader"),
         "glsl" | "vert" | "frag" => ("glsl", "GLSL shader"),
         "dockerfile" => ("dockerfile", "Dockerfile"),
@@ -662,6 +798,13 @@ pub fn load_preview(
         }
         PreviewKind::Markdown { kind_label } => {
             load_markdown_preview(path, kind_label, home_dir, now)
+        }
+        PreviewKind::Mermaid { kind_label } => {
+            load_mermaid_preview(path, kind_label, home_dir, now)
+        }
+        PreviewKind::Diff { kind_label } => load_diff_preview(path, kind_label, home_dir, now),
+        PreviewKind::AnsiLog { kind_label } => {
+            load_ansi_log_preview(path, kind_label, home_dir, now)
         }
         PreviewKind::PlainText { kind_label } => {
             load_text_or_binary_preview(path, Lang::PLAIN, kind_label, home_dir, now)
@@ -1173,6 +1316,43 @@ pub fn format_item_count(count: u64) -> String {
 pub fn format_page_count(count: usize) -> String {
     let noun = if count == 1 { "page" } else { "pages" };
     format!("{} {noun}", format_thousands(count as u64))
+}
+
+/// Formats a diff file/line summary for the Quick Look subtitle (e.g., `2 files • +14 −6`).
+#[must_use]
+pub fn format_diff_summary(file_count: usize, additions: usize, deletions: usize) -> String {
+    let noun = if file_count == 1 { "file" } else { "files" };
+    format!(
+        "{} {noun} • +{} −{}",
+        format_thousands(file_count as u64),
+        format_thousands(additions as u64),
+        format_thousands(deletions as u64)
+    )
+}
+
+/// Returns `true` when `source` contains at least one ANSI CSI escape prefix (`ESC [`).
+#[must_use]
+pub fn contains_ansi_csi(source: &str) -> bool {
+    source.as_bytes().windows(2).any(|w| w == b"\x1b[")
+}
+
+/// Counts total added and removed lines across parsed `FileDiff` entries.
+#[must_use]
+pub fn count_diff_lines(files: &[FileDiff]) -> (usize, usize) {
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for file in files {
+        for hunk in &file.hunks {
+            for line in &hunk.lines {
+                match line.kind {
+                    LineKind::Added => additions += 1,
+                    LineKind::Removed => deletions += 1,
+                    LineKind::Context => {}
+                }
+            }
+        }
+    }
+    (additions, deletions)
 }
 
 fn cmp_ascii_case_insensitive(a: &str, b: &str) -> Ordering {
@@ -1690,6 +1870,118 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Reads up to `TEXT_PREVIEW_MAX_BYTES` from a standalone Mermaid file off the UI thread.
+#[must_use]
+pub fn load_mermaid_preview(
+    path: &Path,
+    kind_label: &'static str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+) -> PreviewOutcome {
+    match read_bounded_utf8_text(path, kind_label, home_dir, now) {
+        BoundedUtf8Outcome::Fallback(outcome) => *outcome,
+        BoundedUtf8Outcome::Text {
+            source,
+            total_bytes,
+            truncated,
+        } => {
+            let shown_bytes = source.len();
+            PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size: Some(total_bytes),
+                payload: PreviewPayload::Mermaid(MermaidLoaded {
+                    source: Arc::from(source),
+                    total_bytes,
+                    shown_bytes,
+                    truncated,
+                }),
+            }
+        }
+    }
+}
+
+/// Reads and parses up to `TEXT_PREVIEW_MAX_BYTES` from a `.diff` / `.patch` file off the UI thread.
+///
+/// Falls back cleanly to syntax-highlighted text when the file parses to zero diff entries.
+#[must_use]
+pub fn load_diff_preview(
+    path: &Path,
+    kind_label: &'static str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+) -> PreviewOutcome {
+    match read_bounded_utf8_text(path, kind_label, home_dir, now) {
+        BoundedUtf8Outcome::Fallback(outcome) => *outcome,
+        BoundedUtf8Outcome::Text {
+            source,
+            total_bytes,
+            truncated,
+        } => {
+            let files = diff::parse(&source);
+            if files.is_empty() {
+                let lang = Lang::from_name("diff").unwrap_or(Lang::PLAIN);
+                let preview = highlight_text_source(&source, lang, total_bytes, truncated);
+                return PreviewOutcome {
+                    path: path.to_path_buf(),
+                    kind_label: kind_label.to_owned(),
+                    file_size: Some(total_bytes),
+                    payload: PreviewPayload::Text(preview),
+                };
+            }
+            let file_count = files.len();
+            let (additions, deletions) = count_diff_lines(&files);
+            let shown_bytes = source.len();
+            PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size: Some(total_bytes),
+                payload: PreviewPayload::Diff(Box::new(DiffLoaded {
+                    files,
+                    file_count,
+                    additions,
+                    deletions,
+                    total_bytes,
+                    shown_bytes,
+                    truncated,
+                })),
+            }
+        }
+    }
+}
+
+/// Reads and parses up to `TEXT_PREVIEW_MAX_BYTES` from an ANSI-colored log file off the UI thread.
+#[must_use]
+pub fn load_ansi_log_preview(
+    path: &Path,
+    kind_label: &'static str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+) -> PreviewOutcome {
+    match read_bounded_utf8_text(path, kind_label, home_dir, now) {
+        BoundedUtf8Outcome::Fallback(outcome) => *outcome,
+        BoundedUtf8Outcome::Text {
+            source,
+            total_bytes,
+            truncated,
+        } => {
+            let shown_bytes = source.len();
+            let log = AnsiLog::parse(&source);
+            PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size: Some(total_bytes),
+                payload: PreviewPayload::AnsiLog(Box::new(AnsiLogLoaded {
+                    log,
+                    total_bytes,
+                    shown_bytes,
+                    truncated,
+                })),
+            }
+        }
+    }
+}
+
 /// Reads up to `TEXT_PREVIEW_MAX_BYTES` from `path`, falling back to binary metadata if needed.
 #[must_use]
 pub fn load_text_or_binary_preview(
@@ -1706,6 +1998,21 @@ pub fn load_text_or_binary_preview(
             total_bytes,
             truncated,
         } => {
+            if lang == Lang::PLAIN && contains_ansi_csi(&source) {
+                let shown_bytes = source.len();
+                let log = AnsiLog::parse(&source);
+                return PreviewOutcome {
+                    path: path.to_path_buf(),
+                    kind_label: "ANSI log".to_owned(),
+                    file_size: Some(total_bytes),
+                    payload: PreviewPayload::AnsiLog(Box::new(AnsiLogLoaded {
+                        log,
+                        total_bytes,
+                        shown_bytes,
+                        truncated,
+                    })),
+                };
+            }
             let preview = highlight_text_source(&source, lang, total_bytes, truncated);
             PreviewOutcome {
                 path: path.to_path_buf(),
@@ -2784,6 +3091,181 @@ mod tests {
         assert_eq!(format_page_count(1), "1 page");
         assert_eq!(format_page_count(12), "12 pages");
         assert_eq!(format_page_count(1_250), "1,250 pages");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_path_routes_mermaid_diff_and_ansi_logs_case_insensitively() {
+        assert!(matches!(
+            classify_path(Path::new("/docs/flow.mmd"), EntryKind::File),
+            PreviewKind::Mermaid {
+                kind_label: "Mermaid diagram"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/docs/ARCH.MERMAID"), EntryKind::File),
+            PreviewKind::Mermaid {
+                kind_label: "Mermaid diagram"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/work/fix.diff"), EntryKind::File),
+            PreviewKind::Diff {
+                kind_label: "Diff patch"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/work/CHANGE.PATCH"), EntryKind::File),
+            PreviewKind::Diff {
+                kind_label: "Diff patch"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/logs/build.ansi"), EntryKind::File),
+            PreviewKind::AnsiLog {
+                kind_label: "ANSI log"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/logs/OUT.ANS"), EntryKind::File),
+            PreviewKind::AnsiLog {
+                kind_label: "ANSI log"
+            }
+        ));
+        assert!(contains_ansi_csi("\x1b[32mPASS\x1b[0m"));
+        assert!(!contains_ansi_csi("plain log line without escapes"));
+    }
+
+    #[test]
+    fn load_developer_rich_previews_handles_mermaid_diff_ansi_truncation_and_fallbacks() {
+        let dir = temp_test_dir("dev-rich");
+
+        // 1. Valid standalone Mermaid + 256 KiB truncation + binary fallback
+        let mmd_path = dir.join("arch.mmd");
+        fs::write(&mmd_path, "flowchart LR\n  A[Start] --> B[End]\n").expect("write mmd");
+        match load_preview(&mmd_path, EntryKind::File, None, SystemTime::now()).payload {
+            PreviewPayload::Mermaid(loaded) => {
+                assert!(!loaded.truncated);
+                assert!(loaded.source.contains("flowchart LR"));
+            }
+            other => panic!("expected Mermaid payload, got {other:?}"),
+        }
+
+        let big_mmd = dir.join("big.mermaid");
+        let mut big_mmd_src = String::from("flowchart TD\n");
+        while big_mmd_src.len() < TEXT_PREVIEW_MAX_BYTES + 128 {
+            big_mmd_src.push_str("  A --> B\n");
+        }
+        fs::write(&big_mmd, &big_mmd_src).expect("write big mmd");
+        match load_preview(&big_mmd, EntryKind::File, None, SystemTime::now()).payload {
+            PreviewPayload::Mermaid(loaded) => {
+                assert!(loaded.truncated);
+                assert!(loaded.shown_bytes <= TEXT_PREVIEW_MAX_BYTES);
+            }
+            other => panic!("expected truncated Mermaid payload, got {other:?}"),
+        }
+
+        let bin_mmd = dir.join("bad.mmd");
+        fs::write(&bin_mmd, b"\x00\x01binary").expect("write bin mmd");
+        assert!(matches!(
+            load_preview(&bin_mmd, EntryKind::File, None, SystemTime::now()).payload,
+            PreviewPayload::Metadata(_)
+        ));
+
+        // 2. Valid unified diff + non-diff fallback + 256 KiB truncation + summary formatting
+        let sample_diff = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,4 @@\n",
+            " fn main() {\n",
+            "-    println!(\"old\");\n",
+            "+    println!(\"new\");\n",
+            "+    println!(\"more\");\n",
+            " }\n",
+        );
+        let diff_path = dir.join("change.diff");
+        fs::write(&diff_path, sample_diff).expect("write diff");
+        match load_preview(&diff_path, EntryKind::File, None, SystemTime::now()).payload {
+            PreviewPayload::Diff(loaded) => {
+                assert_eq!(loaded.file_count, 1);
+                assert_eq!(loaded.additions, 2);
+                assert_eq!(loaded.deletions, 1);
+                assert!(!loaded.truncated);
+            }
+            other => panic!("expected Diff payload, got {other:?}"),
+        }
+        assert_eq!(format_diff_summary(1, 2, 1), "1 file • +2 −1");
+        assert_eq!(format_diff_summary(3, 1_200, 45), "3 files • +1,200 −45");
+
+        let non_diff = dir.join("notes.patch");
+        fs::write(&non_diff, "just plain notes, not a unified diff\n").expect("write non-diff");
+        assert!(
+            matches!(
+                load_preview(&non_diff, EntryKind::File, None, SystemTime::now()).payload,
+                PreviewPayload::Text(_)
+            ),
+            "empty/non-diff .patch should fall back to syntax-highlighted text"
+        );
+
+        let big_diff = dir.join("huge.diff");
+        let mut big_diff_src = String::from(sample_diff);
+        while big_diff_src.len() < TEXT_PREVIEW_MAX_BYTES + 128 {
+            big_diff_src.push_str("+extra line\n");
+        }
+        fs::write(&big_diff, &big_diff_src).expect("write huge diff");
+        match load_preview(&big_diff, EntryKind::File, None, SystemTime::now()).payload {
+            PreviewPayload::Diff(loaded) => {
+                assert!(loaded.truncated);
+                assert!(loaded.shown_bytes <= TEXT_PREVIEW_MAX_BYTES);
+            }
+            other => panic!("expected truncated Diff payload, got {other:?}"),
+        }
+
+        // 3. ANSI log (.ansi and auto-detected .log) vs plain .log without escapes
+        let ansi_log = dir.join("cargo-test.log");
+        fs::write(
+            &ansi_log,
+            "\x1b[1;32mPASS\x1b[0m preview::tests\n\x1b[31mFAIL\x1b[0m sample\n",
+        )
+        .expect("write ansi log");
+        let ansi_outcome = load_preview(&ansi_log, EntryKind::File, None, SystemTime::now());
+        assert_eq!(ansi_outcome.kind_label, "ANSI log");
+        match ansi_outcome.payload {
+            PreviewPayload::AnsiLog(loaded) => {
+                assert!(!loaded.truncated);
+                assert_eq!(loaded.log.line_count(), 2);
+                assert_eq!(
+                    loaded.log.plain_text(),
+                    "PASS preview::tests\nFAIL sample\n"
+                );
+            }
+            other => panic!("expected AnsiLog payload for ANSI .log, got {other:?}"),
+        }
+
+        let plain_log = dir.join("plain.log");
+        fs::write(&plain_log, "2026-12-20 INFO started cleanly\n").expect("write plain log");
+        let plain_outcome = load_preview(&plain_log, EntryKind::File, None, SystemTime::now());
+        assert_eq!(plain_outcome.kind_label, "Plain text");
+        assert!(
+            matches!(plain_outcome.payload, PreviewPayload::Text(_)),
+            "plain .log without ANSI escapes must stay on lightweight Text preview"
+        );
+
+        let big_ansi = dir.join("huge.ansi");
+        let mut big_ansi_src = String::new();
+        while big_ansi_src.len() < TEXT_PREVIEW_MAX_BYTES + 128 {
+            big_ansi_src.push_str("\x1b[32mok\x1b[0m line\n");
+        }
+        fs::write(&big_ansi, &big_ansi_src).expect("write huge ansi");
+        match load_preview(&big_ansi, EntryKind::File, None, SystemTime::now()).payload {
+            PreviewPayload::AnsiLog(loaded) => {
+                assert!(loaded.truncated);
+                assert!(loaded.shown_bytes <= TEXT_PREVIEW_MAX_BYTES);
+            }
+            other => panic!("expected truncated AnsiLog payload, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
