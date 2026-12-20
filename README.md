@@ -81,7 +81,7 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 | `Backspace` / `⌘↑` | Navigate to parent directory |
 | Type letters | Type-ahead filename jump (case-insensitive, repeated letter cycles) |
 | `⌘[` / `⌘]` | Navigate Back / Forward in the active pane's directory history |
-| `⇧⌘G` / `⌘L` | Focus inline Go to Folder path bar (`~`, absolute, or relative paths) |
+| `⇧⌘G` / `⌘L` *(or click pane path)* | Focus inline Go to Folder path editor inside the pane header (`~`, absolute, or relative paths) |
 
 ### Preview, Filter & Bookmarks
 
