@@ -20,7 +20,7 @@ use crate::ops::ConflictResolution;
 use crate::pane::{PaneLoadState, PaneSide, ROW_HEIGHT};
 use crate::preview::{
     self, ArchivePreview, ImagePreview, ImageStatus, MarkdownPreview, MarkdownViewMode,
-    MetadataPreview, PreviewContent, PreviewState, TextPreview,
+    MetadataPreview, PdfDocumentPreview, PdfPageStatus, PreviewContent, PreviewState, TextPreview,
 };
 use crate::theme::{self, Palette};
 
@@ -967,6 +967,7 @@ fn preview_body(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: f3
             preview_markdown_body(p, preview, md_preview, preview_wrap, hair)
         }
         PreviewContent::Image(img_preview) => preview_image_body(p, preview, img_preview, hair),
+        PreviewContent::Pdf(pdf_preview) => preview_pdf_body(p, preview, pdf_preview, hair),
         PreviewContent::Archive(archive) => preview_archive_body(p, preview, archive, hair),
         PreviewContent::Metadata(meta) => preview_metadata_body(p, preview, meta, None, hair),
     }
@@ -1270,6 +1271,151 @@ fn preview_image_body(
                     .color(p.text_muted),
             ),
     }
+}
+
+fn preview_pdf_body(p: Palette, preview: &PreviewState, pdf: &PdfDocumentPreview, hair: f32) -> El {
+    if let PdfPageStatus::Error(err) = &pdf.status {
+        return preview_metadata_body(
+            p,
+            preview,
+            &pdf.fallback_meta,
+            Some(format!("Unable to render PDF page: {err}")),
+            hair,
+        );
+    }
+
+    let page_num = preview::format_thousands((pdf.page_index + 1) as u64);
+    let page_total = preview::format_thousands(pdf.page_count as u64);
+
+    let stage = match (&pdf.status, pdf.image.as_ref()) {
+        (PdfPageStatus::Ready([width, height]), Some(img)) => col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(20.0)
+            .py(16.0)
+            .center()
+            .child(
+                el().key("quick-look-pdf-canvas")
+                    .role("img")
+                    .label(format!(
+                        "{} — Page {page_num} of {page_total} ({width} × {height} px)",
+                        preview.entry_name
+                    ))
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .radius(4.0)
+                    .clip_rounded(4.0)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
+            ),
+        _ => preview_status_placeholder(p, "quick-look-pdf-loading", "Rendering page…"),
+    };
+
+    let mut container = col()
+        .key("quick-look-pdf-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(stage);
+
+    if pdf.page_count > 1 {
+        let can_prev = pdf.page_index > 0;
+        let can_next = pdf.page_index + 1 < pdf.page_count;
+
+        let mut prev_btn = el()
+            .key("quick-look-pdf-prev")
+            .role("button")
+            .label("Previous PDF page (Left Arrow)")
+            .focusable(can_prev)
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(5.0)
+            .fill(p.preview_badge_bg)
+            .border_sides([hair, hair, hair, hair], p.border)
+            .child(
+                text("◀ Prev")
+                    .font(theme::FONT_META)
+                    .color(if can_prev {
+                        p.text_primary
+                    } else {
+                        p.text_muted
+                    })
+                    .a11y_hidden(),
+            );
+        if can_prev {
+            prev_btn = prev_btn
+                .hover(p.preview_badge_hover)
+                .press(p.preview_badge_press)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    let _ = s.pdf_prev_page(tx);
+                });
+        }
+
+        let mut next_btn = el()
+            .key("quick-look-pdf-next")
+            .role("button")
+            .label("Next PDF page (Right Arrow)")
+            .focusable(can_next)
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(5.0)
+            .fill(p.preview_badge_bg)
+            .border_sides([hair, hair, hair, hair], p.border)
+            .child(
+                text("Next ▶")
+                    .font(theme::FONT_META)
+                    .color(if can_next {
+                        p.text_primary
+                    } else {
+                        p.text_muted
+                    })
+                    .a11y_hidden(),
+            );
+        if can_next {
+            next_btn = next_btn
+                .hover(p.preview_badge_hover)
+                .press(p.preview_badge_press)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    let _ = s.pdf_next_page(tx);
+                });
+        }
+
+        let bar = row()
+            .key("quick-look-pdf-pagination")
+            .w_full()
+            .px(16.0)
+            .py(8.0)
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .fill(p.pane_header_bg)
+            .border_sides([hair, 0.0, 0.0, 0.0], p.border_subtle)
+            .child(prev_btn)
+            .child(
+                text(format!("Page {page_num} / {page_total}  •  ← / →"))
+                    .key("quick-look-pdf-page-indicator")
+                    .role("status")
+                    .font(theme::FONT_META)
+                    .color(p.text_secondary),
+            )
+            .child(next_btn);
+
+        container = container.child(bar);
+    } else {
+        container = container.child(
+            row().w_full().pb(14.0).center().child(
+                text("Page 1 / 1")
+                    .key("quick-look-pdf-page-indicator")
+                    .font(theme::FONT_META)
+                    .color(p.text_muted),
+            ),
+        );
+    }
+
+    container
 }
 
 fn format_archive_summary(archive: &ArchivePreview) -> String {
@@ -4185,5 +4331,110 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("quick-look-wrap").is_none());
+    }
+
+    #[test]
+    fn quick_look_pdf_body_renders_pagination_buttons_hides_wrap_and_handles_single_page() {
+        let mut rt = runtime(sample_state());
+        let entry = DirEntry::from_parts(
+            "architecture.pdf".to_owned(),
+            PathBuf::from("/Users/sim/Projects/zeropane/docs/architecture.pdf"),
+            EntryKind::File,
+            Some(245_760),
+            "just now".to_owned(),
+        );
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let rgba = vec![245u8; 64 * 96 * 4];
+        let image = cache.rgba(64, 96, rgba);
+        let _ = image.wait();
+
+        let fallback_meta = MetadataPreview {
+            kind_label: "PDF document".to_owned(),
+            size_label: "245.8 KB (245760 bytes)".to_owned(),
+            modified_label: "just now".to_owned(),
+            permissions_label: "rw-r--r-- (0644)".to_owned(),
+            item_count_label: None,
+            display_path: "~/Projects/zeropane/docs/architecture.pdf".to_owned(),
+            note: None,
+        };
+
+        // Multi-page PDF renders canvas + pagination bar and hides Wrap toggle.
+        rt.state.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &entry,
+            "PDF document",
+            PreviewContent::Pdf(PdfDocumentPreview::ready(
+                None,
+                3,
+                0,
+                image.clone(),
+                [64, 96],
+                fallback_meta.clone(),
+            )),
+        ));
+        rt.frame(0.0);
+
+        assert!(rt.find("quick-look-pdf-body").is_some());
+        assert!(rt.find("quick-look-pdf-canvas").is_some());
+        assert!(rt.find("quick-look-pdf-pagination").is_some());
+        assert!(rt.find("quick-look-pdf-prev").is_some());
+        assert!(rt.find("quick-look-pdf-next").is_some());
+        assert!(rt.find("quick-look-wrap").is_none());
+        assert!(rt.find("quick-look-md-mode").is_none());
+
+        // Clicking Next advances from page 0 to page 1.
+        rt.click("quick-look-pdf-next");
+        rt.frame(0.0);
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Pdf(pdf) if pdf.page_index == 1
+        ));
+
+        // Clicking Prev returns to page 0.
+        rt.click("quick-look-pdf-prev");
+        rt.frame(0.0);
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Pdf(pdf) if pdf.page_index == 0
+        ));
+
+        // Single-page PDF omits Prev/Next buttons while showing the Page 1 / 1 caption.
+        rt.update(|s, _| {
+            s.preview = Some(PreviewState::ready(
+                PaneSide::Right,
+                &entry,
+                "PDF document",
+                PreviewContent::Pdf(PdfDocumentPreview::ready(
+                    None,
+                    1,
+                    0,
+                    image.clone(),
+                    [64, 96],
+                    fallback_meta.clone(),
+                )),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-pdf-pagination").is_none());
+        assert!(rt.find("quick-look-pdf-page-indicator").is_some());
+
+        // PDF page error falls back gracefully to metadata body.
+        rt.update(|s, _| {
+            s.preview = Some(PreviewState::ready(
+                PaneSide::Right,
+                &entry,
+                "PDF document",
+                PreviewContent::Pdf(PdfDocumentPreview {
+                    doc: None,
+                    page_count: 3,
+                    page_index: 1,
+                    image: None,
+                    status: PdfPageStatus::Error("corrupt page stream".to_owned()),
+                    fallback_meta: fallback_meta.clone(),
+                }),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-metadata-body").is_some());
     }
 }

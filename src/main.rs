@@ -28,7 +28,7 @@ use crate::ops::{ConflictInfo, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{
     ArchiveEntry, ArchivePreview, ImagePreview, ImageStatus, MarkdownPreview, MetadataPreview,
-    PreviewContent, PreviewState,
+    PdfDocumentPreview, PreviewContent, PreviewState,
 };
 
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1200.0, 760.0);
@@ -297,6 +297,72 @@ fn scene_preview_image(state: &mut AppState) {
             status: ImageStatus::Ready([width, height]),
             fallback_meta,
         }),
+    ));
+}
+
+fn scene_preview_pdf(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let entry = DirEntry::from_parts(
+        "zeropane-architecture.pdf".to_owned(),
+        PathBuf::from("/Users/sim/Projects/zeropane/docs/zeropane-architecture.pdf"),
+        EntryKind::File,
+        Some(428_400),
+        "4m ago".to_owned(),
+    );
+
+    // Build a deterministic portrait white PDF page mockup with header accent and body line bars.
+    let width = 340u32;
+    let height = 440u32;
+    let mut rgba = vec![252u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            let (r, g, b) = if (36..58).contains(&y) && (32..220).contains(&x) {
+                (38, 66, 118) // Title block
+            } else if (68..72).contains(&y) && (32..308).contains(&x) {
+                (205, 214, 228) // Section rule
+            } else if (96..360).contains(&y)
+                && (y - 96) % 22 < 8
+                && (32..if (y / 22) % 3 == 0 { 248 } else { 300 }).contains(&x)
+            {
+                (72, 82, 98) // Simulated text lines
+            } else if (396..404).contains(&y) && (144..196).contains(&x) {
+                (148, 158, 174) // Footer page mark
+            } else {
+                (252, 252, 254) // Paper background
+            };
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let image = cache.rgba(width, height, rgba);
+    let _ = image.wait();
+
+    let fallback_meta = MetadataPreview {
+        kind_label: "PDF document".to_owned(),
+        size_label: "428.4 KB (428400 bytes)".to_owned(),
+        modified_label: "4m ago".to_owned(),
+        permissions_label: "rw-r--r-- (0644)".to_owned(),
+        item_count_label: None,
+        display_path: "~/Projects/zeropane/docs/zeropane-architecture.pdf".to_owned(),
+        note: None,
+    };
+
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &entry,
+        "PDF document",
+        PreviewContent::Pdf(PdfDocumentPreview::ready(
+            None,
+            5,
+            0,
+            image,
+            [width, height],
+            fallback_meta,
+        )),
     ));
 }
 
@@ -693,6 +759,7 @@ fn main() {
             ("preview-code", scene_preview_code),
             ("preview-markdown", scene_preview_markdown),
             ("preview-image", scene_preview_image),
+            ("preview-pdf", scene_preview_pdf),
             ("preview-archive", scene_preview_archive),
             ("preview-metadata", scene_preview_metadata),
             ("conflict-banner", scene_conflict_banner),

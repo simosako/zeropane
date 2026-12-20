@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
@@ -15,7 +16,8 @@ use crate::ops::{self, ConflictInfo, ConflictResolution, OpOutcome, TransferItem
 use crate::pane::{PaneLoadState, PaneSide, PaneState};
 use crate::preview::{
     self, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus, MarkdownPreview, MarkdownViewMode,
-    PreviewContent, PreviewOutcome, PreviewPayload, PreviewState,
+    PdfDocumentPreview, PdfPageOutcome, PdfPageStatus, PreviewContent, PreviewOutcome,
+    PreviewPayload, PreviewState,
 };
 use crate::state_store::{self, MAX_BOOKMARKS, PersistedState};
 use crate::watcher::DirWatcher;
@@ -360,6 +362,7 @@ pub struct AppState {
     /// Owned single-line text editor state for the right pane's inline quick filter (`⌘F`).
     pub right_filter_edit: TextEdit,
     preview_loader: Latest<PreviewOutcome>,
+    pdf_page_loader: Latest<PdfPageOutcome>,
     preview_rev: u64,
     image_cache: Option<ImageCache>,
     last_click: Option<ClickRecord>,
@@ -443,6 +446,7 @@ impl AppState {
             left_filter_edit: TextEdit::default(),
             right_filter_edit: TextEdit::default(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
+            pdf_page_loader: Latest::default(),
             preview_rev: 0,
             image_cache: None,
             last_click: None,
@@ -488,6 +492,7 @@ impl AppState {
             left_filter_edit: TextEdit::default(),
             right_filter_edit: TextEdit::default(),
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
+            pdf_page_loader: Latest::default(),
             preview_rev: 0,
             image_cache: None,
             last_click: None,
@@ -498,9 +503,10 @@ impl AppState {
         }
     }
 
-    /// Attaches Rune's window `Waker` to the off-thread preview loader and image cache (`AppSpec::setup`).
+    /// Attaches Rune's window `Waker` to the off-thread preview loaders and image cache (`AppSpec::setup`).
     pub fn setup(&mut self, waker: Waker) {
         self.preview_loader.set_waker(waker.clone());
+        self.pdf_page_loader.set_waker(waker.clone());
         self.image_cache = Some(ImageCache::new(waker));
     }
 
@@ -512,6 +518,12 @@ impl AppState {
 
         if let Some(outcome) = self.preview_loader.take()
             && self.apply_preview_outcome(outcome, tx)
+        {
+            changed = true;
+        }
+
+        if let Some(page_outcome) = self.pdf_page_loader.take()
+            && self.apply_pdf_page_outcome(page_outcome, tx)
         {
             changed = true;
         }
@@ -616,6 +628,7 @@ impl AppState {
             }
             if self.preview.as_ref().is_some_and(|p| p.target_pane == side) {
                 self.preview_loader.cancel();
+                self.pdf_page_loader.cancel();
                 self.preview = None;
             }
             self.active = side;
@@ -646,6 +659,7 @@ impl AppState {
     /// Closes Quick Look, cancels in-flight work, drops payload memory, and restores opposite scroll.
     pub fn close_preview(&mut self, tx: &mut Tx) {
         self.preview_loader.cancel();
+        self.pdf_page_loader.cancel();
         if let Some(prev) = self.preview.take() {
             let was_markdown = matches!(prev.content, PreviewContent::Markdown(_));
             let target = prev.target_pane;
@@ -727,6 +741,66 @@ impl AppState {
         }
     }
 
+    /// Returns `true` when Quick Look is displaying a multi-page PDF document.
+    #[must_use]
+    pub fn has_multipage_pdf_preview(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| {
+            matches!(
+                &p.content,
+                PreviewContent::Pdf(pdf) if pdf.page_count > 1
+            )
+        })
+    }
+
+    /// Steps a multi-page PDF Quick Look preview backward by one page, clamping at page 0.
+    pub fn pdf_prev_page(&mut self, tx: &mut Tx) -> bool {
+        self.step_pdf_page(-1, tx)
+    }
+
+    /// Steps a multi-page PDF Quick Look preview forward by one page, clamping at the last page.
+    pub fn pdf_next_page(&mut self, tx: &mut Tx) -> bool {
+        self.step_pdf_page(1, tx)
+    }
+
+    fn step_pdf_page(&mut self, delta: isize, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let path = preview.source_path.clone();
+        let PreviewContent::Pdf(pdf) = &mut preview.content else {
+            return false;
+        };
+        if pdf.page_count <= 1 {
+            return false;
+        }
+
+        let max_idx = (pdf.page_count - 1) as isize;
+        let target = (pdf.page_index as isize + delta).clamp(0, max_idx) as usize;
+        if target == pdf.page_index {
+            return false;
+        }
+
+        pdf.page_index = target;
+        let doc = pdf.doc.clone();
+        if let Some(doc) = doc {
+            // Release the previous page image immediately so only one page texture is retained.
+            pdf.image = None;
+            pdf.status = PdfPageStatus::Loading;
+            preview.revision = preview.revision.wrapping_add(1);
+            self.pdf_page_loader
+                .request((path, target, doc), |(p, idx, d)| {
+                    preview::rasterize_pdf_page(p, d, idx)
+                });
+        } else {
+            preview.revision = preview.revision.wrapping_add(1);
+        }
+        tx.instant();
+        true
+    }
+
     /// Refreshes the open Quick Look preview to track the active pane's current selection.
     pub fn refresh_preview_for_active(&mut self, tx: &mut Tx) {
         if self.preview.is_none() {
@@ -734,6 +808,7 @@ impl AppState {
         }
         let target = self.active.opposite();
         self.preview_loader.cancel();
+        self.pdf_page_loader.cancel();
         let was_markdown = self
             .preview
             .as_ref()
@@ -806,6 +881,32 @@ impl AppState {
                     images,
                 ))
             }
+            PreviewPayload::Pdf(loaded) => {
+                let cache = self
+                    .image_cache
+                    .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
+                let dims = [loaded.page_image.width, loaded.page_image.height];
+                let image = cache.rgba(
+                    loaded.page_image.width,
+                    loaded.page_image.height,
+                    loaded.page_image.rgba,
+                );
+                let status = if let Some(err) = image.error() {
+                    PdfPageStatus::Error(err.to_string())
+                } else if image.is_ready() {
+                    PdfPageStatus::Ready(dims)
+                } else {
+                    PdfPageStatus::Loading
+                };
+                PreviewContent::Pdf(PdfDocumentPreview {
+                    doc: Some(loaded.doc),
+                    page_count: loaded.page_count,
+                    page_index: loaded.page_index,
+                    image: Some(image),
+                    status,
+                    fallback_meta: loaded.fallback_meta,
+                })
+            }
             PreviewPayload::Archive(archive) => PreviewContent::Archive(archive),
             PreviewPayload::Metadata(meta) => PreviewContent::Metadata(meta),
             PreviewPayload::Error(msg) => PreviewContent::Error(msg),
@@ -848,6 +949,50 @@ impl AppState {
         true
     }
 
+    /// Applies an off-thread `PdfPageOutcome` if Quick Look is still showing the matching PDF and page.
+    pub fn apply_pdf_page_outcome(&mut self, outcome: PdfPageOutcome, tx: &mut Tx) -> bool {
+        let matches_target = self.preview.as_ref().is_some_and(|preview| {
+            preview.source_path == outcome.path
+                && matches!(
+                    &preview.content,
+                    PreviewContent::Pdf(pdf) if pdf.page_index == outcome.page_index
+                )
+        });
+        if !matches_target {
+            return false;
+        }
+
+        let uploaded = match outcome.result {
+            Ok(page_image) => {
+                let cache = self
+                    .image_cache
+                    .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
+                let dims = [page_image.width, page_image.height];
+                let image = cache.rgba(page_image.width, page_image.height, page_image.rgba);
+                let status = if let Some(err) = image.error() {
+                    PdfPageStatus::Error(err.to_string())
+                } else if image.is_ready() {
+                    PdfPageStatus::Ready(dims)
+                } else {
+                    PdfPageStatus::Loading
+                };
+                (Some(image), status)
+            }
+            Err(err) => (None, PdfPageStatus::Error(err)),
+        };
+
+        let rev = self.next_preview_rev();
+        if let Some(preview) = self.preview.as_mut()
+            && let PreviewContent::Pdf(pdf) = &mut preview.content
+        {
+            pdf.image = uploaded.0;
+            pdf.status = uploaded.1;
+            preview.revision = rev;
+        }
+        tx.instant();
+        true
+    }
+
     fn poll_image_readiness(&mut self) -> bool {
         let Some(preview) = self.preview.as_mut() else {
             return false;
@@ -866,6 +1011,26 @@ impl AppState {
                 if img.image.is_ready() {
                     let dims = img.image.size().unwrap_or([0, 0]);
                     img.status = ImageStatus::Ready(dims);
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                false
+            }
+            PreviewContent::Pdf(pdf) => {
+                if pdf.status != PdfPageStatus::Loading {
+                    return false;
+                }
+                let Some(img) = pdf.image.as_ref() else {
+                    return false;
+                };
+                if let Some(err) = img.error() {
+                    pdf.status = PdfPageStatus::Error(err.to_string());
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                if img.is_ready() {
+                    let dims = img.size().unwrap_or([0, 0]);
+                    pdf.status = PdfPageStatus::Ready(dims);
                     preview.revision = preview.revision.wrapping_add(1);
                     return true;
                 }
@@ -3528,6 +3693,16 @@ impl AppState {
                         self.refresh_preview_for_active(tx);
                     }
                 }
+                true
+            }
+            Key::Left if no_mods && self.has_multipage_pdf_preview() => {
+                self.clear_type_ahead();
+                self.pdf_prev_page(tx);
+                true
+            }
+            Key::Right if no_mods && self.has_multipage_pdf_preview() => {
+                self.clear_type_ahead();
+                self.pdf_next_page(tx);
                 true
             }
             Key::Home if no_mods => {
@@ -6946,6 +7121,162 @@ mod tests {
             rt.state.preview_wrap,
             "Option+Z must not toggle preview wrap while an inline text field has focus"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn build_test_pdf(page_count: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(2 + page_count);
+        offsets.push(out.len());
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets.push(out.len());
+        let kids: String = (0..page_count)
+            .map(|i| format!("{} 0 R", 3 + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.extend_from_slice(
+            format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n")
+                .as_bytes(),
+        );
+        for i in 0..page_count {
+            offsets.push(out.len());
+            let obj_num = 3 + i;
+            out.extend_from_slice(
+                format!(
+                    "{obj_num} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 280] >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+        }
+        let xref_offset = out.len();
+        let total_objs = 1 + offsets.len();
+        out.extend_from_slice(format!("xref\n0 {total_objs}\n").as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn pdf_preview_paginates_clamps_discards_stale_and_respects_focus_guards() {
+        let (root, left, right) = temp_workspace("pdf-preview-pagination");
+        let pdf_path = left.join("manual.pdf");
+        std::fs::write(&pdf_path, build_test_pdf(3)).expect("write 3-page pdf");
+
+        let state = real_dir_state(&left, &right);
+        let spec = AppSpec::new("test", (1200.0, 760.0), fixture_state, crate::ui::view);
+        let mut rt = App::new(spec)
+            .init(move || state)
+            .on_key_capture(AppState::on_key_capture)
+            .headless_runtime((1200.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Select manual.pdf (index 1 after `..`) and open Quick Look.
+        let _ = rt.state.left.select_index(1);
+        rt.update(|s, tx| s.toggle_preview(tx));
+        let outcome = preview::load_preview(&pdf_path, EntryKind::File, None, SystemTime::now());
+        rt.update(|s, tx| {
+            assert!(s.apply_preview_outcome(outcome, tx));
+        });
+
+        let doc = match &rt.state.preview.as_ref().expect("preview open").content {
+            PreviewContent::Pdf(pdf) => {
+                assert_eq!(pdf.page_count, 3);
+                assert_eq!(pdf.page_index, 0);
+                let img = pdf.image.as_ref().expect("page 0 image");
+                let _ = img.wait();
+                pdf.doc.clone().expect("pdf doc handle")
+            }
+            other => panic!("expected Pdf preview, got {other:?}"),
+        };
+        assert!(
+            rt.state
+                .preview
+                .as_ref()
+                .expect("preview")
+                .subtitle()
+                .contains("3 pages")
+        );
+
+        // Poll transitions page 0 to Ready, and a second poll settles cleanly to false (0 idle redraws).
+        assert!(rt.state.poll_image_readiness());
+        assert!(!rt.state.poll_image_readiness());
+
+        // Left arrow at page 0 clamps cleanly without changing page_index.
+        send_key(&mut rt, Key::Left, Mods::default());
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Pdf(pdf) if pdf.page_index == 0
+        ));
+
+        // Right arrow steps to page 1 and drops previous page image while loading.
+        send_key(&mut rt, Key::Right, Mods::default());
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Pdf(pdf) if pdf.page_index == 1 && pdf.status == PdfPageStatus::Loading && pdf.image.is_none()
+        ));
+
+        // Stale page outcomes (wrong page index or wrong path) are discarded.
+        let stale_index = preview::rasterize_pdf_page(pdf_path.clone(), Arc::clone(&doc), 0);
+        let stale_path = preview::rasterize_pdf_page(left.join("other.pdf"), Arc::clone(&doc), 1);
+        rt.update(|s, tx| {
+            assert!(!s.apply_pdf_page_outcome(stale_index, tx));
+            assert!(!s.apply_pdf_page_outcome(stale_path, tx));
+        });
+
+        // Matching page 1 outcome applies cleanly and settles.
+        let fresh_page1 = preview::rasterize_pdf_page(pdf_path.clone(), Arc::clone(&doc), 1);
+        rt.update(|s, tx| {
+            assert!(s.apply_pdf_page_outcome(fresh_page1, tx));
+        });
+        if let PreviewContent::Pdf(pdf) = &rt.state.preview.as_ref().expect("preview").content {
+            let _ = pdf.image.as_ref().expect("page 1 image").wait();
+        }
+        assert!(rt.state.poll_image_readiness());
+        assert!(!rt.state.poll_image_readiness());
+
+        // Inline text focus prevents ArrowLeft/ArrowRight from turning PDF pages.
+        rt.update(|s, tx| s.open_path_jump(tx));
+        rt.frame(0.0);
+        send_key(&mut rt, Key::Right, Mods::default());
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Pdf(pdf) if pdf.page_index == 1
+        ));
+        rt.update(|s, tx| s.cancel_path_jump(tx));
+        rt.frame(0.0);
+
+        // Bookmarks popover also shields ArrowRight from turning PDF pages.
+        rt.update(|s, tx| {
+            let _ = s.toggle_bookmarks_popover(tx);
+        });
+        send_key(&mut rt, Key::Right, Mods::default());
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Pdf(pdf) if pdf.page_index == 1
+        ));
+        rt.state.close_bookmarks_popover();
+
+        // Step to last page (2) and confirm upper clamp.
+        send_key(&mut rt, Key::Right, Mods::default());
+        send_key(&mut rt, Key::Right, Mods::default());
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Pdf(pdf) if pdf.page_index == 2
+        ));
+
+        // Closing Quick Look releases the PDF preview payload.
+        rt.update(|s, tx| s.close_preview(tx));
+        assert!(rt.state.preview.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

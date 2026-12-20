@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use rune::{Image, Span};
+use rune::{Image, PageImage, PdfPreview, PdfPreviewError, Span};
 use rune_highlights::{Highlighter, Lang};
 use rune_kit_core::markdown::{self, Block};
 
@@ -42,6 +42,12 @@ pub const ARCHIVE_CD_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum distinct local images decoded per Markdown preview.
 pub const MARKDOWN_MAX_LOCAL_IMAGES: usize = 16;
 
+/// Maximum pixel length on the longer edge when rasterizing a PDF preview page (960 pt × 2x Retina).
+pub const PDF_PREVIEW_MAX_EDGE_PX: u32 = 1_920;
+
+/// Maximum PDF file size accepted for Quick Look preview (matches Rune's 64 MiB CoreGraphics cap).
+pub const PDF_PREVIEW_MAX_BYTES: usize = PdfPreview::MAX_INPUT_BYTES;
+
 /// High-level preview rendering classification for a filesystem entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewKind {
@@ -56,6 +62,9 @@ pub enum PreviewKind {
         kind_label: &'static str,
     },
     Image {
+        kind_label: &'static str,
+    },
+    Pdf {
         kind_label: &'static str,
     },
     Archive {
@@ -75,6 +84,7 @@ impl PreviewKind {
             | Self::Markdown { kind_label }
             | Self::PlainText { kind_label }
             | Self::Image { kind_label }
+            | Self::Pdf { kind_label }
             | Self::Archive { kind_label }
             | Self::Metadata { kind_label } => kind_label,
         }
@@ -219,6 +229,68 @@ impl MarkdownPreview {
     }
 }
 
+/// Render lifecycle of the active page inside a Quick Look PDF preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PdfPageStatus {
+    Loading,
+    Ready([u32; 2]),
+    Error(String),
+}
+
+/// Off-thread opened PDF document and initial rasterized page handed to the UI thread.
+#[derive(Clone, Debug)]
+pub struct PdfLoaded {
+    pub doc: Arc<PdfPreview>,
+    pub page_count: usize,
+    pub page_index: usize,
+    pub page_image: PageImage,
+    pub fallback_meta: MetadataPreview,
+}
+
+/// Off-thread rasterization result for an on-demand PDF page turn.
+#[derive(Clone, Debug)]
+pub struct PdfPageOutcome {
+    pub path: PathBuf,
+    pub page_index: usize,
+    pub result: Result<PageImage, String>,
+}
+
+/// Active Quick Look PDF preview state retaining only the currently displayed page image.
+#[derive(Clone, Debug)]
+pub struct PdfDocumentPreview {
+    /// Opened CoreGraphics PDF handle (`None` for deterministic headless scenes/tests).
+    pub doc: Option<Arc<PdfPreview>>,
+    pub page_count: usize,
+    pub page_index: usize,
+    pub image: Option<Image>,
+    pub status: PdfPageStatus,
+    pub fallback_meta: MetadataPreview,
+}
+
+impl PdfDocumentPreview {
+    /// Builds a deterministic ready PDF preview for headless scenes and unit tests.
+    #[must_use]
+    pub fn ready(
+        doc: Option<Arc<PdfPreview>>,
+        page_count: usize,
+        page_index: usize,
+        image: Image,
+        dims: [u32; 2],
+        fallback_meta: MetadataPreview,
+    ) -> Self {
+        let clamped_count = page_count.max(1);
+        let clamped_index = page_index.min(clamped_count - 1);
+        Self {
+            doc,
+            page_count: clamped_count,
+            page_index: clamped_index,
+            image: Some(image),
+            status: PdfPageStatus::Ready(dims),
+            fallback_meta,
+        }
+    }
+}
+
 /// Body content currently rendered inside the Quick Look pane.
 #[derive(Clone, Debug)]
 pub enum PreviewContent {
@@ -226,6 +298,7 @@ pub enum PreviewContent {
     Text(TextPreview),
     Markdown(MarkdownPreview),
     Image(ImagePreview),
+    Pdf(PdfDocumentPreview),
     Archive(ArchivePreview),
     Metadata(MetadataPreview),
     Empty,
@@ -324,6 +397,9 @@ impl PreviewState {
             PreviewContent::Archive(archive) => {
                 parts.push(format_item_count(archive.total_entries));
             }
+            PreviewContent::Pdf(pdf) => {
+                parts.push(format_page_count(pdf.page_count));
+            }
             _ => {}
         }
         parts.join(" • ")
@@ -357,6 +433,7 @@ pub enum PreviewPayload {
     StartImage {
         fallback_meta: MetadataPreview,
     },
+    Pdf(Box<PdfLoaded>),
     Archive(ArchivePreview),
     Metadata(MetadataPreview),
     Error(String),
@@ -407,6 +484,12 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {
 
     if let Some(kind_label) = classify_image_extension(&ext) {
         return PreviewKind::Image { kind_label };
+    }
+
+    if ext == "pdf" {
+        return PreviewKind::Pdf {
+            kind_label: "PDF document",
+        };
     }
 
     if let Some(kind_label) = classify_archive_extension(&ext) {
@@ -493,6 +576,7 @@ fn classify_image_extension(ext: &str) -> Option<&'static str> {
         "webp" => Some("WebP image"),
         "bmp" => Some("BMP image"),
         "ico" => Some("ICO icon"),
+        "icns" => Some("macOS Icon"),
         "svg" | "svgz" => Some("SVG vector image"),
         _ => None,
     }
@@ -507,7 +591,6 @@ fn classify_archive_extension(ext: &str) -> Option<&'static str> {
 
 fn classify_unsupported_binary_extension(ext: &str) -> Option<&'static str> {
     match ext {
-        "pdf" => Some("PDF document"),
         "dmg" => Some("macOS Disk Image"),
         "pkg" => Some("macOS Installer Package"),
         "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => Some("Archive file"),
@@ -518,7 +601,7 @@ fn classify_unsupported_binary_extension(ext: &str) -> Option<&'static str> {
         "wasm" | "o" | "a" | "dylib" | "so" | "exe" | "dll" | "bin" | "class" | "jar" => {
             Some("Binary file")
         }
-        "icns" | "heic" | "heif" | "avif" | "psd" => Some("Image file"),
+        "heic" | "heif" | "avif" | "psd" => Some("Image file"),
         _ => None,
     }
 }
@@ -584,6 +667,7 @@ pub fn load_preview(
             load_text_or_binary_preview(path, Lang::PLAIN, kind_label, home_dir, now)
         }
         PreviewKind::Image { kind_label } => load_image_handoff(path, kind_label, home_dir, now),
+        PreviewKind::Pdf { kind_label } => load_pdf_preview(path, kind_label, home_dir, now),
         PreviewKind::Archive { kind_label } => load_zip_preview(path, kind_label, home_dir, now),
         PreviewKind::Metadata { kind_label } => {
             let note = match entry_kind {
@@ -1084,6 +1168,13 @@ pub fn format_item_count(count: u64) -> String {
     format!("{} {noun}", format_thousands(count))
 }
 
+/// Formats a PDF page count with singular/plural noun and thousands separators (e.g., `1 page`, `12 pages`).
+#[must_use]
+pub fn format_page_count(count: usize) -> String {
+    let noun = if count == 1 { "page" } else { "pages" };
+    format!("{} {noun}", format_thousands(count as u64))
+}
+
 fn cmp_ascii_case_insensitive(a: &str, b: &str) -> Ordering {
     for (ba, bb) in a.bytes().zip(b.bytes()) {
         let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
@@ -1136,6 +1227,181 @@ fn load_image_handoff(
             file_size: meta_outcome.file_size,
             payload: other,
         },
+    }
+}
+
+/// Opens a bounded PDF file off the UI thread and rasterizes its first page for Quick Look.
+#[must_use]
+pub fn load_pdf_preview(
+    path: &Path,
+    kind_label: &'static str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+) -> PreviewOutcome {
+    load_pdf_preview_with_limit(path, kind_label, home_dir, now, PDF_PREVIEW_MAX_BYTES)
+}
+
+fn load_pdf_preview_with_limit(
+    path: &Path,
+    kind_label: &'static str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+    max_bytes: usize,
+) -> PreviewOutcome {
+    let meta_outcome =
+        load_metadata_outcome(path, EntryKind::File, kind_label, home_dir, now, None);
+    let (mut fallback_meta, file_size) = match meta_outcome.payload {
+        PreviewPayload::Metadata(meta) => (meta, meta_outcome.file_size),
+        PreviewPayload::Error(err) => {
+            return PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size: None,
+                payload: PreviewPayload::Error(err),
+            };
+        }
+        other => {
+            return PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size: meta_outcome.file_size,
+                payload: other,
+            };
+        }
+    };
+
+    if file_size.is_some_and(|len| len > max_bytes as u64) {
+        fallback_meta.note = Some(pdf_size_limit_note(max_bytes));
+        return PreviewOutcome {
+            path: path.to_path_buf(),
+            kind_label: kind_label.to_owned(),
+            file_size,
+            payload: PreviewPayload::Metadata(fallback_meta),
+        };
+    }
+
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size: None,
+                payload: PreviewPayload::Error(format_read_error(path, &err)),
+            };
+        }
+    };
+
+    if bytes.len() > max_bytes {
+        fallback_meta.note = Some(pdf_size_limit_note(max_bytes));
+        return PreviewOutcome {
+            path: path.to_path_buf(),
+            kind_label: kind_label.to_owned(),
+            file_size: Some(bytes.len() as u64),
+            payload: PreviewPayload::Metadata(fallback_meta),
+        };
+    }
+
+    let doc = match PdfPreview::open(Arc::from(bytes)) {
+        Ok(doc) => Arc::new(doc),
+        Err(err) => {
+            fallback_meta.note = Some(pdf_error_note(&err));
+            return PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size,
+                payload: PreviewPayload::Metadata(fallback_meta),
+            };
+        }
+    };
+
+    let page_count = doc.page_count();
+    if page_count == 0 {
+        fallback_meta.note = Some(pdf_error_note(&PdfPreviewError::InvalidPdf));
+        return PreviewOutcome {
+            path: path.to_path_buf(),
+            kind_label: kind_label.to_owned(),
+            file_size,
+            payload: PreviewPayload::Metadata(fallback_meta),
+        };
+    }
+
+    let page_image = match doc.rasterize(0, PDF_PREVIEW_MAX_EDGE_PX) {
+        Ok(img) => img,
+        Err(err) => {
+            fallback_meta.note = Some(pdf_error_note(&err));
+            return PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size,
+                payload: PreviewPayload::Metadata(fallback_meta),
+            };
+        }
+    };
+
+    PreviewOutcome {
+        path: path.to_path_buf(),
+        kind_label: kind_label.to_owned(),
+        file_size,
+        payload: PreviewPayload::Pdf(Box::new(PdfLoaded {
+            doc,
+            page_count,
+            page_index: 0,
+            page_image,
+            fallback_meta,
+        })),
+    }
+}
+
+/// Rasterizes a single zero-based PDF page off the UI thread for on-demand pagination.
+#[must_use]
+pub fn rasterize_pdf_page(
+    path: PathBuf,
+    doc: Arc<PdfPreview>,
+    page_index: usize,
+) -> PdfPageOutcome {
+    let result = doc
+        .rasterize(page_index, PDF_PREVIEW_MAX_EDGE_PX)
+        .map_err(|err| err.to_string());
+    PdfPageOutcome {
+        path,
+        page_index,
+        result,
+    }
+}
+
+fn pdf_size_limit_note(max_bytes: usize) -> String {
+    if max_bytes == PDF_PREVIEW_MAX_BYTES {
+        "PDF exceeds the 64 MiB quick preview limit — press Return to open with the default macOS app."
+            .to_owned()
+    } else {
+        format!(
+            "PDF exceeds the {} quick preview limit — press Return to open with the default macOS app.",
+            zfs::format_bytes(max_bytes as u64)
+        )
+    }
+}
+
+fn pdf_error_note(err: &PdfPreviewError) -> String {
+    match err {
+        PdfPreviewError::TooLarge => pdf_size_limit_note(PDF_PREVIEW_MAX_BYTES),
+        PdfPreviewError::InvalidPdf => {
+            "PDF is password-protected, empty, or malformed — press Return to open with the default macOS app."
+                .to_owned()
+        }
+        PdfPreviewError::Unsupported => {
+            "PDF preview is unavailable on this target — press Return to open with the default macOS app."
+                .to_owned()
+        }
+        PdfPreviewError::InvalidDimensions
+        | PdfPreviewError::PageOutOfRange
+        | PdfPreviewError::RenderFailed => {
+            "Unable to render PDF page — press Return to open with the default macOS app."
+                .to_owned()
+        }
+        _ => format!(
+            "Unable to preview PDF ({err}) — press Return to open with the default macOS app."
+        ),
     }
 }
 
@@ -2362,6 +2628,162 @@ mod tests {
             }
             other => panic!("expected Metadata fallback for binary .md, got {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_minimal_pdf(page_count: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+
+        let mut offsets = Vec::with_capacity(2 + page_count);
+
+        // Object 1: Catalog
+        offsets.push(out.len());
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        // Object 2: Pages
+        offsets.push(out.len());
+        let kids: String = (0..page_count)
+            .map(|i| format!("{} 0 R", 3 + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.extend_from_slice(
+            format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n")
+                .as_bytes(),
+        );
+
+        // Objects 3..: Page entries with distinct media box sizes so page 0 and page 1 differ
+        for i in 0..page_count {
+            offsets.push(out.len());
+            let obj_num = 3 + i;
+            let (w, h) = if i % 2 == 0 { (200, 300) } else { (300, 200) };
+            out.extend_from_slice(
+                format!(
+                    "{obj_num} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+        }
+
+        let xref_offset = out.len();
+        let total_objs = 1 + offsets.len();
+        out.extend_from_slice(format!("xref\n0 {total_objs}\n").as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn classify_path_routes_icns_and_pdf_case_insensitively() {
+        assert!(matches!(
+            classify_path(Path::new("/Applications/AppIcon.icns"), EntryKind::File),
+            PreviewKind::Image {
+                kind_label: "macOS Icon"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/Applications/APPICON.ICNS"), EntryKind::File),
+            PreviewKind::Image {
+                kind_label: "macOS Icon"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/docs/manual.pdf"), EntryKind::File),
+            PreviewKind::Pdf {
+                kind_label: "PDF document"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/docs/REPORT.PDF"), EntryKind::File),
+            PreviewKind::Pdf {
+                kind_label: "PDF document"
+            }
+        ));
+    }
+
+    #[test]
+    fn load_pdf_preview_renders_pages_and_falls_back_on_oversized_or_invalid_inputs() {
+        let dir = temp_test_dir("pdf");
+
+        // 1. Valid 2-page PDF opens off-thread, rasterizes page 0, and supports page 1 rasterization
+        let pdf_path = dir.join("guide.pdf");
+        let pdf_bytes = build_minimal_pdf(2);
+        fs::write(&pdf_path, &pdf_bytes).expect("write valid pdf");
+
+        let outcome = load_preview(&pdf_path, EntryKind::File, None, SystemTime::now());
+        assert_eq!(outcome.kind_label, "PDF document");
+        assert_eq!(outcome.file_size, Some(pdf_bytes.len() as u64));
+
+        match outcome.payload {
+            PreviewPayload::Pdf(loaded) => {
+                assert_eq!(loaded.page_count, 2);
+                assert_eq!(loaded.page_index, 0);
+                // Page 0 is portrait 200x300 -> height is longer edge (1920), width < height
+                assert_eq!(loaded.page_image.height, PDF_PREVIEW_MAX_EDGE_PX);
+                assert!(loaded.page_image.width < loaded.page_image.height);
+                assert_eq!(
+                    loaded.page_image.rgba.len(),
+                    (loaded.page_image.width as usize) * (loaded.page_image.height as usize) * 4
+                );
+
+                // Page 1 is landscape 300x200 -> width is longer edge (1920), width > height
+                let page1 = rasterize_pdf_page(pdf_path.clone(), Arc::clone(&loaded.doc), 1);
+                assert_eq!(page1.page_index, 1);
+                let img1 = page1.result.expect("page 1 rasterization");
+                assert_eq!(img1.width, PDF_PREVIEW_MAX_EDGE_PX);
+                assert!(img1.width > img1.height);
+            }
+            other => panic!("expected Pdf payload for valid PDF, got {other:?}"),
+        }
+
+        // 2. Oversized PDF pre-check falls back to metadata without reading full file
+        let oversized =
+            load_pdf_preview_with_limit(&pdf_path, "PDF document", None, SystemTime::now(), 32);
+        match oversized.payload {
+            PreviewPayload::Metadata(meta) => {
+                assert_eq!(meta.kind_label, "PDF document");
+                assert!(
+                    meta.note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("exceeds") && n.contains("limit")),
+                    "unexpected oversized note: {:?}",
+                    meta.note
+                );
+            }
+            other => panic!("expected Metadata fallback for oversized PDF, got {other:?}"),
+        }
+
+        // 3. Corrupt / non-PDF file falls back to metadata cleanly
+        let bad_pdf = dir.join("broken.pdf");
+        fs::write(&bad_pdf, b"not a real pdf document").expect("write bad pdf");
+        let bad_outcome = load_preview(&bad_pdf, EntryKind::File, None, SystemTime::now());
+        match bad_outcome.payload {
+            PreviewPayload::Metadata(meta) => {
+                assert_eq!(meta.kind_label, "PDF document");
+                assert!(
+                    meta.note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("password-protected, empty, or malformed")),
+                    "unexpected corrupt note: {:?}",
+                    meta.note
+                );
+            }
+            other => panic!("expected Metadata fallback for corrupt PDF, got {other:?}"),
+        }
+
+        // 4. Page count formatting helper
+        assert_eq!(format_page_count(1), "1 page");
+        assert_eq!(format_page_count(12), "12 pages");
+        assert_eq!(format_page_count(1_250), "1,250 pages");
 
         let _ = fs::remove_dir_all(&dir);
     }
