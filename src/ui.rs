@@ -6,24 +6,24 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rune::{
-    Align, Color, Cx, El, GrowthSpec, Key, Mods, PointerPress, ScrollPos, ScrollSpec, Side,
-    SurfaceFit, col, el, rich, row, text, text_input,
+    Align, Color, Cx, El, GrowthSpec, Key, Mods, PlayerState, PointerPress, ScrollPos, ScrollSpec,
+    Side, SurfaceFit, col, el, rich, row, text, text_input,
 };
 use rune_kit_core::ansi_log::LogView;
 use rune_kit_core::diff::{DiffMode, DiffView};
-use rune_kit_core::{Kit, Markdown, MarkdownStyle, MissingImage, mermaid};
+use rune_kit_core::{ControlSize, Kit, Markdown, MarkdownStyle, MissingImage, Slider, mermaid};
 
 use crate::app::{
-    AppState, BookmarksPopoverState, ConflictPrompt, NEW_FOLDER_INPUT_KEY, NewFolderMeta,
-    PATH_JUMP_INPUT_KEY, PathJumpMeta, RENAME_INPUT_KEY, RenameMeta,
+    AppState, BookmarksPopoverState, ConflictPrompt, MEDIA_SEEK_STEP_SECS, NEW_FOLDER_INPUT_KEY,
+    NewFolderMeta, PATH_JUMP_INPUT_KEY, PathJumpMeta, RENAME_INPUT_KEY, RenameMeta,
 };
 use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
 use crate::ops::ConflictResolution;
 use crate::pane::{PaneLoadState, PaneSide, ROW_HEIGHT};
 use crate::preview::{
     self, AnsiLogPreviewMeta, ArchivePreview, DiffPreviewMeta, ImagePreview, ImageStatus,
-    MarkdownPreview, MarkdownViewMode, MermaidPreview, MermaidViewMode, MetadataPreview,
-    PdfDocumentPreview, PdfPageStatus, PreviewContent, PreviewState, TextPreview,
+    MarkdownPreview, MarkdownViewMode, MediaKind, MediaPreview, MermaidPreview, MermaidViewMode,
+    MetadataPreview, PdfDocumentPreview, PdfPageStatus, PreviewContent, PreviewState, TextPreview,
 };
 use crate::theme::{self, Palette};
 
@@ -1078,6 +1078,7 @@ fn preview_body(p: Palette, state: &AppState, preview: &PreviewState, hair: f32)
         }
         PreviewContent::Image(img_preview) => preview_image_body(p, preview, img_preview, hair),
         PreviewContent::Pdf(pdf_preview) => preview_pdf_body(p, preview, pdf_preview, hair),
+        PreviewContent::Media(media) => preview_media_body(p, preview, media, hair),
         PreviewContent::Archive(archive) => preview_archive_body(p, preview, archive, hair),
         PreviewContent::Metadata(meta) => preview_metadata_body(p, preview, meta, None, hair),
     }
@@ -1727,6 +1728,372 @@ fn preview_pdf_body(p: Palette, preview: &PreviewState, pdf: &PdfDocumentPreview
     }
 
     container
+}
+
+fn preview_media_body(p: Palette, preview: &PreviewState, media: &MediaPreview, hair: f32) -> El {
+    let state = media.state();
+    if let PlayerState::Failed(err) = state {
+        return preview_metadata_body(
+            p,
+            preview,
+            &media.fallback_meta,
+            Some(format!("Unable to play media: {err}")),
+            hair,
+        );
+    }
+
+    let is_playing = media.is_playing();
+    let is_ended = matches!(state, PlayerState::Ended);
+    let duration = media.effective_duration().unwrap_or(0.0);
+    let shown_time = media.displayed_time();
+    let can_seek = duration > 0.0;
+    let has_sound = media.effective_has_sound();
+    let is_muted = media.is_muted();
+
+    let stage = match media.kind {
+        MediaKind::Video => {
+            let mut canvas = el()
+                .key("quick-look-video-canvas")
+                .role("button")
+                .label(format!(
+                    "{} — click to {} (Shift+Space)",
+                    preview.entry_name,
+                    if is_playing { "pause" } else { "play" }
+                ))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .radius(6.0)
+                .clip_rounded(6.0)
+                .fill(Color::srgb(0x101319))
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    let _ = s.media_toggle_play(tx);
+                });
+            if let Some(player) = media.player.as_ref() {
+                canvas = canvas.video(player, SurfaceFit::Fit);
+            } else if let Some(poster) = media.scene_poster.as_ref() {
+                canvas = canvas.pixels_fit(poster.pixels(), SurfaceFit::Fit);
+            }
+
+            col()
+                .key("quick-look-video-stage")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(20.0)
+                .py(16.0)
+                .center()
+                .child(canvas)
+        }
+        MediaKind::Audio => {
+            let status_text = match state {
+                PlayerState::Loading => "Loading audio…",
+                PlayerState::Playing => "Playing",
+                PlayerState::Ended => "Playback finished",
+                _ => "Paused — click Play or press ⇧Space",
+            };
+            let badge_fill = if is_playing {
+                p.btn_primary_bg
+            } else {
+                p.preview_badge_bg
+            };
+            let card = col()
+                .key("quick-look-audio-card")
+                .role("group")
+                .label(format!("Audio preview of {}", preview.entry_name))
+                .w_full()
+                .max_w(420.0)
+                .px(24.0)
+                .py(24.0)
+                .gap(12.0)
+                .items_center()
+                .radius(10.0)
+                .fill(p.preview_card_bg)
+                .border_sides([hair, hair, hair, hair], p.border)
+                .child(
+                    el().key("quick-look-audio-emblem")
+                        .size(56.0, 56.0)
+                        .radius(28.0)
+                        .center()
+                        .fill(badge_fill)
+                        .border_sides([hair, hair, hair, hair], p.active_accent)
+                        .child(
+                            text("♪")
+                                .font(theme::FONT_PREVIEW_TITLE)
+                                .color(p.text_primary)
+                                .a11y_hidden(),
+                        ),
+                )
+                .child(
+                    text(preview.entry_name.as_str())
+                        .key("quick-look-audio-title")
+                        .font(theme::FONT_PREVIEW_TITLE)
+                        .color(p.text_primary)
+                        .max_w(372.0)
+                        .truncate(),
+                )
+                .child(
+                    text(preview.subtitle())
+                        .key("quick-look-audio-meta")
+                        .font(theme::FONT_META)
+                        .color(p.text_secondary)
+                        .max_w(372.0)
+                        .truncate(),
+                )
+                .child(
+                    text(status_text)
+                        .key("quick-look-audio-status")
+                        .role("status")
+                        .font(theme::FONT_META)
+                        .color(p.text_muted),
+                );
+
+            col()
+                .key("quick-look-audio-stage")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(20.0)
+                .py(16.0)
+                .center()
+                .child(card)
+        }
+    };
+
+    let kit = Kit::neutral(true);
+    let shown_str = preview::format_media_duration(shown_time);
+    let total_str = preview::format_media_duration(duration);
+    let time_label = format!("{shown_str} / {total_str}");
+
+    let scrubber = Slider::new("quick-look-media-scrubber", shown_time as f32)
+        .range(0.0..=(duration.max(1.0) as f32))
+        .keyboard_step(MEDIA_SEEK_STEP_SECS as f32)
+        .control_size(ControlSize::Small)
+        .fill()
+        .disabled(!can_seek)
+        .label("Playback position")
+        .hide_label()
+        .value_text(time_label.clone())
+        .on_change_tx(|s: &mut AppState, val, done, tx| {
+            let _ = s.media_scrub(f64::from(val), done, tx);
+        })
+        .build(&kit);
+
+    let scrub_row = row()
+        .key("quick-look-media-scrub-row")
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .child(scrubber)
+        .child(
+            text(time_label)
+                .key("quick-look-media-time")
+                .font(theme::FONT_META)
+                .color(p.text_secondary),
+        );
+
+    let (play_caption, play_a11y) = if is_playing {
+        ("❚❚ Pause", "Pause playback (Shift+Space)")
+    } else if is_ended {
+        ("↺ Replay", "Replay from start (Shift+Space)")
+    } else {
+        ("▶ Play", "Play media (Shift+Space)")
+    };
+
+    let play_btn = el()
+        .key("quick-look-media-play")
+        .role("button")
+        .label(play_a11y)
+        .focusable(true)
+        .h(26.0)
+        .px(12.0)
+        .center()
+        .radius(5.0)
+        .fill(if is_playing {
+            p.preview_badge_hover
+        } else {
+            p.btn_primary_bg
+        })
+        .hover(if is_playing {
+            p.preview_badge_press
+        } else {
+            p.btn_primary_hover
+        })
+        .press(if is_playing {
+            p.preview_badge_press
+        } else {
+            p.btn_primary_press
+        })
+        .border_sides(
+            [hair, hair, hair, hair],
+            if is_playing {
+                p.active_accent
+            } else {
+                p.btn_primary_bg
+            },
+        )
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+            let _ = s.media_toggle_play(tx);
+        })
+        .child(
+            text(play_caption)
+                .font(theme::FONT_META)
+                .color(if is_playing {
+                    p.text_primary
+                } else {
+                    p.text_on_accent
+                })
+                .a11y_hidden(),
+        );
+
+    let make_seek_btn =
+        |key: &'static str, caption: &'static str, a11y: &'static str, delta: f64| {
+            let mut btn = el()
+                .key(key)
+                .role("button")
+                .label(a11y)
+                .focusable(can_seek)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(p.preview_badge_bg)
+                .border_sides([hair, hair, hair, hair], p.border)
+                .child(
+                    text(caption)
+                        .font(theme::FONT_META)
+                        .color(if can_seek {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        })
+                        .a11y_hidden(),
+                );
+            if can_seek {
+                btn = btn
+                    .hover(p.preview_badge_hover)
+                    .press(p.preview_badge_press)
+                    .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                        let _ = s.media_seek_relative(delta, tx);
+                    });
+            }
+            btn
+        };
+
+    let back_btn = make_seek_btn(
+        "quick-look-media-back",
+        "-5s",
+        "Seek back 5 seconds (Left Arrow)",
+        -MEDIA_SEEK_STEP_SECS,
+    );
+    let forward_btn = make_seek_btn(
+        "quick-look-media-forward",
+        "+5s",
+        "Seek forward 5 seconds (Right Arrow)",
+        MEDIA_SEEK_STEP_SECS,
+    );
+
+    let mute_btn = if has_sound {
+        let mute_border = if is_muted { p.active_accent } else { p.border };
+        let mute_fill = if is_muted {
+            p.preview_badge_hover
+        } else {
+            p.preview_badge_bg
+        };
+        let mute_text = if is_muted {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        let mute_label = if is_muted {
+            "Mute: On (click to unmute)"
+        } else {
+            "Mute: Off (click to mute)"
+        };
+        el().key("quick-look-media-mute")
+            .role("button")
+            .label(mute_label)
+            .checked(is_muted)
+            .focusable(true)
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(5.0)
+            .fill(mute_fill)
+            .hover(p.preview_badge_hover)
+            .press(p.preview_badge_press)
+            .border_sides([hair, hair, hair, hair], mute_border)
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                let _ = s.media_toggle_mute(tx);
+            })
+            .child(
+                text("Mute")
+                    .font(theme::FONT_META)
+                    .color(mute_text)
+                    .a11y_hidden(),
+            )
+    } else {
+        el().key("quick-look-media-mute")
+            .role("status")
+            .label("No audio track")
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(5.0)
+            .fill(p.preview_badge_bg)
+            .border_sides([hair, hair, hair, hair], p.border_subtle)
+            .child(
+                text("No audio")
+                    .font(theme::FONT_META)
+                    .color(p.text_muted)
+                    .a11y_hidden(),
+            )
+    };
+
+    let transport_row = row()
+        .key("quick-look-media-transport")
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(play_btn)
+                .child(back_btn)
+                .child(forward_btn),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    text("⇧Space • ← / →")
+                        .font(theme::FONT_META)
+                        .color(p.text_muted),
+                )
+                .child(mute_btn),
+        );
+
+    let controls = col()
+        .key("quick-look-media-controls")
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
+        .fill(p.pane_header_bg)
+        .border_sides([hair, 0.0, 0.0, 0.0], p.border_subtle)
+        .child(scrub_row)
+        .child(transport_row);
+
+    col()
+        .key("quick-look-media-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(stage)
+        .child(controls)
 }
 
 fn format_archive_summary(archive: &ArchivePreview) -> String {
@@ -4915,5 +5282,131 @@ mod tests {
         assert!(rt.find("quick-look-ansi-log-body").is_some());
         assert!(rt.find("quick-look-wrap").is_some());
         assert!(rt.find("quick-look-truncated").is_some());
+    }
+
+    #[test]
+    fn quick_look_media_preview_renders_video_audio_controls_and_error_fallback() {
+        let mut rt = runtime(sample_state());
+        let meta = MetadataPreview {
+            kind_label: "MP4 video".to_owned(),
+            size_label: "4.3 MB".to_owned(),
+            modified_label: "just now".to_owned(),
+            permissions_label: "rw-r--r-- (0644)".to_owned(),
+            item_count_label: None,
+            display_path: "~/Movies/demo.mp4".to_owned(),
+            note: None,
+        };
+
+        // 1. Video preview renders stage + transport controls, hides Wrap, and responds to clicks.
+        let video_entry = DirEntry::from_parts(
+            "demo.mp4".to_owned(),
+            PathBuf::from("/Users/sim/Movies/demo.mp4"),
+            EntryKind::File,
+            Some(4_280_000),
+            "just now".to_owned(),
+        );
+        rt.update(|s, _| {
+            s.preview = Some(PreviewState::ready(
+                PaneSide::Right,
+                &video_entry,
+                "MP4 video",
+                PreviewContent::Media(Box::new(MediaPreview::ready_scene(
+                    MediaKind::Video,
+                    None,
+                    None,
+                    Some(94.0),
+                    Some((1920, 1080)),
+                    true,
+                    meta.clone(),
+                ))),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-media-body").is_some());
+        assert!(rt.find("quick-look-video-canvas").is_some());
+        assert!(rt.find("quick-look-media-controls").is_some());
+        assert!(rt.find("quick-look-media-scrubber").is_some());
+        assert!(rt.find("quick-look-media-play").is_some());
+        assert!(rt.find("quick-look-media-back").is_some());
+        assert!(rt.find("quick-look-media-forward").is_some());
+        assert!(rt.find("quick-look-media-mute").is_some());
+        assert!(
+            rt.find("quick-look-wrap").is_none(),
+            "Wrap toggle must stay hidden for video previews"
+        );
+
+        // Clicking video canvas toggles play; clicking +5s advances time; clicking Mute toggles mute.
+        rt.click("quick-look-video-canvas");
+        rt.frame(0.0);
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Media(m) if m.is_playing()
+        ));
+        rt.click("quick-look-media-forward");
+        rt.frame(0.0);
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Media(m) if (m.displayed_time() - 5.0).abs() < 0.01
+        ));
+        rt.click("quick-look-media-mute");
+        rt.frame(0.0);
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Media(m) if m.is_muted()
+        ));
+
+        // 2. Audio preview backed by real in-memory WAV Player renders audio card + controls.
+        let audio_entry = DirEntry::from_parts(
+            "jingle.wav".to_owned(),
+            PathBuf::from("/Users/sim/Music/jingle.wav"),
+            EntryKind::File,
+            Some(32_044),
+            "just now".to_owned(),
+        );
+        let wav = Arc::<[u8]>::from(preview::synth_pcm_wav_bytes(8_000, 16_000));
+        let audio_player =
+            rune::Player::audio_stream(rune::MediaStream::from_bytes(wav, "audio/wav", "wav"));
+        rt.update(|s, _| {
+            s.preview = Some(PreviewState::ready(
+                PaneSide::Right,
+                &audio_entry,
+                "WAV audio",
+                PreviewContent::Media(Box::new(MediaPreview::ready_scene(
+                    MediaKind::Audio,
+                    Some(audio_player),
+                    None,
+                    Some(2.0),
+                    None,
+                    true,
+                    meta.clone(),
+                ))),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-audio-card").is_some());
+        assert!(rt.find("quick-look-media-controls").is_some());
+        assert!(rt.find("quick-look-wrap").is_none());
+
+        // 3. Failed Player falls back gracefully to metadata view instead of rendering broken controls.
+        let broken_player = rune::Player::file("/nonexistent/corrupt.ogg");
+        rt.update(|s, _| {
+            s.preview = Some(PreviewState::ready(
+                PaneSide::Right,
+                &video_entry,
+                "MP4 video",
+                PreviewContent::Media(Box::new(MediaPreview::ready_scene(
+                    MediaKind::Video,
+                    Some(broken_player),
+                    None,
+                    None,
+                    None,
+                    false,
+                    meta,
+                ))),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-metadata-body").is_some());
+        assert!(rt.find("quick-look-media-controls").is_none());
     }
 }

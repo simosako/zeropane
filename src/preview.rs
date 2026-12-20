@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use rune::{Image, PageImage, PdfPreview, PdfPreviewError, Span};
+use rune::{Image, PageImage, PdfPreview, PdfPreviewError, Player, PlayerState, Span, probe_media};
 use rune_highlights::{Highlighter, Lang};
 use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{self, DiffMode, FileDiff, LineKind};
@@ -78,6 +78,12 @@ pub enum PreviewKind {
     Pdf {
         kind_label: &'static str,
     },
+    Video {
+        kind_label: &'static str,
+    },
+    Audio {
+        kind_label: &'static str,
+    },
     Archive {
         kind_label: &'static str,
     },
@@ -99,6 +105,8 @@ impl PreviewKind {
             | Self::PlainText { kind_label }
             | Self::Image { kind_label }
             | Self::Pdf { kind_label }
+            | Self::Video { kind_label }
+            | Self::Audio { kind_label }
             | Self::Archive { kind_label }
             | Self::Metadata { kind_label } => kind_label,
         }
@@ -397,6 +405,166 @@ pub struct AnsiLogPreviewMeta {
     pub truncated: bool,
 }
 
+/// Media stream category for native macOS AVFoundation Quick Look playback previews.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Video,
+    Audio,
+}
+
+/// Off-thread probed container metadata handed to the UI thread before creating a `Player`.
+#[derive(Clone, Debug)]
+pub struct MediaLoaded {
+    pub kind: MediaKind,
+    pub duration: Option<f64>,
+    pub natural_size: Option<(u32, u32)>,
+    pub has_sound: bool,
+    pub fallback_meta: MetadataPreview,
+}
+
+/// Active native video or audio Quick Look preview state.
+#[derive(Clone, Debug)]
+pub struct MediaPreview {
+    pub kind: MediaKind,
+    /// Native Rune `Player` handle (`None` only in synthetic headless video scenes).
+    pub player: Option<Player>,
+    /// Synthetic poster image used by deterministic headless video scenes when `player` is `None`.
+    pub scene_poster: Option<Image>,
+    pub duration: Option<f64>,
+    pub natural_size: Option<(u32, u32)>,
+    pub has_sound: bool,
+    pub fallback_meta: MetadataPreview,
+    /// Active scrub drag target in seconds (overrides live player time while dragging).
+    pub scrub_target: Option<f64>,
+    /// Last observed playback state for minimal-diff `AppState::poll` updates.
+    pub last_state: PlayerState,
+    pub last_playing: bool,
+    pub last_seeking: bool,
+    pub last_muted: bool,
+    pub last_time: f64,
+}
+
+impl MediaPreview {
+    /// Creates an active paused media preview backed by a live `rune::Player`.
+    #[must_use]
+    pub fn from_player(loaded: MediaLoaded, player: Player) -> Self {
+        let last_state = player.state();
+        let last_playing = player.is_playing();
+        let last_seeking = player.is_seeking();
+        let last_muted = player.muted();
+        let last_time = player.time();
+        Self {
+            kind: loaded.kind,
+            player: Some(player),
+            scene_poster: None,
+            duration: loaded.duration,
+            natural_size: loaded.natural_size,
+            has_sound: loaded.has_sound,
+            fallback_meta: loaded.fallback_meta,
+            scrub_target: None,
+            last_state,
+            last_playing,
+            last_seeking,
+            last_muted,
+            last_time,
+        }
+    }
+
+    /// Creates a deterministic paused media preview for headless scenes and UI tests.
+    #[must_use]
+    pub fn ready_scene(
+        kind: MediaKind,
+        player: Option<Player>,
+        scene_poster: Option<Image>,
+        duration: Option<f64>,
+        natural_size: Option<(u32, u32)>,
+        has_sound: bool,
+        fallback_meta: MetadataPreview,
+    ) -> Self {
+        let last_muted = player.as_ref().map_or(!has_sound, Player::muted);
+        let last_state = player.as_ref().map_or(PlayerState::Ready, Player::state);
+        Self {
+            kind,
+            player,
+            scene_poster,
+            duration,
+            natural_size,
+            has_sound,
+            fallback_meta,
+            scrub_target: None,
+            last_state,
+            last_playing: false,
+            last_seeking: false,
+            last_muted,
+            last_time: 0.0,
+        }
+    }
+
+    /// Returns the known positive clip duration in seconds, preferring live player metadata.
+    #[must_use]
+    pub fn effective_duration(&self) -> Option<f64> {
+        self.player
+            .as_ref()
+            .and_then(Player::duration)
+            .or(self.duration)
+            .filter(|d| d.is_finite() && *d > 0.0)
+    }
+
+    /// Returns the upright video display dimensions `(width, height)` when available.
+    #[must_use]
+    pub fn effective_size(&self) -> Option<(u32, u32)> {
+        self.player
+            .as_ref()
+            .and_then(Player::natural_size)
+            .or(self.natural_size)
+            .filter(|&(w, h)| w > 0 && h > 0)
+    }
+
+    /// Returns whether this media clip has a playable audio track.
+    #[must_use]
+    pub fn effective_has_sound(&self) -> bool {
+        self.player
+            .as_ref()
+            .and_then(Player::has_sound)
+            .unwrap_or(self.has_sound)
+    }
+
+    /// Returns the displayed playback position in seconds (active scrub drag target or live time).
+    #[must_use]
+    pub fn displayed_time(&self) -> f64 {
+        let raw = self
+            .scrub_target
+            .unwrap_or_else(|| self.player.as_ref().map_or(self.last_time, Player::time));
+        let clamped = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+        match self.effective_duration() {
+            Some(dur) => clamped.min(dur),
+            None => clamped,
+        }
+    }
+
+    /// Returns the current lifecycle state of the underlying player (or `Ready` in synthetic scenes).
+    #[must_use]
+    pub fn state(&self) -> PlayerState {
+        self.player
+            .as_ref()
+            .map_or_else(|| self.last_state.clone(), Player::state)
+    }
+
+    /// Returns whether playback is currently active.
+    #[must_use]
+    pub fn is_playing(&self) -> bool {
+        self.player
+            .as_ref()
+            .map_or(self.last_playing, Player::is_playing)
+    }
+
+    /// Returns whether audio output is currently muted.
+    #[must_use]
+    pub fn is_muted(&self) -> bool {
+        self.player.as_ref().map_or(self.last_muted, Player::muted)
+    }
+}
+
 /// Body content currently rendered inside the Quick Look pane.
 #[derive(Clone, Debug)]
 pub enum PreviewContent {
@@ -408,6 +576,7 @@ pub enum PreviewContent {
     AnsiLog(AnsiLogPreviewMeta),
     Image(ImagePreview),
     Pdf(PdfDocumentPreview),
+    Media(Box<MediaPreview>),
     Archive(ArchivePreview),
     Metadata(MetadataPreview),
     Empty,
@@ -509,6 +678,16 @@ impl PreviewState {
             PreviewContent::Pdf(pdf) => {
                 parts.push(format_page_count(pdf.page_count));
             }
+            PreviewContent::Media(media) => {
+                if media.kind == MediaKind::Video
+                    && let Some((w, h)) = media.effective_size()
+                {
+                    parts.push(format!("{w} × {h}"));
+                }
+                if let Some(dur) = media.effective_duration() {
+                    parts.push(format_media_duration(dur));
+                }
+            }
             PreviewContent::Diff(diff) => {
                 parts.push(format_diff_summary(
                     diff.file_count,
@@ -553,6 +732,7 @@ pub enum PreviewPayload {
         fallback_meta: MetadataPreview,
     },
     Pdf(Box<PdfLoaded>),
+    Media(Box<MediaLoaded>),
     Archive(ArchivePreview),
     Metadata(MetadataPreview),
     Error(String),
@@ -609,6 +789,14 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {
         return PreviewKind::Pdf {
             kind_label: "PDF document",
         };
+    }
+
+    if let Some(kind_label) = classify_video_extension(&ext) {
+        return PreviewKind::Video { kind_label };
+    }
+
+    if let Some(kind_label) = classify_audio_extension(&ext) {
+        return PreviewKind::Audio { kind_label };
     }
 
     if let Some(kind_label) = classify_archive_extension(&ext) {
@@ -719,6 +907,28 @@ fn classify_image_extension(ext: &str) -> Option<&'static str> {
     }
 }
 
+fn classify_video_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "mp4" => Some("MP4 video"),
+        "mov" => Some("QuickTime movie"),
+        "m4v" => Some("M4V video"),
+        _ => None,
+    }
+}
+
+fn classify_audio_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "mp3" => Some("MP3 audio"),
+        "m4a" => Some("MPEG-4 audio"),
+        "wav" => Some("WAV audio"),
+        "aac" => Some("AAC audio"),
+        "aif" | "aiff" => Some("AIFF audio"),
+        "flac" => Some("FLAC audio"),
+        "caf" => Some("Core Audio"),
+        _ => None,
+    }
+}
+
 fn classify_archive_extension(ext: &str) -> Option<&'static str> {
     match ext {
         "zip" => Some("ZIP archive"),
@@ -731,8 +941,8 @@ fn classify_unsupported_binary_extension(ext: &str) -> Option<&'static str> {
         "dmg" => Some("macOS Disk Image"),
         "pkg" => Some("macOS Installer Package"),
         "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => Some("Archive file"),
-        "mp3" | "m4a" | "wav" | "flac" | "ogg" | "aac" | "aiff" => Some("Audio file"),
-        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => Some("Video file"),
+        "ogg" | "oga" | "opus" => Some("Audio file"),
+        "mkv" | "avi" | "webm" | "ogv" => Some("Video file"),
         "ttf" | "otf" | "woff" | "woff2" => Some("Font file"),
         "sqlite" | "sqlite3" | "db" => Some("Database file"),
         "wasm" | "o" | "a" | "dylib" | "so" | "exe" | "dll" | "bin" | "class" | "jar" => {
@@ -811,6 +1021,9 @@ pub fn load_preview(
         }
         PreviewKind::Image { kind_label } => load_image_handoff(path, kind_label, home_dir, now),
         PreviewKind::Pdf { kind_label } => load_pdf_preview(path, kind_label, home_dir, now),
+        PreviewKind::Video { kind_label } | PreviewKind::Audio { kind_label } => {
+            load_media_preview(path, kind_label, home_dir, now)
+        }
         PreviewKind::Archive { kind_label } => load_zip_preview(path, kind_label, home_dir, now),
         PreviewKind::Metadata { kind_label } => {
             let note = match entry_kind {
@@ -1318,6 +1531,48 @@ pub fn format_page_count(count: usize) -> String {
     format!("{} {noun}", format_thousands(count as u64))
 }
 
+/// Formats a media duration or playback position as `M:SS` or `H:MM:SS` (e.g., `0:34`, `1:02:05`).
+#[must_use]
+pub fn format_media_duration(seconds: f64) -> String {
+    let total = if seconds.is_finite() && seconds > 0.0 {
+        seconds.floor() as u64
+    } else {
+        0
+    };
+    let hours = total / 3_600;
+    let minutes = (total % 3_600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+/// Synthesizes a valid minimal 16-bit mono PCM WAV buffer in memory (used by headless scenes and tests).
+#[must_use]
+pub fn synth_pcm_wav_bytes(sample_rate: u32, frame_count: usize) -> Vec<u8> {
+    let data_len = (frame_count.saturating_mul(2)) as u32;
+    let riff_size = 36u32.saturating_add(data_len);
+    let byte_rate = sample_rate.saturating_mul(2);
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.resize(44 + data_len as usize, 0);
+    out
+}
+
 /// Formats a diff file/line summary for the Quick Look subtitle (e.g., `2 files • +14 −6`).
 #[must_use]
 pub fn format_diff_summary(file_count: usize, additions: usize, deletions: usize) -> String {
@@ -1407,6 +1662,81 @@ fn load_image_handoff(
             file_size: meta_outcome.file_size,
             payload: other,
         },
+    }
+}
+
+/// Probes a local media file off the UI thread via AVFoundation (`rune::probe_media`) without
+/// creating a `Player`, falling back to structured metadata on unreadable, corrupt, or zero-track files.
+#[must_use]
+pub fn load_media_preview(
+    path: &Path,
+    kind_label: &'static str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+) -> PreviewOutcome {
+    let meta_outcome =
+        load_metadata_outcome(path, EntryKind::File, kind_label, home_dir, now, None);
+    let (mut fallback_meta, file_size) = match meta_outcome.payload {
+        PreviewPayload::Metadata(meta) => (meta, meta_outcome.file_size),
+        PreviewPayload::Error(err) => {
+            return PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size: None,
+                payload: PreviewPayload::Error(err),
+            };
+        }
+        other => {
+            return PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size: meta_outcome.file_size,
+                payload: other,
+            };
+        }
+    };
+
+    match probe_media(path) {
+        Ok(info) => {
+            let kind = if info.natural_size.is_some() {
+                MediaKind::Video
+            } else if info.has_sound {
+                MediaKind::Audio
+            } else {
+                fallback_meta.note = Some(
+                    "Unable to preview media: file contains no playable video or audio track."
+                        .to_owned(),
+                );
+                return PreviewOutcome {
+                    path: path.to_path_buf(),
+                    kind_label: kind_label.to_owned(),
+                    file_size,
+                    payload: PreviewPayload::Metadata(fallback_meta),
+                };
+            };
+
+            PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size,
+                payload: PreviewPayload::Media(Box::new(MediaLoaded {
+                    kind,
+                    duration: info.duration,
+                    natural_size: info.natural_size,
+                    has_sound: info.has_sound,
+                    fallback_meta,
+                })),
+            }
+        }
+        Err(err) => {
+            fallback_meta.note = Some(format!("Unable to preview media: {err}"));
+            PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size,
+                payload: PreviewPayload::Metadata(fallback_meta),
+            }
+        }
     }
 }
 
@@ -3265,6 +3595,186 @@ mod tests {
                 assert!(loaded.shown_bytes <= TEXT_PREVIEW_MAX_BYTES);
             }
             other => panic!("expected truncated AnsiLog payload, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_native_media_extensions_and_keeps_unsupported_containers_on_metadata() {
+        for (file, expected_label) in [
+            ("clip.mp4", "MP4 video"),
+            ("CLIP.MP4", "MP4 video"),
+            ("capture.mov", "QuickTime movie"),
+            ("movie.M4V", "M4V video"),
+        ] {
+            let kind = classify_path(Path::new(file), EntryKind::File);
+            assert_eq!(
+                kind,
+                PreviewKind::Video {
+                    kind_label: expected_label
+                },
+                "expected Video for {file}"
+            );
+        }
+
+        for (file, expected_label) in [
+            ("song.mp3", "MP3 audio"),
+            ("TRACK.M4A", "MPEG-4 audio"),
+            ("sample.wav", "WAV audio"),
+            ("voice.aac", "AAC audio"),
+            ("clip.aif", "AIFF audio"),
+            ("master.AIFF", "AIFF audio"),
+            ("lossless.flac", "FLAC audio"),
+            ("ringtone.caf", "Core Audio"),
+        ] {
+            let kind = classify_path(Path::new(file), EntryKind::File);
+            assert_eq!(
+                kind,
+                PreviewKind::Audio {
+                    kind_label: expected_label
+                },
+                "expected Audio for {file}"
+            );
+        }
+
+        for file in [
+            "movie.mkv",
+            "clip.avi",
+            "web.webm",
+            "video.ogv",
+            "audio.ogg",
+            "voice.oga",
+            "stream.opus",
+        ] {
+            assert!(
+                matches!(
+                    classify_path(Path::new(file), EntryKind::File),
+                    PreviewKind::Metadata { .. }
+                ),
+                "unsupported container {file} must remain on Metadata fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn formats_media_duration_and_subtitles() {
+        assert_eq!(format_media_duration(0.0), "0:00");
+        assert_eq!(format_media_duration(-4.0), "0:00");
+        assert_eq!(format_media_duration(f64::NAN), "0:00");
+        assert_eq!(format_media_duration(5.9), "0:05");
+        assert_eq!(format_media_duration(65.0), "1:05");
+        assert_eq!(format_media_duration(3_665.2), "1:01:05");
+
+        let meta = MetadataPreview {
+            kind_label: "MP4 video".to_owned(),
+            size_label: "4.2 MB".to_owned(),
+            modified_label: "1m ago".to_owned(),
+            permissions_label: "rw-r--r-- (0644)".to_owned(),
+            item_count_label: None,
+            display_path: "~/Movies/demo.mp4".to_owned(),
+            note: None,
+        };
+        let video_entry = DirEntry::from_parts(
+            "demo.mp4".to_owned(),
+            PathBuf::from("/tmp/demo.mp4"),
+            EntryKind::File,
+            Some(4_200_000),
+            "1m ago".to_owned(),
+        );
+        let video_preview = PreviewState::ready(
+            PaneSide::Right,
+            &video_entry,
+            "MP4 video",
+            PreviewContent::Media(Box::new(MediaPreview::ready_scene(
+                MediaKind::Video,
+                None,
+                None,
+                Some(94.0),
+                Some((1920, 1080)),
+                true,
+                meta.clone(),
+            ))),
+        );
+        assert_eq!(
+            video_preview.subtitle(),
+            "4.2 MB • MP4 video • 1920 × 1080 • 1:34"
+        );
+
+        let audio_entry = DirEntry::from_parts(
+            "track.wav".to_owned(),
+            PathBuf::from("/tmp/track.wav"),
+            EntryKind::File,
+            Some(32_044),
+            "1m ago".to_owned(),
+        );
+        let audio_preview = PreviewState::ready(
+            PaneSide::Right,
+            &audio_entry,
+            "WAV audio",
+            PreviewContent::Media(Box::new(MediaPreview::ready_scene(
+                MediaKind::Audio,
+                None,
+                None,
+                Some(222.0),
+                None,
+                true,
+                meta,
+            ))),
+        );
+        assert_eq!(audio_preview.subtitle(), "32.0 KB • WAV audio • 3:42");
+    }
+
+    #[test]
+    fn loads_valid_wav_off_thread_and_falls_back_on_corrupt_media() {
+        let dir = std::env::temp_dir().join(format!(
+            "zeropane-media-test-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir).expect("create media test dir");
+
+        // 1. Valid 2-second 8 kHz mono PCM WAV probed by AVFoundation.
+        let wav_path = dir.join("tone.wav");
+        fs::write(&wav_path, synth_pcm_wav_bytes(8_000, 16_000)).expect("write wav");
+        let wav_outcome = load_preview(&wav_path, EntryKind::File, None, SystemTime::now());
+        assert_eq!(wav_outcome.kind_label, "WAV audio");
+        match wav_outcome.payload {
+            PreviewPayload::Media(loaded) => {
+                assert_eq!(loaded.kind, MediaKind::Audio);
+                assert!(loaded.has_sound);
+                assert_eq!(loaded.natural_size, None);
+                let dur = loaded.duration.expect("probed WAV duration");
+                assert!((dur - 2.0).abs() < 0.1, "expected ~2.0s WAV, got {dur}");
+            }
+            other => panic!("expected Media payload for valid WAV, got {other:?}"),
+        }
+
+        // 2. Corrupt MP4 falls back cleanly to Metadata with error note.
+        let bad_mp4 = dir.join("corrupt.mp4");
+        fs::write(&bad_mp4, b"not a valid mp4 container").expect("write bad mp4");
+        match load_preview(&bad_mp4, EntryKind::File, None, SystemTime::now()).payload {
+            PreviewPayload::Metadata(meta) => {
+                assert!(
+                    meta.note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("Unable to preview media")),
+                    "expected error note on corrupt MP4, got {:?}",
+                    meta.note
+                );
+            }
+            other => panic!("expected Metadata fallback for corrupt MP4, got {other:?}"),
+        }
+
+        // 3. Empty MP3 falls back cleanly to Metadata with error note.
+        let empty_mp3 = dir.join("empty.mp3");
+        fs::write(&empty_mp3, b"").expect("write empty mp3");
+        match load_preview(&empty_mp3, EntryKind::File, None, SystemTime::now()).payload {
+            PreviewPayload::Metadata(meta) => {
+                assert!(meta.note.is_some(), "expected fallback note on empty MP3");
+            }
+            other => panic!("expected Metadata fallback for empty MP3, got {other:?}"),
         }
 
         let _ = fs::remove_dir_all(&dir);

@@ -16,7 +16,9 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, TextEdit};
+use rune::{
+    App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MediaStream, Player, TextEdit,
+};
 use rune_highlights::Lang;
 use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{self, DiffMode};
@@ -30,8 +32,8 @@ use crate::ops::{ConflictInfo, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{
     AnsiLogPreviewMeta, ArchiveEntry, ArchivePreview, DiffPreviewMeta, ImagePreview, ImageStatus,
-    MarkdownPreview, MermaidPreview, MetadataPreview, PdfDocumentPreview, PreviewContent,
-    PreviewState,
+    MarkdownPreview, MediaKind, MediaPreview, MermaidPreview, MetadataPreview, PdfDocumentPreview,
+    PreviewContent, PreviewState,
 };
 
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1200.0, 760.0);
@@ -366,6 +368,108 @@ fn scene_preview_pdf(state: &mut AppState) {
             [width, height],
             fallback_meta,
         )),
+    ));
+}
+
+fn scene_preview_video(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let entry = DirEntry::from_parts(
+        "zeropane-demo.mp4".to_owned(),
+        PathBuf::from("/Users/sim/Projects/zeropane/design/zeropane-demo.mp4"),
+        EntryKind::File,
+        Some(4_280_000),
+        "2m ago".to_owned(),
+    );
+
+    // Deterministic 16:9 synthetic poster frame (zero committed binary fixtures).
+    let width = 384u32;
+    let height = 216u32;
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            let fx = x as f32 / width as f32;
+            let fy = y as f32 / height as f32;
+            let bar = ((24..38).contains(&y) && (24..180).contains(&x))
+                || ((178..188).contains(&y) && (24..360).contains(&x));
+            let (r, g, b) = if bar {
+                (72, 136, 232)
+            } else {
+                (
+                    (20.0 + 42.0 * fx) as u8,
+                    (28.0 + 54.0 * (1.0 - fy)) as u8,
+                    (46.0 + 78.0 * (0.4 * fx + 0.6 * (1.0 - fy))) as u8,
+                )
+            };
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let poster = cache.rgba(width, height, rgba);
+    let _ = poster.wait();
+
+    let fallback_meta = MetadataPreview {
+        kind_label: "MP4 video".to_owned(),
+        size_label: "4.3 MB (4280000 bytes)".to_owned(),
+        modified_label: "2m ago".to_owned(),
+        permissions_label: "rw-r--r-- (0644)".to_owned(),
+        item_count_label: None,
+        display_path: "~/Projects/zeropane/design/zeropane-demo.mp4".to_owned(),
+        note: None,
+    };
+
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &entry,
+        "MP4 video",
+        PreviewContent::Media(Box::new(MediaPreview::ready_scene(
+            MediaKind::Video,
+            None,
+            Some(poster),
+            Some(94.0),
+            Some((1920, 1080)),
+            true,
+            fallback_meta,
+        ))),
+    ));
+}
+
+fn scene_preview_audio(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let entry = DirEntry::from_parts(
+        "release-jingle.wav".to_owned(),
+        PathBuf::from("/Users/sim/Projects/zeropane/design/release-jingle.wav"),
+        EntryKind::File,
+        Some(32_044),
+        "3m ago".to_owned(),
+    );
+    let wav = Arc::<[u8]>::from(preview::synth_pcm_wav_bytes(8_000, 16_000));
+    let player = Player::audio_stream(MediaStream::from_bytes(wav, "audio/wav", "wav"));
+    let fallback_meta = MetadataPreview {
+        kind_label: "WAV audio".to_owned(),
+        size_label: "32.0 KB (32044 bytes)".to_owned(),
+        modified_label: "3m ago".to_owned(),
+        permissions_label: "rw-r--r-- (0644)".to_owned(),
+        item_count_label: None,
+        display_path: "~/Projects/zeropane/design/release-jingle.wav".to_owned(),
+        note: None,
+    };
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &entry,
+        "WAV audio",
+        PreviewContent::Media(Box::new(MediaPreview::ready_scene(
+            MediaKind::Audio,
+            Some(player),
+            None,
+            Some(2.0),
+            None,
+            true,
+            fallback_meta,
+        ))),
     ));
 }
 
@@ -883,6 +987,8 @@ fn main() {
             ("preview-ansi-log", scene_preview_ansi_log),
             ("preview-image", scene_preview_image),
             ("preview-pdf", scene_preview_pdf),
+            ("preview-video", scene_preview_video),
+            ("preview-audio", scene_preview_audio),
             ("preview-archive", scene_preview_archive),
             ("preview-metadata", scene_preview_metadata),
             ("conflict-banner", scene_conflict_banner),

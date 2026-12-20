@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
-    AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, PointerPress,
-    PopupItem, PopupMenu, Shortcut, TextEdit, Tx, Waker, WindowGeometry,
+    AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, Player,
+    PlayerState, PointerPress, PopupItem, PopupMenu, Shortcut, TextEdit, Tx, Waker, WindowGeometry,
 };
 use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{DiffMode, DiffState};
@@ -18,8 +18,9 @@ use crate::ops::{self, ConflictInfo, ConflictResolution, OpOutcome, TransferItem
 use crate::pane::{PaneLoadState, PaneSide, PaneState};
 use crate::preview::{
     self, AnsiLogPreviewMeta, DiffPreviewMeta, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus,
-    MarkdownPreview, MarkdownViewMode, MermaidPreview, MermaidViewMode, PdfDocumentPreview,
-    PdfPageOutcome, PdfPageStatus, PreviewContent, PreviewOutcome, PreviewPayload, PreviewState,
+    MarkdownPreview, MarkdownViewMode, MediaKind, MediaPreview, MermaidPreview, MermaidViewMode,
+    PdfDocumentPreview, PdfPageOutcome, PdfPageStatus, PreviewContent, PreviewOutcome,
+    PreviewPayload, PreviewState,
 };
 use crate::state_store::{self, MAX_BOOKMARKS, PersistedState};
 use crate::watcher::DirWatcher;
@@ -29,6 +30,12 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
 /// Debounce window for cursor-following Quick Look preview requests.
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(35);
+
+/// Active progress refresh interval while a Quick Look media clip is playing or seeking (~20 Hz).
+const MEDIA_PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Relative seek step in seconds for `-5s` / `+5s` buttons and `←` / `→` media shortcuts.
+pub const MEDIA_SEEK_STEP_SECS: f64 = 5.0;
 
 /// Target Retina display scale for scaled Quick Look image decodes.
 const IMAGE_DECODE_SCALE: f32 = 2.0;
@@ -370,6 +377,7 @@ pub struct AppState {
     preview_loader: Latest<PreviewOutcome>,
     pdf_page_loader: Latest<PdfPageOutcome>,
     preview_rev: u64,
+    waker: Option<Waker>,
     image_cache: Option<ImageCache>,
     last_click: Option<ClickRecord>,
     type_ahead: Option<TypeAheadState>,
@@ -456,6 +464,7 @@ impl AppState {
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             pdf_page_loader: Latest::default(),
             preview_rev: 0,
+            waker: None,
             image_cache: None,
             last_click: None,
             type_ahead: None,
@@ -504,6 +513,7 @@ impl AppState {
             preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
             pdf_page_loader: Latest::default(),
             preview_rev: 0,
+            waker: None,
             image_cache: None,
             last_click: None,
             type_ahead: None,
@@ -515,6 +525,7 @@ impl AppState {
 
     /// Attaches Rune's window `Waker` to the off-thread preview loaders and image cache (`AppSpec::setup`).
     pub fn setup(&mut self, waker: Waker) {
+        self.waker = Some(waker.clone());
         self.preview_loader.set_waker(waker.clone());
         self.pdf_page_loader.set_waker(waker.clone());
         self.image_cache = Some(ImageCache::new(waker));
@@ -539,6 +550,10 @@ impl AppState {
         }
 
         if self.poll_image_readiness() {
+            changed = true;
+        }
+
+        if self.poll_media_playback(tx) {
             changed = true;
         }
 
@@ -639,6 +654,7 @@ impl AppState {
             if self.preview.as_ref().is_some_and(|p| p.target_pane == side) {
                 self.preview_loader.cancel();
                 self.pdf_page_loader.cancel();
+                self.stop_active_media();
                 self.clear_aux_preview_states();
                 self.preview = None;
             }
@@ -677,10 +693,22 @@ impl AppState {
         }
     }
 
+    /// Pauses and releases any active Quick Look media `Player` immediately so audio silences at once.
+    fn stop_active_media(&mut self) {
+        if let Some(preview) = self.preview.as_mut()
+            && let PreviewContent::Media(media) = &mut preview.content
+            && let Some(player) = media.player.take()
+        {
+            player.pause();
+            drop(player);
+        }
+    }
+
     /// Closes Quick Look, cancels in-flight work, drops payload memory, and restores opposite scroll.
     pub fn close_preview(&mut self, tx: &mut Tx) {
         self.preview_loader.cancel();
         self.pdf_page_loader.cancel();
+        self.stop_active_media();
         self.clear_aux_preview_states();
         if let Some(prev) = self.preview.take() {
             let was_markdown = matches!(prev.content, PreviewContent::Markdown(_));
@@ -871,6 +899,212 @@ impl AppState {
         true
     }
 
+    /// Returns `true` when Quick Look is displaying an active playable video or audio preview.
+    #[must_use]
+    pub fn has_media_preview(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| {
+            matches!(
+                &p.content,
+                PreviewContent::Media(media) if !matches!(media.state(), PlayerState::Failed(_))
+            )
+        })
+    }
+
+    /// Toggles playback (Play / Pause / Replay) on the active Quick Look media preview.
+    pub fn media_toggle_play(&mut self, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let PreviewContent::Media(media) = &mut preview.content else {
+            return false;
+        };
+        if matches!(media.state(), PlayerState::Failed(_)) {
+            return false;
+        }
+
+        if let Some(player) = media.player.as_ref() {
+            if player.is_playing() {
+                player.pause();
+            } else {
+                player.play();
+            }
+            media.last_playing = player.is_playing();
+            media.last_state = player.state();
+            if media.last_playing || player.is_seeking() {
+                tx.wake_after(MEDIA_PROGRESS_POLL_INTERVAL);
+            }
+        } else {
+            media.last_playing = !media.last_playing;
+            media.last_state = if media.last_playing {
+                PlayerState::Playing
+            } else {
+                PlayerState::Ready
+            };
+        }
+
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.instant();
+        true
+    }
+
+    /// Seeks the active Quick Look media preview by `delta_secs`, clamped to clip bounds.
+    pub fn media_seek_relative(&mut self, delta_secs: f64, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() || !delta_secs.is_finite() {
+            return false;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let PreviewContent::Media(media) = &mut preview.content else {
+            return false;
+        };
+        if matches!(media.state(), PlayerState::Failed(_)) {
+            return false;
+        }
+
+        let base = media.displayed_time();
+        let mut target = (base + delta_secs).max(0.0);
+        if let Some(dur) = media.effective_duration() {
+            target = target.min(dur);
+        }
+        media.scrub_target = None;
+        media.last_time = target;
+
+        if let Some(player) = media.player.as_ref() {
+            player.seek(target);
+            media.last_state = player.state();
+            if player.is_playing() || player.is_seeking() {
+                tx.wake_after(MEDIA_PROGRESS_POLL_INTERVAL);
+            }
+        }
+
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.instant();
+        true
+    }
+
+    /// Handles scrub slider drag (`done == false` → `seek_fast`) and commit (`done == true` → `seek`).
+    pub fn media_scrub(&mut self, target_secs: f64, done: bool, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() || !target_secs.is_finite() {
+            return false;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let PreviewContent::Media(media) = &mut preview.content else {
+            return false;
+        };
+        if matches!(media.state(), PlayerState::Failed(_)) {
+            return false;
+        }
+
+        let mut clamped = target_secs.max(0.0);
+        if let Some(dur) = media.effective_duration() {
+            clamped = clamped.min(dur);
+        }
+
+        if done {
+            media.scrub_target = None;
+            media.last_time = clamped;
+            if let Some(player) = media.player.as_ref() {
+                player.seek(clamped);
+            }
+        } else {
+            media.scrub_target = Some(clamped);
+            if let Some(player) = media.player.as_ref() {
+                player.seek_fast(clamped);
+            }
+        }
+
+        if media
+            .player
+            .as_ref()
+            .is_some_and(|p| p.is_playing() || p.is_seeking())
+        {
+            tx.wake_after(MEDIA_PROGRESS_POLL_INTERVAL);
+        }
+
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.instant();
+        true
+    }
+
+    /// Toggles audio mute on the active Quick Look media preview (no-op when clip has no sound track).
+    pub fn media_toggle_mute(&mut self, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let PreviewContent::Media(media) = &mut preview.content else {
+            return false;
+        };
+        if matches!(media.state(), PlayerState::Failed(_)) || !media.effective_has_sound() {
+            return false;
+        }
+
+        let next_muted = !media.is_muted();
+        if let Some(player) = media.player.as_ref() {
+            player.set_muted(next_muted);
+        }
+        media.last_muted = next_muted;
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.instant();
+        true
+    }
+
+    /// Observes live `Player` state and playback position; schedules wakeups strictly while playing or seeking.
+    fn poll_media_playback(&mut self, tx: &mut Tx) -> bool {
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let PreviewContent::Media(media) = &mut preview.content else {
+            return false;
+        };
+        let Some(player) = media.player.as_ref() else {
+            return false;
+        };
+
+        let playing = player.is_playing();
+        let seeking = player.is_seeking();
+        if playing || seeking {
+            tx.wake_after(MEDIA_PROGRESS_POLL_INTERVAL);
+        }
+
+        let state = player.state();
+        let muted = player.muted();
+        let time = player.time();
+        let time_changed = (time - media.last_time).abs() >= 0.05;
+        let changed = state != media.last_state
+            || playing != media.last_playing
+            || seeking != media.last_seeking
+            || muted != media.last_muted
+            || time_changed;
+
+        if changed {
+            media.last_state = state;
+            media.last_playing = playing;
+            media.last_seeking = seeking;
+            media.last_muted = muted;
+            media.last_time = time;
+            if let Some(dur) = player.duration().filter(|d| d.is_finite() && *d > 0.0) {
+                media.duration = Some(dur);
+            }
+            if let Some(size) = player.natural_size().filter(|&(w, h)| w > 0 && h > 0) {
+                media.natural_size = Some(size);
+            }
+            if let Some(sound) = player.has_sound() {
+                media.has_sound = sound;
+            }
+            preview.revision = preview.revision.wrapping_add(1);
+        }
+        changed
+    }
+
     /// Refreshes the open Quick Look preview to track the active pane's current selection.
     pub fn refresh_preview_for_active(&mut self, tx: &mut Tx) {
         if self.preview.is_none() {
@@ -879,6 +1113,7 @@ impl AppState {
         let target = self.active.opposite();
         self.preview_loader.cancel();
         self.pdf_page_loader.cancel();
+        self.stop_active_media();
         self.clear_aux_preview_states();
         let was_markdown = self
             .preview
@@ -921,6 +1156,7 @@ impl AppState {
         }
 
         let scroll_key = preview.scroll_key();
+        self.stop_active_media();
         self.clear_aux_preview_states();
         let content =
             match outcome.payload {
@@ -1004,6 +1240,22 @@ impl AppState {
                         status,
                         fallback_meta: loaded.fallback_meta,
                     })
+                }
+                PreviewPayload::Media(loaded) => {
+                    let player = match loaded.kind {
+                        MediaKind::Video => {
+                            let player = Player::file(&outcome.path);
+                            // Videos start paused on their poster frame; unmute when audio exists
+                            // so clicking Play behaves naturally like Finder Quick Look.
+                            player.set_muted(!loaded.has_sound);
+                            player
+                        }
+                        MediaKind::Audio => Player::audio(outcome.path.as_path()),
+                    };
+                    if let Some(waker) = self.waker.clone() {
+                        player.set_waker(waker);
+                    }
+                    PreviewContent::Media(Box::new(MediaPreview::from_player(*loaded, player)))
                 }
                 PreviewPayload::Archive(archive) => PreviewContent::Archive(archive),
                 PreviewPayload::Metadata(meta) => PreviewContent::Metadata(meta),
@@ -3742,6 +3994,11 @@ impl AppState {
                 self.toggle_preview(tx);
                 true
             }
+            Key::Text(s) if shift_only && s == " " && self.has_media_preview() => {
+                self.clear_type_ahead();
+                self.media_toggle_play(tx);
+                true
+            }
             Key::Escape if no_mods => {
                 let had_type_ahead = self.type_ahead.take().is_some();
                 if self.preview.is_some() {
@@ -3801,6 +4058,16 @@ impl AppState {
             Key::Right if no_mods && self.has_multipage_pdf_preview() => {
                 self.clear_type_ahead();
                 self.pdf_next_page(tx);
+                true
+            }
+            Key::Left if no_mods && self.has_media_preview() => {
+                self.clear_type_ahead();
+                self.media_seek_relative(-MEDIA_SEEK_STEP_SECS, tx);
+                true
+            }
+            Key::Right if no_mods && self.has_media_preview() => {
+                self.clear_type_ahead();
+                self.media_seek_relative(MEDIA_SEEK_STEP_SECS, tx);
                 true
             }
             Key::Home if no_mods => {
@@ -7510,6 +7777,141 @@ mod tests {
         assert!(rt.state.preview.is_none());
         assert!(rt.state.ansi_log_state.is_empty());
         assert!(rt.state.diff_preview_state.files().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn media_preview_lifecycle_controls_polling_and_keyboard_guards() {
+        let (root, left, right) = temp_workspace("media-preview");
+        let wav_path = left.join("track.wav");
+        // 10-second 8 kHz mono PCM WAV (160 KB) for deterministic real AVFoundation probing/playback.
+        std::fs::write(&wav_path, preview::synth_pcm_wav_bytes(8_000, 80_000))
+            .expect("write test wav");
+
+        let state = real_dir_state(&left, &right);
+        let spec = AppSpec::new("test", (1200.0, 760.0), fixture_state, crate::ui::view);
+        let mut rt = App::new(spec)
+            .init(move || state)
+            .on_key_capture(AppState::on_key_capture)
+            .headless_runtime((1200.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let wav_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "track.wav")
+            .expect("track.wav index");
+        let _ = rt.state.left.select_index(wav_idx);
+
+        // Open Quick Look and apply off-thread probe outcome.
+        rt.update(|s, tx| s.toggle_preview(tx));
+        let outcome = preview::load_preview(&wav_path, EntryKind::File, None, SystemTime::now());
+        rt.update(|s, tx| {
+            assert!(s.apply_preview_outcome(outcome, tx));
+        });
+        rt.frame(0.0);
+
+        // Starts paused (zero autoplay) and unmuted for audio.
+        assert!(rt.state.has_media_preview());
+        let cloned_player = match &rt.state.preview.as_ref().expect("preview").content {
+            PreviewContent::Media(media) => {
+                assert_eq!(media.kind, MediaKind::Audio);
+                assert!(!media.is_playing(), "media preview must start paused");
+                assert!(!media.is_muted(), "audio preview must start unmuted");
+                media.player.clone().expect("live player")
+            }
+            other => panic!("expected Media preview, got {other:?}"),
+        };
+
+        // Settled paused poll produces zero state changes (zero idle redraws).
+        rt.update(|s, tx| {
+            assert!(!s.poll(0.0, tx));
+        });
+
+        // Shift+Space toggles Play and Pause without closing Quick Look.
+        let shift_mods = Mods {
+            shift: true,
+            ..Default::default()
+        };
+        send_key(&mut rt, Key::Text(" ".into()), shift_mods);
+        assert!(rt.state.preview.is_some());
+        assert!(cloned_player.is_playing());
+        send_key(&mut rt, Key::Text(" ".into()), shift_mods);
+        assert!(!cloned_player.is_playing());
+
+        // Unmodified ArrowRight / ArrowLeft seek ±5s and clamp at [0, duration].
+        send_key(&mut rt, Key::Right, Mods::default());
+        assert!((cloned_player.time() - 5.0).abs() < 0.25);
+        send_key(&mut rt, Key::Right, Mods::default());
+        send_key(&mut rt, Key::Right, Mods::default());
+        let dur = cloned_player.duration().unwrap_or(10.0);
+        assert!((cloned_player.time() - dur).abs() < 0.25);
+        send_key(&mut rt, Key::Left, Mods::default());
+        assert!((cloned_player.time() - (dur - 5.0)).abs() < 0.25);
+        send_key(&mut rt, Key::Left, Mods::default());
+        send_key(&mut rt, Key::Left, Mods::default());
+        assert!(cloned_player.time() <= 0.1);
+
+        // Scrub drag (done=false) tracks scrub_target; commit (done=true) clears it and seeks.
+        rt.update(|s, tx| {
+            assert!(s.media_scrub(3.2, false, tx));
+        });
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Media(m) if m.scrub_target == Some(3.2)
+        ));
+        rt.update(|s, tx| {
+            assert!(s.media_scrub(3.2, true, tx));
+        });
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Media(m) if m.scrub_target.is_none()
+        ));
+        assert!((cloned_player.time() - 3.2).abs() < 0.25);
+
+        // Mute toggles audio output cleanly.
+        rt.update(|s, tx| {
+            assert!(s.media_toggle_mute(tx));
+        });
+        assert!(cloned_player.muted());
+        rt.update(|s, tx| {
+            assert!(s.media_toggle_mute(tx));
+        });
+        assert!(!cloned_player.muted());
+
+        // Inline editor focus guards ArrowRight and Shift+Space from hijacking text input.
+        rt.update(|s, tx| s.open_path_jump(tx));
+        rt.frame(0.0);
+        let time_before_guard = cloned_player.time();
+        send_key(&mut rt, Key::Right, Mods::default());
+        send_key(&mut rt, Key::Text(" ".into()), shift_mods);
+        assert!(!cloned_player.is_playing());
+        assert!((cloned_player.time() - time_before_guard).abs() < 0.1);
+        rt.update(|s, tx| s.cancel_path_jump(tx));
+        rt.frame(0.0);
+
+        // Bookmarks popover guards ArrowRight and Shift+Space.
+        rt.update(|s, tx| {
+            let _ = s.toggle_bookmarks_popover(tx);
+        });
+        send_key(&mut rt, Key::Right, Mods::default());
+        send_key(&mut rt, Key::Text(" ".into()), shift_mods);
+        assert!(!cloned_player.is_playing());
+        assert!((cloned_player.time() - time_before_guard).abs() < 0.1);
+        rt.state.close_bookmarks_popover();
+
+        // Start playback, then press unmodified Space -> closes Quick Look and pauses player immediately.
+        send_key(&mut rt, Key::Text(" ".into()), shift_mods);
+        assert!(cloned_player.is_playing());
+        send_key(&mut rt, Key::Text(" ".into()), Mods::default());
+        assert!(rt.state.preview.is_none());
+        assert!(
+            !cloned_player.is_playing(),
+            "closing Quick Look must immediately pause the active Player"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
