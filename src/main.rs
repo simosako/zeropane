@@ -3,6 +3,7 @@
 mod app;
 mod branding;
 mod fs;
+mod menu;
 mod ops;
 mod pane;
 mod preview;
@@ -15,7 +16,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MenuItem, Shortcut, TextEdit};
+use rune::{App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, TextEdit};
 use rune_highlights::Lang;
 
 use crate::app::{
@@ -510,20 +511,6 @@ fn fallback_state() -> AppState {
     AppState::new(fs::default_start_dir(), fs::home_dir(), None)
 }
 
-fn menu_item_with_shortcut(
-    title: &str,
-    id: &str,
-    menu: &str,
-    accelerator: &str,
-    action: fn(&mut AppState, &mut rune::Tx),
-) -> MenuItem<AppState> {
-    let mut item = MenuItem::new(title, action).id(id).menu(menu);
-    if let Ok(shortcut) = accelerator.parse::<Shortcut>() {
-        item = item.key_equivalent(shortcut).keys_first();
-    }
-    item
-}
-
 fn main() {
     rune::prewarm_gpu();
     rune::set_app_id("dev.zeropane.app");
@@ -569,139 +556,26 @@ fn main() {
         ..AppSpec::new("zeropane", initial_window_size, fallback_state, ui::view)
     };
 
-    let app = App::new(spec)
+    let mut app = App::new(spec)
         .color_scheme(ColorScheme::Dark)
         .frame_latency(1)
         .macos_window(MacWindowOptions::default())
-        .standard_menus()
-        .menu_item(MenuItem::about("About zeropane", |_, _| {
-            branding::show_about_panel();
-        }))
-        .menu_item(menu_item_with_shortcut(
-            "New Folder",
-            "file-new-folder",
-            "File",
-            "cmd+shift+n",
-            |state, tx| {
-                let _ = state.start_new_folder(tx);
-                tx.instant();
-            },
-        ))
-        .menu_item(menu_item_with_shortcut(
-            "Filter…",
-            "view-quick-filter",
-            "View",
-            "cmd+f",
-            |state, tx| {
-                let _ = state.open_quick_filter(tx);
-                tx.instant();
-            },
-        ))
-        .menu_item(menu_item_with_shortcut(
-            "Toggle Hidden Files",
-            "view-toggle-hidden",
-            "View",
-            "cmd+shift+.",
-            |state, tx| {
-                state.toggle_show_hidden(tx);
-                tx.instant();
-            },
-        ))
-        .menu_item(menu_item_with_shortcut(
-            "Back",
-            "go-back",
-            "Go",
-            "cmd+[",
-            |state, tx| {
-                let _ = state.go_back(state.active, tx);
-                tx.instant();
-            },
-        ))
-        .menu_item(menu_item_with_shortcut(
-            "Forward",
-            "go-forward",
-            "Go",
-            "cmd+]",
-            |state, tx| {
-                let _ = state.go_forward(state.active, tx);
-                tx.instant();
-            },
-        ))
-        .menu_item(menu_item_with_shortcut(
-            "Bookmarks…",
-            "go-bookmarks",
-            "Go",
-            "cmd+b",
-            |state, tx| {
-                let _ = state.toggle_bookmarks_popover(tx);
-                tx.instant();
-            },
-        ))
-        .menu_item(menu_item_with_shortcut(
-            "Toggle Bookmark",
-            "go-toggle-bookmark",
-            "Go",
-            "cmd+d",
-            |state, tx| {
-                let _ = state.toggle_bookmark_active(tx);
-                tx.instant();
-            },
-        ))
-        .menu_item(menu_item_with_shortcut(
-            "Home",
-            "go-home",
-            "Go",
-            "cmd+shift+h",
-            |state, tx| {
-                let _ = state.jump_quick_access(QuickAccessKind::Home, tx);
-                tx.instant();
-            },
-        ))
-        .menu_item(menu_item_with_shortcut(
-            "Desktop",
-            "go-desktop",
-            "Go",
-            "cmd+shift+d",
-            |state, tx| {
-                let _ = state.jump_quick_access(QuickAccessKind::Desktop, tx);
-                tx.instant();
-            },
-        ))
-        .menu_item(menu_item_with_shortcut(
-            "Documents",
-            "go-documents",
-            "Go",
-            "cmd+shift+o",
-            |state, tx| {
-                let _ = state.jump_quick_access(QuickAccessKind::Documents, tx);
-                tx.instant();
-            },
-        ))
-        .menu_item(menu_item_with_shortcut(
-            "Downloads",
-            "go-downloads",
-            "Go",
-            "cmd+alt+l",
-            |state, tx| {
-                let _ = state.jump_quick_access(QuickAccessKind::Downloads, tx);
-                tx.instant();
-            },
-        ))
-        .menu_item(menu_item_with_shortcut(
-            "Applications",
-            "go-applications",
-            "Go",
-            "cmd+shift+a",
-            |state, tx| {
-                let _ = state.jump_quick_access(QuickAccessKind::Applications, tx);
-                tx.instant();
-            },
-        ))
+        .standard_menus();
+
+    if !headless {
+        app = app.keep_running().release_gpu_when_closed();
+    }
+
+    for item in menu::build_native_menu_items(home_dir.as_deref(), &persisted.bookmarks) {
+        app = app.menu_item(item);
+    }
+
+    let app = app
         .on_key_capture(AppState::on_key_capture)
         .on_window_geometry(|state, geometry, _| state.record_window_geometry(geometry))
+        .on_reopen(AppState::handle_window_reopen)
         .on_close(|state, _| {
-            state.stop_directory_watcher();
-            state.flush_persisted_state();
+            state.handle_window_close();
         })
         .on_quit(|state, _| {
             state.stop_directory_watcher();
@@ -727,99 +601,4 @@ fn main() {
         });
     })
     .run();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn menu_items_attach_expected_keys_first_shortcuts() {
-        let new_folder = menu_item_with_shortcut(
-            "New Folder",
-            "file-new-folder",
-            "File",
-            "cmd+shift+n",
-            |_, _| {},
-        );
-        assert_eq!(
-            new_folder
-                .key_equivalent_shortcut()
-                .map(ToString::to_string)
-                .as_deref(),
-            Some("shift+super+n")
-        );
-        assert!(new_folder.is_keys_first());
-
-        let toggle_hidden = menu_item_with_shortcut(
-            "Toggle Hidden Files",
-            "view-toggle-hidden",
-            "View",
-            "cmd+shift+.",
-            |_, _| {},
-        );
-        assert_eq!(
-            toggle_hidden
-                .key_equivalent_shortcut()
-                .map(ToString::to_string)
-                .as_deref(),
-            Some("shift+super+period")
-        );
-        assert!(toggle_hidden.is_keys_first());
-
-        let quick_filter =
-            menu_item_with_shortcut("Filter…", "view-quick-filter", "View", "cmd+f", |_, _| {});
-        assert_eq!(
-            quick_filter
-                .key_equivalent_shortcut()
-                .map(ToString::to_string)
-                .as_deref(),
-            Some("super+f")
-        );
-        assert!(quick_filter.is_keys_first());
-
-        let go_back = menu_item_with_shortcut("Back", "go-back", "Go", "cmd+[", |_, _| {});
-        assert_eq!(
-            go_back
-                .key_equivalent_shortcut()
-                .map(ToString::to_string)
-                .as_deref(),
-            Some("super+bracketleft")
-        );
-        assert!(go_back.is_keys_first());
-
-        let go_forward = menu_item_with_shortcut("Forward", "go-forward", "Go", "cmd+]", |_, _| {});
-        assert_eq!(
-            go_forward
-                .key_equivalent_shortcut()
-                .map(ToString::to_string)
-                .as_deref(),
-            Some("super+bracketright")
-        );
-        assert!(go_forward.is_keys_first());
-
-        for (title, id, accel, expected) in [
-            ("Bookmarks…", "go-bookmarks", "cmd+b", "super+b"),
-            ("Toggle Bookmark", "go-toggle-bookmark", "cmd+d", "super+d"),
-            ("Home", "go-home", "cmd+shift+h", "shift+super+h"),
-            ("Desktop", "go-desktop", "cmd+shift+d", "shift+super+d"),
-            ("Documents", "go-documents", "cmd+shift+o", "shift+super+o"),
-            ("Downloads", "go-downloads", "cmd+alt+l", "alt+super+l"),
-            (
-                "Applications",
-                "go-applications",
-                "cmd+shift+a",
-                "shift+super+a",
-            ),
-        ] {
-            let item = menu_item_with_shortcut(title, id, "Go", accel, |_, _| {});
-            assert_eq!(
-                item.key_equivalent_shortcut()
-                    .map(ToString::to_string)
-                    .as_deref(),
-                Some(expected)
-            );
-            assert!(item.is_keys_first());
-        }
-    }
 }

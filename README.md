@@ -61,9 +61,9 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 - **Opposite-Pane Quick Look** — Preview syntax-highlighted source code, scaled images, or file metadata in the opposite pane without losing its directory state.
 - **Native File Operations** — Copy, move, inline rename (including APFS case-only renames), create folders, resolve destination conflicts inline, use Finder-compatible clipboard copy/paste/move, and delete safely to the macOS Trash.
 - **Multi-Selection & Context Menus** — Select multiple items per pane for batch operations and use native macOS right-click context menus.
-- **Fast Navigation & Organization** — Navigate with per-pane Back/Forward history, an in-memory quick filter, type-ahead filename jump, Go to Folder path entry, independent per-pane sorting, dotfiles toggle, and a Bookmarks & Quick Access popover with persisted workspace state.
+- **Fast Navigation & Organization** — Navigate with per-pane Back/Forward history, an in-memory quick filter, type-ahead filename jump, Go to Folder path entry, independent per-pane sorting, dotfiles toggle, a Bookmarks & Quick Access popover, and a macOS Dock right-click bookmarks menu that opens folders directly in the left pane.
 - **Live Directory Updates** — Automatically refreshes panes and open Quick Look previews on external file changes via native macOS FSEvents.
-- **Lightweight & macOS-Native** — Built in safe Rust (`#![forbid(unsafe_code)]`) with Apple Metal rendering, virtualized lists, off-thread filesystem I/O, zero polling loops, native `.app`/document launching, and standard macOS menu bar integration.
+- **Lightweight & macOS-Native** — Built in safe Rust (`#![forbid(unsafe_code)]`) with Apple Metal rendering, virtualized lists, off-thread filesystem I/O, zero polling loops, low-resource window-closed Dock standby (releasing GPU and watchers until reopened), native `.app`/document launching, and standard macOS menu bar integration.
 
 ## Keyboard Shortcuts
 
@@ -92,6 +92,7 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 | `⌘B` | Toggle Bookmarks & Quick Access popover (`↑`/`↓` select, `Return` or `1`–`9` jump, `Backspace` remove, `Esc` close) |
 | `⌘D` | Toggle bookmark for the active pane's current directory |
 | `⇧⌘H` / `⇧⌘D` / `⇧⌘O` / `⌥⌘L` / `⇧⌘A` | Jump active pane to Home / Desktop / Documents / Downloads / Applications |
+| Dock icon right-click | Open any Quick Access or user-bookmarked folder in the left pane |
 | `Esc` | Close Quick Look, clear multi-selection or filter, cancel inline input, or dismiss conflict banner |
 
 ### File Operations
@@ -116,7 +117,8 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 | `⌃⌘1` / `⌃⌘2` / `⌃⌘3` | Sort active pane by Name / Size / Date Modified (press again to reverse) |
 | `⌘R` | Refresh active pane in place (and reload open Quick Look) |
 | `⇧⌘R` | Refresh both panes simultaneously |
-| `⌘Q` / `⌘W` / `⌘M` / `⌘H` | Standard macOS Quit, Close, Minimize, and Hide |
+| `⌘N` | Reopen or bring the zeropane window to the front |
+| `⌘Q` / `⌘W` / `⌘M` / `⌘H` | Standard macOS Quit, Close (keeps Dock standby), Minimize, and Hide |
 
 ## Building from Source
 

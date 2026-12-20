@@ -253,6 +253,35 @@ impl QuickAccessKind {
         }
     }
 
+    /// Stable, globally unique native menu identifier for macOS Dock entries.
+    #[must_use]
+    pub const fn dock_id(self) -> &'static str {
+        match self {
+            Self::Home => "dock-qa-home",
+            Self::Desktop => "dock-qa-desktop",
+            Self::Documents => "dock-qa-documents",
+            Self::Downloads => "dock-qa-downloads",
+            Self::Applications => "dock-qa-applications",
+            Self::Volumes => "dock-qa-volumes",
+        }
+    }
+
+    /// Resolves currently available macOS Quick Access directories on disk.
+    #[must_use]
+    pub fn available_items(home_dir: Option<&Path>) -> Vec<QuickAccessItem> {
+        Self::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let path = kind.resolve_path(home_dir)?;
+                if matches!(kind, Self::Home) || path.is_dir() {
+                    Some(QuickAccessItem { kind, path })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Resolves this location's filesystem path on macOS.
     #[must_use]
     pub fn resolve_path(self, home_dir: Option<&Path>) -> Option<PathBuf> {
@@ -335,6 +364,8 @@ pub struct AppState {
     type_ahead: Option<TypeAheadState>,
     dir_watcher: Option<DirWatcher>,
     deferred_watch_refresh: [bool; 2],
+    /// `true` while the window is closed in macOS `keep_running` standby.
+    pub window_closed: bool,
 }
 
 impl AppState {
@@ -415,6 +446,7 @@ impl AppState {
             type_ahead: None,
             dir_watcher: None,
             deferred_watch_refresh: [false, false],
+            window_closed: false,
         }
     }
 
@@ -458,6 +490,7 @@ impl AppState {
             type_ahead: None,
             dir_watcher: None,
             deferred_watch_refresh: [false, false],
+            window_closed: false,
         }
     }
 
@@ -768,6 +801,100 @@ impl AppState {
         if let Some(mut watcher) = self.dir_watcher.take() {
             watcher.stop();
         }
+    }
+
+    /// Enters low-resource macOS standby when the window closes (`App::on_close`):
+    /// stops FSEvents watching and flushes persisted state while keeping the process alive.
+    pub fn handle_window_close(&mut self) {
+        self.window_closed = true;
+        self.stop_directory_watcher();
+        self.flush_persisted_state();
+    }
+
+    /// Restores FSEvents watching and quietly refreshes both panes when reopening from closed
+    /// macOS standby (`App::on_reopen`). Returns `false` so Rune's default reopen handler
+    /// restores and activates the window.
+    pub fn handle_window_reopen(&mut self, _has_visible_windows: bool, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            self.window_closed = false;
+            self.ensure_directory_watcher();
+            self.sync_directory_watcher();
+            if self.active_op.is_none() && self.pending_conflict.is_none() {
+                self.refresh_pane_quietly(PaneSide::Left, tx);
+                self.refresh_pane_quietly(PaneSide::Right, tx);
+            }
+            tx.instant();
+        }
+        false
+    }
+
+    /// Reopens or activates the workspace window (`File -> New Window`, `⌘N`).
+    pub fn reopen_window(&mut self, tx: &mut Tx) {
+        let _ = self.handle_window_reopen(false, tx);
+        if let Some(handle) = self.app_handle.as_ref() {
+            handle.open();
+        }
+    }
+
+    /// Synchronizes the native macOS menu bar and Dock bookmarks menu with the latest bookmarks.
+    pub fn sync_native_menus(&self) {
+        let Some(handle) = self.app_handle.as_ref() else {
+            return;
+        };
+        let items = crate::menu::build_native_menu_items(self.home_dir.as_deref(), &self.bookmarks);
+        let _ = handle.set_menu(items);
+    }
+
+    /// Opens a directory selected from the macOS Dock right-click menu in the left pane,
+    /// bringing the window to the front (or reopening it from closed standby) while preserving
+    /// the right pane and deferring navigation during an active transfer or conflict prompt.
+    pub fn open_dock_bookmark(&mut self, path: PathBuf, tx: &mut Tx) -> bool {
+        let was_closed = self.window_closed;
+        if was_closed {
+            self.window_closed = false;
+            self.ensure_directory_watcher();
+            self.sync_directory_watcher();
+            if self.active_op.is_none() && self.pending_conflict.is_none() {
+                self.refresh_pane_quietly(PaneSide::Right, tx);
+            }
+        }
+        if let Some(handle) = self.app_handle.as_ref() {
+            handle.open();
+        }
+        if self.active_op.is_some() || self.pending_conflict.is_some() {
+            if self.pending_conflict.is_none() {
+                self.status_notice = Some("File operation in progress".to_owned());
+            }
+            return false;
+        }
+
+        self.bookmarks_popover = None;
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.close_empty_filter_bar(PaneSide::Left);
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.target_pane == PaneSide::Left)
+        {
+            self.close_preview(tx);
+        }
+        tx.blur();
+
+        if !path.is_dir() {
+            if was_closed {
+                self.refresh_pane_quietly(PaneSide::Left, tx);
+            }
+            let display = fs::abbreviate_home(&path, self.home_dir.as_deref());
+            self.status_notice = Some(format!("Folder not found: {display}"));
+            return false;
+        }
+
+        self.set_active_pane(PaneSide::Left);
+        self.navigate_pane(PaneSide::Left, path, None);
+        true
     }
 
     /// Handles a coalesced macOS FSEvents dirty notification for the left and/or right pane.
@@ -1622,18 +1749,7 @@ impl AppState {
     /// Resolves currently available macOS Quick Access directories.
     #[must_use]
     pub fn available_quick_access(&self) -> Vec<QuickAccessItem> {
-        let home = self.home_dir.as_deref();
-        QuickAccessKind::ALL
-            .into_iter()
-            .filter_map(|kind| {
-                let path = kind.resolve_path(home)?;
-                if matches!(kind, QuickAccessKind::Home) || path.is_dir() {
-                    Some(QuickAccessItem { kind, path })
-                } else {
-                    None
-                }
-            })
-            .collect()
+        QuickAccessKind::available_items(self.home_dir.as_deref())
     }
 
     /// Toggles the on-demand Bookmarks popover (`⌘B`).
@@ -1752,6 +1868,7 @@ impl AppState {
             self.clamp_popover_selection();
             self.status_notice = Some(format!("Removed bookmark \"{label}\""));
             self.flush_persisted_state();
+            self.sync_native_menus();
             return true;
         }
         if self.bookmarks.len() >= MAX_BOOKMARKS {
@@ -1762,6 +1879,7 @@ impl AppState {
         self.clamp_popover_selection();
         self.status_notice = Some(format!("Bookmarked \"{label}\""));
         self.flush_persisted_state();
+        self.sync_native_menus();
         true
     }
 
@@ -1775,6 +1893,7 @@ impl AppState {
         self.clamp_popover_selection();
         self.status_notice = Some(format!("Removed bookmark \"{label}\""));
         self.flush_persisted_state();
+        self.sync_native_menus();
         true
     }
 
@@ -6233,6 +6352,169 @@ mod tests {
             assert!(!s.handle_fs_watch_event(false, true, tx));
         });
         assert_eq!(rt.state.right.item_count(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dock_bookmark_opens_left_pane_preserves_right_dismisses_left_preview_and_guards_busy_missing()
+     {
+        let (root, left, right) = temp_workspace("dock-bookmark-open");
+        let target = root.join("target-folder");
+        let second_target = root.join("second-target");
+        std::fs::create_dir_all(&target).expect("create target");
+        std::fs::create_dir_all(&second_target).expect("create second target");
+        std::fs::write(left.join("left.txt"), "left\n").expect("write left");
+        std::fs::write(right.join("right.txt"), "right\n").expect("write right");
+        std::fs::write(target.join("inside.txt"), "inside\n").expect("write inside");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        // Switch focus to Right and open Quick Look on the opposite (Left) pane.
+        rt.update(|s, tx| s.switch_active_pane(tx));
+        assert_eq!(rt.state.active, PaneSide::Right);
+        let _ = rt.state.right.select_index(1); // right.txt
+        rt.update(|s, tx| s.toggle_preview(tx));
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.target_pane),
+            Some(PaneSide::Left)
+        );
+        rt.update(|s, tx| {
+            let _ = s.open_bookmarks_popover(tx);
+        });
+        assert!(rt.state.bookmarks_popover.is_some());
+
+        // Picking a Dock bookmark dismisses popover & Left Quick Look, activates Left,
+        // navigates Left to `target`, and preserves Right directory and selection.
+        rt.update(|s, tx| {
+            assert!(s.open_dock_bookmark(target.clone(), tx));
+        });
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert_eq!(rt.state.left.cwd, target);
+        assert_eq!(rt.state.right.cwd, right);
+        assert_eq!(
+            rt.state.right.selected_entry().map(|e| e.name.as_str()),
+            Some("right.txt")
+        );
+        assert!(rt.state.preview.is_none());
+        assert!(rt.state.bookmarks_popover.is_none());
+
+        // Invoking a Dock MenuItem built by `menu::build_native_menu_items_with_quick_access`
+        // routes through the exact same left-pane navigation path.
+        let items = crate::menu::build_native_menu_items_with_quick_access(
+            rt.state.home_dir.as_deref(),
+            &[],
+            std::slice::from_ref(&second_target),
+        );
+        let dock_item = items
+            .iter()
+            .find(|i| i.item_id() == "dock-bookmark-0")
+            .expect("dock bookmark item");
+        rt.update(|s, tx| {
+            assert!(dock_item.invoke(s, tx));
+        });
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert_eq!(rt.state.left.cwd, second_target);
+        assert_eq!(rt.state.right.cwd, right);
+
+        // Missing folder leaves current directory intact and reports concise notice.
+        let missing = root.join("does-not-exist");
+        rt.update(|s, tx| {
+            assert!(!s.open_dock_bookmark(missing, tx));
+        });
+        assert_eq!(rt.state.left.cwd, second_target);
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Folder not found:")),
+            "expected missing folder notice, got {:?}",
+            rt.state.status_notice
+        );
+
+        // Active background file operation defers navigation safely.
+        rt.state.active_op = Some(ActiveOp {
+            label: "Copying file…".to_owned(),
+            remaining: VecDeque::new(),
+            progress: None,
+        });
+        rt.update(|s, tx| {
+            assert!(!s.open_dock_bookmark(target.clone(), tx));
+        });
+        assert_eq!(rt.state.left.cwd, second_target);
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("File operation in progress")
+        );
+        rt.state.active_op = None;
+
+        // Pending conflict prompt also defers navigation without clearing the prompt.
+        rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
+            kind: TransferKind::Copy,
+            src: left.join("left.txt"),
+            dst_dir: right.clone(),
+            target_name: "right.txt".to_owned(),
+            allow_overwrite: true,
+        }));
+        rt.update(|s, tx| {
+            assert!(!s.open_dock_bookmark(target.clone(), tx));
+        });
+        assert_eq!(rt.state.left.cwd, second_target);
+        assert!(rt.state.pending_conflict.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn standby_close_and_reopen_lifecycle_flushes_state_and_refreshes_panes() {
+        let (root, left, right) = temp_workspace("standby-lifecycle");
+        let dock_target = root.join("dock-target");
+        std::fs::create_dir_all(&dock_target).expect("create dock target");
+        std::fs::write(left.join("l1.txt"), "1\n").expect("write l1");
+        std::fs::write(right.join("r1.txt"), "1\n").expect("write r1");
+
+        let state_file = root.join("state.conf");
+        let mut state = real_dir_state(&left, &right);
+        state.persistence_path = Some(state_file.clone());
+        state.bookmarks.push(dock_target.clone());
+        let mut rt = runtime_with_keys(state);
+
+        // Closing the window enters standby and flushes persisted state.
+        rt.state.handle_window_close();
+        assert!(rt.state.window_closed);
+        assert!(state_file.is_file());
+        let saved = state_store::load_from_path(&state_file);
+        assert_eq!(saved.bookmarks, vec![dock_target.clone()]);
+
+        // Files created while closed are picked up when Dock icon reopen runs.
+        std::fs::write(left.join("l2.txt"), "2\n").expect("write l2");
+        std::fs::write(right.join("r2.txt"), "2\n").expect("write r2");
+        rt.update(|s, tx| {
+            assert!(!s.handle_window_reopen(false, tx));
+        });
+        assert!(!rt.state.window_closed);
+        assert_eq!(rt.state.left.item_count(), 2);
+        assert_eq!(rt.state.right.item_count(), 2);
+
+        // Closing again and picking a Dock bookmark exits standby, refreshes Right,
+        // and opens target in Left.
+        rt.state.handle_window_close();
+        assert!(rt.state.window_closed);
+        std::fs::write(right.join("r3.txt"), "3\n").expect("write r3");
+        rt.update(|s, tx| {
+            assert!(s.open_dock_bookmark(dock_target.clone(), tx));
+        });
+        assert!(!rt.state.window_closed);
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert_eq!(rt.state.left.cwd, dock_target);
+        assert_eq!(rt.state.right.item_count(), 3);
+
+        // Closing again and invoking `reopen_window` (File -> New Window) restores both panes.
+        rt.state.handle_window_close();
+        assert!(rt.state.window_closed);
+        std::fs::write(right.join("r4.txt"), "4\n").expect("write r4");
+        rt.update(|s, tx| s.reopen_window(tx));
+        assert!(!rt.state.window_closed);
+        assert_eq!(rt.state.right.item_count(), 4);
 
         let _ = std::fs::remove_dir_all(&root);
     }
