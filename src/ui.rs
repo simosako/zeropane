@@ -6,19 +6,21 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rune::{
-    Align, Color, Cx, El, GrowthSpec, Key, Mods, PlayerState, PointerPress, ScrollPos, ScrollSpec,
-    Side, SurfaceFit, col, el, rich, row, text, text_input,
+    Align, Color, Cx, DragPayload, El, GrowthSpec, Key, Mods, PayloadDragOutcome, PayloadHover,
+    PlayerState, PointerPress, ScrollPos, ScrollSpec, Side, SurfaceFit, col, el, rich, row, text,
+    text_input,
 };
 use rune_kit_core::ansi_log::LogView;
 use rune_kit_core::diff::{DiffMode, DiffView};
 use rune_kit_core::{ControlSize, Kit, Markdown, MarkdownStyle, MissingImage, Slider, mermaid};
 
 use crate::app::{
-    AppState, BookmarksPopoverState, ConflictPrompt, MEDIA_SEEK_STEP_SECS, NEW_FOLDER_INPUT_KEY,
-    NewFolderMeta, PATH_JUMP_INPUT_KEY, PathJumpMeta, RENAME_INPUT_KEY, RenameMeta,
+    AppState, BookmarksPopoverState, ConflictPrompt, DropTarget, FileDragPayload,
+    MEDIA_SEEK_STEP_SECS, NEW_FOLDER_INPUT_KEY, NewFolderMeta, PATH_JUMP_INPUT_KEY, PathJumpMeta,
+    RENAME_INPUT_KEY, RenameMeta,
 };
 use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
-use crate::ops::ConflictResolution;
+use crate::ops::{ConflictResolution, TransferKind};
 use crate::pane::{PaneLoadState, PaneSide, ROW_HEIGHT};
 use crate::preview::{
     self, AnsiLogPreviewMeta, ArchivePreview, DiffPreviewMeta, ImagePreview, ImageStatus,
@@ -32,6 +34,9 @@ pub const STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane  [Space] Quick Look  
 
 /// Bottom status bar shortcut hint text while inline direct path editing is active.
 pub const PATH_JUMP_STATUS_HINTS: &str = "[Return] Go   [Esc] Cancel";
+
+/// Bottom status bar shortcut hint text while an in-app file drag is active.
+pub const DRAG_STATUS_HINTS: &str = "[⌥] Copy   [⌘] Move   [Esc] Cancel";
 
 /// Root view for the zeropane window.
 #[must_use]
@@ -2881,17 +2886,19 @@ fn new_folder_bar(p: Palette, state: &AppState, meta: &NewFolderMeta, hair: f32)
 
 fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -> El {
     let pane = state.pane(side);
-    match &pane.load_state {
-        PaneLoadState::Error(message) => error_state(p, side, message),
-        PaneLoadState::Loading if pane.entries.is_empty() => empty_or_loading_state(
-            p,
-            side,
-            "Loading directory…",
-            match side {
-                PaneSide::Left => "pane-left-loading",
-                PaneSide::Right => "pane-right-loading",
-            },
-        ),
+    let content = match &pane.load_state {
+        PaneLoadState::Error(message) => return error_state(p, side, message),
+        PaneLoadState::Loading if pane.entries.is_empty() => {
+            return empty_or_loading_state(
+                p,
+                side,
+                "Loading directory…",
+                match side {
+                    PaneSide::Left => "pane-left-loading",
+                    PaneSide::Right => "pane-right-loading",
+                },
+            );
+        }
         PaneLoadState::Ready if pane.entries.is_empty() => {
             let empty_msg = if pane.has_active_filter() {
                 format!("No items match \"{}\"", pane.filter_query)
@@ -2909,7 +2916,52 @@ fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -
             )
         }
         _ => virtual_entry_list(p, state, side, is_active),
+    };
+
+    if pane.load_state != PaneLoadState::Ready {
+        return content;
     }
+
+    let pane_drop_highlighted = state
+        .active_drag
+        .as_ref()
+        .and_then(|d| d.hovered_target.as_ref())
+        .is_some_and(|h| h.target == DropTarget::Pane(side));
+
+    let mut drop_container = content
+        .accepts_payload(move |s: &AppState, payload: &DragPayload| {
+            payload
+                .downcast_ref::<FileDragPayload>()
+                .is_some_and(|p| s.accepts_file_drop_target(p, &DropTarget::Pane(side)))
+        })
+        .on_payload_hover(
+            move |s: &mut AppState, hover: &PayloadHover, tx: &mut rune::Tx| {
+                let dst_dir = s.pane(side).cwd.clone();
+                let dst_dev_id = s.pane(side).dev_id;
+                s.update_drag_hover(
+                    DropTarget::Pane(side),
+                    dst_dir,
+                    dst_dev_id,
+                    hover.phase(),
+                    tx,
+                );
+            },
+        )
+        .on_payload_drop_as(
+            move |s: &mut AppState, payload: &FileDragPayload, _pt, tx: &mut rune::Tx| {
+                let dst_dir = s.pane(side).cwd.clone();
+                let dst_dev_id = s.pane(side).dev_id;
+                s.handle_file_drop(payload, DropTarget::Pane(side), dst_dir, dst_dev_id, tx);
+            },
+        );
+
+    if pane_drop_highlighted {
+        drop_container = drop_container
+            .fill(p.active_accent.alpha(0.06))
+            .border(1.5, p.active_accent);
+    }
+
+    drop_container
 }
 
 fn virtual_entry_list(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -> El {
@@ -3009,8 +3061,23 @@ fn entry_row(
     let active_primary = active_selected && is_cursor;
     let active_secondary = active_selected && !is_cursor;
     let is_renaming = renaming.is_some();
+    let is_drop_highlighted = state
+        .active_drag
+        .as_ref()
+        .and_then(|d| d.hovered_target.as_ref())
+        .is_some_and(|h| match &h.target {
+            DropTarget::DirectoryRow { side: hs, path, .. } => {
+                *hs == side && entry.kind == EntryKind::Directory && path == &entry.path
+            }
+            DropTarget::ParentRow { side: hs, path } => {
+                *hs == side && entry.kind == EntryKind::Parent && path == &entry.path
+            }
+            DropTarget::Pane(_) => false,
+        });
 
-    let bg = if active_primary {
+    let bg = if is_drop_highlighted {
+        p.active_accent.alpha(0.22)
+    } else if active_primary {
         p.row_selected_active
     } else if active_secondary {
         p.row_selected_active.alpha(0.55)
@@ -3066,8 +3133,14 @@ fn entry_row(
         .radius(6.0)
         .fill(bg);
 
-    if is_cursor && !selected && pane_active {
+    if is_drop_highlighted {
+        row_el = row_el.border(1.5, p.active_accent);
+    } else if is_cursor && !selected && pane_active {
         row_el = row_el.border(1.0, p.active_accent.alpha(0.6));
+    }
+
+    if state.is_path_dragged(side, &entry.path) {
+        row_el = row_el.opacity(0.45);
     }
 
     if !is_renaming {
@@ -3086,6 +3159,83 @@ fn entry_row(
                     s.open_row_context_menu(side, index, press, tx);
                 },
             );
+
+        if entry.kind != EntryKind::Parent {
+            row_el = row_el
+                .on_drag_payload(move |s: &AppState| {
+                    s.build_row_drag_payload(side, index).map(DragPayload::new)
+                })
+                .drag_preview(move |s: &AppState| drag_preview_pill(p, s))
+                .drag_preview_opacity(0.95)
+                .drag_ghost_offset(10.0, 10.0)
+                .on_payload_drag_start(
+                    move |s: &mut AppState, payload: &DragPayload, tx: &mut rune::Tx| {
+                        if let Some(file_payload) = payload.downcast_ref::<FileDragPayload>() {
+                            s.begin_file_drag(side, index, file_payload, tx);
+                        }
+                    },
+                )
+                .on_payload_drag_end(
+                    move |s: &mut AppState, outcome: PayloadDragOutcome, _tx: &mut rune::Tx| {
+                        s.end_file_drag(outcome);
+                    },
+                );
+        }
+
+        if matches!(entry.kind, EntryKind::Directory | EntryKind::Parent) {
+            let row_target = match entry.kind {
+                EntryKind::Directory => DropTarget::DirectoryRow {
+                    side,
+                    index,
+                    path: entry.path.clone(),
+                },
+                EntryKind::Parent => DropTarget::ParentRow {
+                    side,
+                    path: entry.path.clone(),
+                },
+                EntryKind::File | EntryKind::AppBundle => unreachable!(),
+            };
+            let accept_target = row_target.clone();
+            let hover_target = row_target.clone();
+            let hover_path = entry.path.clone();
+            let hover_dev_id = match entry.kind {
+                EntryKind::Parent => entry.dev_id.or(state.pane(side).parent_dev_id),
+                EntryKind::Directory => entry.dev_id.or(state.pane(side).dev_id),
+                EntryKind::File | EntryKind::AppBundle => None,
+            };
+            let drop_target = row_target;
+            let drop_path = entry.path.clone();
+            let drop_dev_id = hover_dev_id;
+
+            row_el = row_el
+                .accepts_payload(move |s: &AppState, payload: &DragPayload| {
+                    payload
+                        .downcast_ref::<FileDragPayload>()
+                        .is_some_and(|p| s.accepts_file_drop_target(p, &accept_target))
+                })
+                .on_payload_hover(
+                    move |s: &mut AppState, hover: &PayloadHover, tx: &mut rune::Tx| {
+                        s.update_drag_hover(
+                            hover_target.clone(),
+                            hover_path.clone(),
+                            hover_dev_id,
+                            hover.phase(),
+                            tx,
+                        );
+                    },
+                )
+                .on_payload_drop_as(
+                    move |s: &mut AppState, payload: &FileDragPayload, _pt, tx: &mut rune::Tx| {
+                        s.handle_file_drop(
+                            payload,
+                            drop_target.clone(),
+                            drop_path.clone(),
+                            drop_dev_id,
+                            tx,
+                        );
+                    },
+                );
+        }
     }
 
     if !selected {
@@ -3185,6 +3335,80 @@ fn entry_row(
                     ),
             ),
     )
+}
+
+fn drag_preview_pill(p: Palette, state: &AppState) -> El {
+    let Some(drag) = &state.active_drag else {
+        return el();
+    };
+    let count = drag.payload.items.len();
+    let Some(first) = drag.payload.items.first() else {
+        return el();
+    };
+    let is_copy = state.resolved_active_drag_kind() == Some(TransferKind::Copy);
+    let icon = match first.kind {
+        EntryKind::Parent | EntryKind::Directory => theme::folder_icon(p.icon_folder),
+        EntryKind::AppBundle => theme::app_icon(p.icon_app),
+        EntryKind::File => theme::file_icon(p.icon_file),
+    };
+    let label = if first.kind == EntryKind::Directory {
+        format!("{}/", first.name)
+    } else {
+        first.name.clone()
+    };
+
+    let mut pill = row()
+        .key("drag-preview-pill")
+        .max_w(260.0)
+        .h(30.0)
+        .px(10.0)
+        .center_y()
+        .gap(7.0)
+        .radius(8.0)
+        .fill(p.preview_card_bg)
+        .border(1.0, p.active_accent.alpha(0.85))
+        .child(icon)
+        .child(
+            text(label)
+                .font(theme::FONT_BODY)
+                .color(p.text_primary)
+                .truncate(),
+        );
+
+    if count > 1 {
+        pill = pill.child(
+            el().key("drag-preview-count")
+                .h(18.0)
+                .min_w(18.0)
+                .px(5.0)
+                .center()
+                .radius(9.0)
+                .fill(p.active_accent)
+                .child(
+                    text(count.to_string())
+                        .font(theme::FONT_META)
+                        .color(p.text_on_accent),
+                ),
+        );
+    }
+
+    if is_copy {
+        pill = pill.child(
+            el().key("drag-preview-copy-badge")
+                .h(18.0)
+                .px(6.0)
+                .center()
+                .radius(9.0)
+                .fill(p.drag_copy_badge_bg)
+                .child(
+                    text("+ Copy")
+                        .font(theme::FONT_META)
+                        .color(p.drag_copy_badge_text),
+                ),
+        );
+    }
+
+    pill
 }
 
 fn error_state(p: Palette, side: PaneSide, message: &str) -> El {
@@ -3491,7 +3715,9 @@ fn conflict_banner(p: Palette, state: &AppState, conflict: &ConflictPrompt, hair
 }
 
 fn status_shortcut_hints(state: &AppState) -> &'static str {
-    if state.path_jump.is_some() {
+    if state.active_drag.is_some() {
+        DRAG_STATUS_HINTS
+    } else if state.path_jump.is_some() {
         PATH_JUMP_STATUS_HINTS
     } else {
         STATUS_SHORTCUT_HINTS
@@ -3537,6 +3763,26 @@ fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
 }
 
 fn format_status_summary(state: &AppState) -> String {
+    if let Some(drag) = &state.active_drag {
+        let count = drag.payload.items.len();
+        let item_desc = if count == 1 {
+            format!("\"{}\"", drag.payload.items[0].name)
+        } else {
+            format!("{count} items")
+        };
+        if let Some(hovered) = &drag.hovered_target {
+            let action = match state
+                .resolved_active_drag_kind()
+                .unwrap_or(TransferKind::Move)
+            {
+                TransferKind::Copy => "Copy",
+                TransferKind::Move => "Move",
+            };
+            let dst_display = fs::abbreviate_home(&hovered.dst_dir, state.home_dir.as_deref());
+            return format!("{action} {item_desc} → {dst_display}");
+        }
+        return format!("Dragging {item_desc}…");
+    }
     if let Some(error) = state.path_jump.as_ref().and_then(|j| j.error.as_deref()) {
         return error.to_owned();
     }
@@ -3674,6 +3920,7 @@ mod tests {
         let mut rt = App::new(spec)
             .init(move || state)
             .on_key_capture(AppState::on_key_capture)
+            .on_modifiers(AppState::update_modifiers)
             .headless_runtime((1180.0, 740.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt
@@ -5431,5 +5678,367 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("quick-look-metadata-body").is_some());
         assert!(rt.find("quick-look-media-controls").is_none());
+    }
+
+    #[test]
+    fn row_drag_source_preserves_clicks_and_activates_dimmed_preview_past_threshold() {
+        let mut rt = runtime(sample_state());
+
+        // 1. Short click below drag threshold selects row normally without starting a drag.
+        let (cx, cy) = rt.find("l-2").expect("l-2 row");
+        rt.pointer_down(cx, cy);
+        rt.pointer_move(cx + 1.0, cy);
+        rt.pointer_up(cx + 1.0, cy);
+        rt.frame(0.0);
+        assert!(!rt.is_app_dragging());
+        assert!(rt.state.active_drag.is_none());
+        assert_eq!(rt.state.left.selected, 2);
+
+        // 2. Cmd+Click multi-selects l-2 and l-3 cleanly without triggering a drag.
+        let (c3x, c3y) = rt.find("l-3").expect("l-3 row");
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::CMD));
+        rt.pointer_down(c3x, c3y);
+        rt.pointer_up(c3x, c3y);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(0.0);
+        assert_eq!(rt.state.left.action_targets().len(), 2);
+        assert!(!rt.is_app_dragging());
+
+        // 3. Dragging past threshold from multi-selected row l-3 starts multi-item drag,
+        //    dims both selected source rows, and keeps multi-selection intact.
+        rt.pointer_down(c3x, c3y);
+        rt.pointer_move(c3x + 30.0, c3y);
+        rt.frame(0.0);
+        assert!(rt.is_app_dragging());
+        let drag = rt.state.active_drag.as_ref().expect("active drag");
+        assert_eq!(drag.payload.items.len(), 2);
+        assert!(
+            rt.state
+                .is_path_dragged(PaneSide::Left, &rt.state.left.entries[2].path)
+        );
+        assert!(
+            rt.state
+                .is_path_dragged(PaneSide::Left, &rt.state.left.entries[3].path)
+        );
+
+        // Releasing without a drop target ends drag cleanly and clears dimming.
+        rt.pointer_up(c3x + 30.0, c3y);
+        rt.frame(0.0);
+        assert!(!rt.is_app_dragging());
+        assert!(rt.state.active_drag.is_none());
+
+        // 4. Parent row `..` (l-0) never starts a drag even past threshold.
+        let (c0x, c0y) = rt.find("l-0").expect("l-0 parent row");
+        rt.pointer_down(c0x, c0y);
+        rt.pointer_move(c0x + 30.0, c0y);
+        rt.frame(0.0);
+        assert!(!rt.is_app_dragging());
+        assert!(rt.state.active_drag.is_none());
+        rt.pointer_up(c0x + 30.0, c0y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn headless_drag_and_drop_covers_targets_modifiers_guards_quick_look_and_escape() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "zeropane-ui-dnd-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let left = root.join("left");
+        let left_sub = left.join("folder");
+        let right = root.join("right");
+        let right_sub = right.join("inbox");
+        let right_app = right.join("Tool.app");
+        std::fs::create_dir_all(&left_sub).expect("create left sub");
+        std::fs::create_dir_all(&right_sub).expect("create right sub");
+        std::fs::create_dir_all(&right_app).expect("create right app bundle");
+        std::fs::write(left.join("one.txt"), b"1").expect("write one");
+        std::fs::write(left.join("two.txt"), b"22").expect("write two");
+        std::fs::write(left.join("three.txt"), b"333").expect("write three");
+        std::fs::write(right.join("target.txt"), b"t").expect("write target");
+
+        let make_state = |left_dev: Option<u64>, right_dev: Option<u64>| {
+            let mut l_list =
+                fs::read_directory_listing(&left, SystemTime::now()).expect("read left");
+            let mut r_list =
+                fs::read_directory_listing(&right, SystemTime::now()).expect("read right");
+            if let Some(dev) = left_dev {
+                for entry in &mut l_list.entries {
+                    entry.dev_id = Some(dev);
+                }
+            }
+            if let Some(dev) = right_dev {
+                for entry in &mut r_list.entries {
+                    entry.dev_id = Some(dev);
+                }
+            }
+            let mut lp = PaneState::with_entries(left.clone(), l_list.entries, 1);
+            lp.dev_id = left_dev.or(l_list.dev_id);
+            lp.parent_dev_id = left_dev.or(l_list.parent_dev_id);
+            let mut rp = PaneState::with_entries(right.clone(), r_list.entries, 1);
+            rp.dev_id = right_dev.or(r_list.dev_id);
+            rp.parent_dev_id = right_dev.or(r_list.parent_dev_id);
+            AppState::with_panes(lp, rp, PaneSide::Left, None)
+        };
+
+        let row_key = |rt: &Runtime<AppState>, side: PaneSide, name: &str| -> String {
+            let idx = rt
+                .state
+                .pane(side)
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap_or_else(|| panic!("missing row {name} in {side:?}"));
+            match side {
+                PaneSide::Left => format!("l-{idx}"),
+                PaneSide::Right => format!("r-{idx}"),
+            }
+        };
+
+        // 1. Opposite pane drop onto `.app` bundle falls through to opposite pane `cwd` (Move on same volume),
+        //    and live Option modifier switches status bar & action to Copy without releasing.
+        let mut rt = runtime(make_state(Some(10), Some(10)));
+        let (sx, sy) = rt
+            .find(&row_key(&rt, PaneSide::Left, "one.txt"))
+            .expect("one.txt");
+        let (app_x, app_y) = rt
+            .find(&row_key(&rt, PaneSide::Right, "Tool.app"))
+            .expect("Tool.app");
+        let (rsub_x, rsub_y) = rt
+            .find(&row_key(&rt, PaneSide::Right, "inbox"))
+            .expect("inbox");
+
+        rt.pointer_down(sx, sy);
+        // Hover over Right pane's `.app` row -> targets Right pane cwd (NOT Tool.app as a folder).
+        rt.pointer_move(app_x, app_y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state
+                .active_drag
+                .as_ref()
+                .and_then(|d| d.hovered_target.as_ref())
+                .map(|h| &h.target),
+            Some(&DropTarget::Pane(PaneSide::Right))
+        );
+        assert_eq!(
+            rt.state.resolved_active_drag_kind(),
+            Some(TransferKind::Move)
+        );
+        assert!(format_status_summary(&rt.state).starts_with("Move \"one.txt\" →"));
+        assert_eq!(status_shortcut_hints(&rt.state), DRAG_STATUS_HINTS);
+
+        // Toggle Option mid-drag -> live Copy switch!
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::ALT));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.resolved_active_drag_kind(),
+            Some(TransferKind::Copy)
+        );
+        assert!(format_status_summary(&rt.state).starts_with("Copy \"one.txt\" →"));
+
+        // Move into Right pane subfolder `inbox/` -> mutually exclusive row target supersedes pane target.
+        rt.pointer_move(rsub_x, rsub_y);
+        rt.frame(0.0);
+        assert!(matches!(
+            rt.state
+                .active_drag
+                .as_ref()
+                .and_then(|d| d.hovered_target.as_ref())
+                .map(|h| &h.target),
+            Some(DropTarget::DirectoryRow {
+                side: PaneSide::Right,
+                ..
+            })
+        ));
+
+        // Release with Option held -> copies one.txt into right/inbox, keeping source intact!
+        rt.pointer_up(rsub_x, rsub_y);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(0.0);
+        assert!(rt.state.active_drag.is_none());
+        assert!(left.join("one.txt").is_file());
+        assert!(right_sub.join("one.txt").is_file());
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Copied \"one.txt\"")
+        );
+
+        // 2. Same-pane background drop is rejected BOTH without modifiers AND with Option held.
+        let (sx, sy) = rt
+            .find(&row_key(&rt, PaneSide::Left, "one.txt"))
+            .expect("one.txt");
+        let (l_file_x, l_file_y) = rt
+            .find(&row_key(&rt, PaneSide::Left, "two.txt"))
+            .expect("two.txt");
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::ALT));
+        rt.pointer_down(sx, sy);
+        rt.pointer_move(l_file_x, l_file_y);
+        rt.frame(0.0);
+        assert!(rt.is_app_dragging());
+        assert!(
+            rt.state
+                .active_drag
+                .as_ref()
+                .and_then(|d| d.hovered_target.as_ref())
+                .is_none(),
+            "same-pane background / file row must be rejected even with Option held"
+        );
+        rt.pointer_up(l_file_x, l_file_y);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(0.0);
+        assert!(!left.join("one 2.txt").exists());
+
+        // 3. Escape cancels an active drag over a valid target without mutating files.
+        let (sx, sy) = rt
+            .find(&row_key(&rt, PaneSide::Left, "one.txt"))
+            .expect("one.txt");
+        let (rx, ry) = rt
+            .find(&row_key(&rt, PaneSide::Right, "target.txt"))
+            .expect("target.txt");
+        rt.pointer_down(sx, sy);
+        rt.pointer_move(rx, ry);
+        rt.frame(0.0);
+        assert!(rt.state.active_drag.is_some());
+        rt.key(Key::Escape.into());
+        rt.frame(0.0);
+        assert!(!rt.is_app_dragging());
+        assert!(rt.state.active_drag.is_none());
+        assert!(left.join("one.txt").is_file());
+        assert!(!right.join("one.txt").exists());
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+
+        // 4. Multi-file drop onto same-pane subfolder `folder/` moves both selected items,
+        //    and dropping onto `..` parent row moves an item to parent directory `root`.
+        let (x1, y1) = rt
+            .find(&row_key(&rt, PaneSide::Left, "one.txt"))
+            .expect("one.txt");
+        let (x2, y2) = rt
+            .find(&row_key(&rt, PaneSide::Left, "two.txt"))
+            .expect("two.txt");
+        let (lsub_x, lsub_y) = rt
+            .find(&row_key(&rt, PaneSide::Left, "folder"))
+            .expect("folder");
+        rt.pointer_down(x1, y1);
+        rt.pointer_up(x1, y1);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::CMD));
+        rt.pointer_down(x2, y2);
+        rt.pointer_up(x2, y2);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(0.0);
+        assert_eq!(rt.state.left.action_targets().len(), 2);
+
+        rt.pointer_down(x2, y2);
+        rt.pointer_move(lsub_x, lsub_y);
+        rt.frame(0.0);
+        assert!(format_status_summary(&rt.state).starts_with("Move 2 items →"));
+        rt.pointer_up(lsub_x, lsub_y);
+        rt.frame(0.0);
+        assert!(!left.join("one.txt").exists());
+        assert!(!left.join("two.txt").exists());
+        assert!(left_sub.join("one.txt").is_file());
+        assert!(left_sub.join("two.txt").is_file());
+        assert!(!rt.state.left.has_multi_selection());
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Moved 2 items"));
+
+        // Drop three.txt onto Left pane's `..` parent row -> moves three.txt into `root`.
+        let (x3, y3) = rt
+            .find(&row_key(&rt, PaneSide::Left, "three.txt"))
+            .expect("three.txt");
+        let (p_x, p_y) = rt.find("l-0").expect("l-0 parent row");
+        rt.pointer_down(x3, y3);
+        rt.pointer_move(p_x, p_y);
+        rt.frame(0.0);
+        assert!(matches!(
+            rt.state
+                .active_drag
+                .as_ref()
+                .and_then(|d| d.hovered_target.as_ref())
+                .map(|h| &h.target),
+            Some(DropTarget::ParentRow {
+                side: PaneSide::Left,
+                ..
+            })
+        ));
+        rt.pointer_up(p_x, p_y);
+        rt.frame(0.0);
+        assert!(!left.join("three.txt").exists());
+        assert!(root.join("three.txt").is_file());
+
+        // 5. Cross-volume default Copy vs Command-forced Move, plus Quick Look rejection.
+        std::fs::write(left.join("cross.txt"), b"xvol").expect("write cross");
+        let mut rt_xvol = runtime(make_state(Some(100), Some(200)));
+        let (cx, cy) = rt_xvol
+            .find(&row_key(&rt_xvol, PaneSide::Left, "cross.txt"))
+            .expect("cross.txt");
+        let (rx, ry) = rt_xvol
+            .find(&row_key(&rt_xvol, PaneSide::Right, "target.txt"))
+            .expect("target.txt");
+        rt_xvol.pointer_down(cx, cy);
+        rt_xvol.pointer_move(rx, ry);
+        rt_xvol.frame(0.0);
+        assert_eq!(
+            rt_xvol.state.resolved_active_drag_kind(),
+            Some(TransferKind::Copy)
+        );
+        // Holding Command forces Move across volumes!
+        rt_xvol.physical_input(rune::PhysicalInput::Modifiers(Mods::CMD));
+        rt_xvol.frame(0.0);
+        assert_eq!(
+            rt_xvol.state.resolved_active_drag_kind(),
+            Some(TransferKind::Move)
+        );
+        rt_xvol.pointer_up(rx, ry);
+        rt_xvol.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt_xvol.frame(0.0);
+        assert!(!left.join("cross.txt").exists());
+        assert!(right.join("cross.txt").is_file());
+
+        // Quick Look open on Right pane rejects drops over Right pane while Left `folder/` stays valid.
+        std::fs::write(left.join("ql.txt"), b"ql").expect("write ql");
+        let mut rt_ql = runtime(make_state(Some(10), Some(10)));
+        let ql_entry = rt_ql
+            .state
+            .left
+            .entries
+            .iter()
+            .find(|e| e.name == "ql.txt")
+            .expect("ql entry")
+            .clone();
+        rt_ql.state.preview = Some(PreviewState::loading_for_entry(
+            PaneSide::Right,
+            &ql_entry,
+            1,
+        ));
+        rt_ql.frame(0.0);
+        let (qx, qy) = rt_ql
+            .find(&row_key(&rt_ql, PaneSide::Left, "ql.txt"))
+            .expect("ql.txt");
+        let (px, py) = rt_ql.find("pane-right").expect("preview pane");
+        rt_ql.pointer_down(qx, qy);
+        rt_ql.pointer_move(px, py);
+        rt_ql.frame(0.0);
+        assert!(rt_ql.is_app_dragging());
+        assert!(
+            rt_ql
+                .state
+                .active_drag
+                .as_ref()
+                .and_then(|d| d.hovered_target.as_ref())
+                .is_none(),
+            "Quick Look preview pane must reject drops"
+        );
+        rt_ql.pointer_up(px, py);
+        rt_ql.frame(0.0);
+        assert!(left.join("ql.txt").is_file());
+        assert!(!right.join("ql.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

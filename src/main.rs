@@ -12,19 +12,20 @@ mod theme;
 mod ui;
 mod watcher;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use rune::{
-    App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MediaStream, Player, TextEdit,
+    App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MediaStream, Mods, Player, TextEdit,
 };
 use rune_highlights::Lang;
 use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{self, DiffMode};
 
 use crate::app::{
-    AppState, BatchProgress, ConflictPrompt, NewFolderMeta, PathJumpMeta, QueuedTransfer,
+    ActiveDragState, AppState, BatchProgress, ConflictPrompt, DragSourceItem, DropTarget,
+    FileDragPayload, HoveredDropTarget, NewFolderMeta, PathJumpMeta, QueuedTransfer,
     QuickAccessItem, QuickAccessKind, RenameMeta,
 };
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
@@ -929,6 +930,51 @@ fn scene_bookmarks_popover(state: &mut AppState) {
     ]);
 }
 
+fn scene_drag_drop(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let _ = state.left.select_index(3);
+    let _ = state.left.select_range_to(5);
+    let dragged_entries = state.left.action_targets();
+    let items: Vec<DragSourceItem> = dragged_entries
+        .iter()
+        .map(|entry| DragSourceItem {
+            path: entry.path.clone(),
+            name: entry.name.clone(),
+            kind: entry.kind,
+        })
+        .collect();
+    let source_paths: HashSet<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+    let target_dir = state
+        .right
+        .entries
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| entry.kind == EntryKind::Directory)
+        .map(|(index, entry)| (index, entry.path.clone()));
+    let hovered_target = target_dir.map(|(index, path)| HoveredDropTarget {
+        target: DropTarget::DirectoryRow {
+            side: PaneSide::Right,
+            index,
+            path: path.clone(),
+        },
+        dst_dir: path,
+        dst_dev_id: Some(1),
+    });
+    state.active_mods = Mods::ALT;
+    state.active_drag = Some(ActiveDragState {
+        payload: FileDragPayload {
+            source_side: PaneSide::Left,
+            source_dir: state.left.cwd.clone(),
+            source_dev_id: Some(1),
+            items,
+        },
+        source_paths,
+        hovered_target,
+    });
+    state.left.bump_revision();
+    state.right.bump_revision();
+}
+
 fn is_headless_cli_run() -> bool {
     std::env::args().skip(1).any(|arg| {
         matches!(
@@ -1001,6 +1047,7 @@ fn main() {
             ("conflict-batch", scene_conflict_batch),
             ("quick-filter", scene_quick_filter),
             ("bookmarks-popover", scene_bookmarks_popover),
+            ("drag-drop", scene_drag_drop),
         ],
         ..AppSpec::new("zeropane", initial_window_size, fallback_state, ui::view)
     };
@@ -1021,6 +1068,7 @@ fn main() {
 
     let app = app
         .on_key_capture(AppState::on_key_capture)
+        .on_modifiers(AppState::update_modifiers)
         .on_window_geometry(|state, geometry, _| state.record_window_geometry(geometry))
         .on_reopen(AppState::handle_window_reopen)
         .on_close(|state, _| {

@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -141,6 +142,8 @@ pub struct DirEntry {
     pub modified_at: Option<SystemTime>,
     /// Pre-formatted modification timestamp label (e.g., `2m ago`, `2026-12-13`).
     pub modified_label: String,
+    /// Cached POSIX device ID (`st_dev`) captured off the UI thread for zero-I/O volume checks.
+    pub dev_id: Option<u64>,
 }
 
 impl DirEntry {
@@ -155,6 +158,7 @@ impl DirEntry {
             size_label: String::new(),
             modified_at: None,
             modified_label: String::new(),
+            dev_id: None,
         }
     }
 
@@ -180,6 +184,7 @@ impl DirEntry {
             size_label,
             modified_at: None,
             modified_label,
+            dev_id: None,
         }
     }
 
@@ -189,6 +194,21 @@ impl DirEntry {
         self.modified_at = modified_at;
         self
     }
+
+    /// Attaches a cached filesystem device ID (`st_dev`) for volume comparisons.
+    #[must_use]
+    pub const fn with_dev_id(mut self, dev_id: Option<u64>) -> Self {
+        self.dev_id = dev_id;
+        self
+    }
+}
+
+/// Directory listing result bundled with cached volume device IDs for `dir` and its parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirListing {
+    pub entries: Vec<DirEntry>,
+    pub dev_id: Option<u64>,
+    pub parent_dev_id: Option<u64>,
 }
 
 /// Returns `true` for Unix dotfiles (names starting with `.`), excluding the synthetic `..` row.
@@ -396,17 +416,18 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     }
 }
 
-/// Reads and sorts entries for `dir` off the UI thread.
+/// Reads and sorts entries for `dir` along with cached directory/parent device IDs off the UI thread.
 ///
 /// Includes a leading `..` row whenever `dir` has a parent directory. Broken symlinks and
 /// entries whose metadata cannot be followed fall back gracefully instead of failing the whole
 /// listing.
-pub fn read_directory_entries(dir: &Path, now: SystemTime) -> Result<Vec<DirEntry>, String> {
+pub fn read_directory_listing(dir: &Path, now: SystemTime) -> Result<DirListing, String> {
     let read_dir = fs::read_dir(dir).map_err(|err| format_io_error(dir, &err))?;
+    let (dev_id, parent_dev_id) = read_dir_dev_ids(dir);
 
     let mut entries: Vec<DirEntry> = Vec::new();
     if let Some(parent) = dir.parent() {
-        entries.push(DirEntry::parent_row(parent.to_path_buf()));
+        entries.push(DirEntry::parent_row(parent.to_path_buf()).with_dev_id(parent_dev_id));
     }
 
     for item in read_dir {
@@ -430,13 +451,35 @@ pub fn read_directory_entries(dir: &Path, now: SystemTime) -> Result<Vec<DirEntr
         };
         let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
         let modified_label = format_modified(modified, now);
+        let entry_dev_id = metadata.as_ref().map(MetadataExt::dev);
         let entry = DirEntry::from_parts(name, path, kind, size_bytes, modified_label)
-            .with_modified_at(modified);
+            .with_modified_at(modified)
+            .with_dev_id(entry_dev_id);
         entries.push(entry);
     }
 
     sort_entries(&mut entries, SortSpec::default());
-    Ok(entries)
+    Ok(DirListing {
+        entries,
+        dev_id,
+        parent_dev_id,
+    })
+}
+
+/// Reads the POSIX device IDs (`st_dev`) for `dir` and its parent directory off the UI thread.
+#[must_use]
+pub fn read_dir_dev_ids(dir: &Path) -> (Option<u64>, Option<u64>) {
+    let dev_id = fs::metadata(dir).ok().map(|meta| meta.dev());
+    let parent_dev_id = dir
+        .parent()
+        .and_then(|parent| fs::metadata(parent).ok().map(|meta| meta.dev()));
+    (dev_id, parent_dev_id)
+}
+
+/// Reads and sorts entries for `dir` off the UI thread.
+#[cfg(test)]
+pub fn read_directory_entries(dir: &Path, now: SystemTime) -> Result<Vec<DirEntry>, String> {
+    read_directory_listing(dir, now).map(|listing| listing.entries)
 }
 
 /// Formats an entry's size using macOS Finder-style decimal SI units (`B`, `KB`, `MB`, `GB`, `TB`).
@@ -970,5 +1013,63 @@ mod tests {
             size_desc.toggled(SortColumn::Name),
             SortSpec::new(SortColumn::Name, SortDirection::Ascending)
         );
+    }
+
+    #[test]
+    fn read_directory_listing_populates_device_ids_for_dir_parent_and_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "zeropane-dev-id-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).expect("create temp dir");
+        fs::write(dir.join("note.txt"), b"hi").expect("write note");
+
+        let listing = read_directory_listing(&dir, SystemTime::now()).expect("read listing");
+        let expected_dev = fs::metadata(&dir).expect("dir meta").dev();
+        let expected_parent_dev = fs::metadata(dir.parent().expect("parent"))
+            .expect("parent meta")
+            .dev();
+
+        assert_eq!(listing.dev_id, Some(expected_dev));
+        assert_eq!(listing.parent_dev_id, Some(expected_parent_dev));
+
+        let parent_row = listing
+            .entries
+            .iter()
+            .find(|e| e.kind == EntryKind::Parent)
+            .expect("parent row");
+        assert_eq!(parent_row.dev_id, Some(expected_parent_dev));
+
+        let sub_row = listing
+            .entries
+            .iter()
+            .find(|e| e.name == "sub")
+            .expect("sub dir row");
+        assert_eq!(sub_row.dev_id, Some(expected_dev));
+
+        let file_row = listing
+            .entries
+            .iter()
+            .find(|e| e.name == "note.txt")
+            .expect("file row");
+        assert_eq!(file_row.dev_id, Some(expected_dev));
+
+        // Synthetic entries default to `None` unless explicitly tagged.
+        let synthetic = DirEntry::from_parts(
+            "virtual.txt".to_owned(),
+            PathBuf::from("/virtual/virtual.txt"),
+            EntryKind::File,
+            Some(10),
+            "just now".to_owned(),
+        );
+        assert_eq!(synthetic.dev_id, None);
+        assert_eq!(synthetic.with_dev_id(Some(42)).dev_id, Some(42));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

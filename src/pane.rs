@@ -82,6 +82,10 @@ pub enum PaneLoadState {
 #[derive(Clone, Debug)]
 pub struct PaneState {
     pub cwd: PathBuf,
+    /// Cached POSIX device ID (`st_dev`) of `cwd` captured off the UI thread during directory loads.
+    pub dev_id: Option<u64>,
+    /// Cached POSIX device ID (`st_dev`) of `cwd.parent()` captured off the UI thread during loads.
+    pub parent_dev_id: Option<u64>,
     pub entries: Vec<DirEntry>,
     /// Loaded entries currently excluded from `entries` by hidden-files toggle or quick filter
     /// (moved by value with zero entry cloning).
@@ -121,6 +125,8 @@ impl PaneState {
     pub fn new(cwd: PathBuf) -> Self {
         Self {
             cwd,
+            dev_id: None,
+            parent_dev_id: None,
             entries: Vec::new(),
             stashed_entries: Vec::new(),
             filter_query: String::new(),
@@ -151,6 +157,8 @@ impl PaneState {
         };
         Self {
             cwd,
+            dev_id: None,
+            parent_dev_id: None,
             entries,
             stashed_entries: Vec::new(),
             filter_query: String::new(),
@@ -262,6 +270,8 @@ impl PaneState {
     ) -> u64 {
         self.load_gen = self.load_gen.wrapping_add(1).max(1);
         self.cwd = target_dir;
+        self.dev_id = None;
+        self.parent_dev_id = None;
         self.stashed_entries.clear();
         self.filter_query.clear();
         self.filter_open = false;
@@ -285,14 +295,15 @@ impl PaneState {
         self.load_gen
     }
 
-    /// Applies an asynchronous directory load result if `generation` matches the latest request,
-    /// partitioning hidden dotfiles and active quick-filter exclusions and sorting by this pane's `sort`.
+    /// Applies an asynchronous directory listing result if `generation` matches the latest request,
+    /// updating cached device IDs, partitioning hidden dotfiles and active quick-filter exclusions,
+    /// and sorting by this pane's `sort`.
     ///
     /// Returns `true` when the state changed (stale results are ignored and return `false`).
-    pub fn apply_load_result(
+    pub fn apply_listing_result(
         &mut self,
         generation: u64,
-        result: Result<Vec<DirEntry>, String>,
+        result: Result<fs::DirListing, String>,
         show_hidden: bool,
     ) -> bool {
         if generation != self.load_gen {
@@ -300,7 +311,10 @@ impl PaneState {
         }
         let fallback_index = self.pending_fallback_index.take();
         match result {
-            Ok(raw_entries) => {
+            Ok(listing) => {
+                self.dev_id = listing.dev_id;
+                self.parent_dev_id = listing.parent_dev_id;
+                let raw_entries = listing.entries;
                 self.stashed_entries.clear();
                 let filter_lower = self.filter_query.to_lowercase();
                 let mut visible = if show_hidden && filter_lower.is_empty() {
@@ -351,6 +365,8 @@ impl PaneState {
                 self.load_state = PaneLoadState::Ready;
             }
             Err(message) => {
+                self.dev_id = None;
+                self.parent_dev_id = None;
                 self.pending_select_name = None;
                 self.entries.clear();
                 self.stashed_entries.clear();
@@ -363,6 +379,24 @@ impl PaneState {
         }
         self.bump_revision();
         true
+    }
+
+    /// Applies an asynchronous directory load result if `generation` matches the latest request,
+    /// partitioning hidden dotfiles and active quick-filter exclusions and sorting by this pane's `sort`.
+    ///
+    /// Returns `true` when the state changed (stale results are ignored and return `false`).
+    pub fn apply_load_result(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<DirEntry>, String>,
+        show_hidden: bool,
+    ) -> bool {
+        let mapped = result.map(|entries| fs::DirListing {
+            entries,
+            dev_id: None,
+            parent_dev_id: None,
+        });
+        self.apply_listing_result(generation, mapped, show_hidden)
     }
 
     /// Shows or hides dotfiles in memory without disk I/O or entry cloning, composing with any
@@ -916,7 +950,7 @@ impl PaneState {
         }
     }
 
-    fn bump_revision(&mut self) {
+    pub fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
 }
@@ -1628,5 +1662,35 @@ mod tests {
         let _ = pane.begin_navigation(PathBuf::from("/next"), None);
         assert!(!pane.has_active_filter());
         assert!(!pane.filter_open);
+    }
+
+    #[test]
+    fn apply_listing_result_updates_and_clears_cached_device_ids() {
+        let mut pane = PaneState::new(PathBuf::from("/Volumes/External/sub"));
+        assert_eq!(pane.dev_id, None);
+        assert_eq!(pane.parent_dev_id, None);
+
+        let gen1 = pane.begin_navigation(PathBuf::from("/Volumes/External/sub"), None);
+        let listing = fs::DirListing {
+            entries: vec![
+                DirEntry::parent_row(PathBuf::from("/Volumes/External")).with_dev_id(Some(20)),
+            ],
+            dev_id: Some(20),
+            parent_dev_id: Some(10),
+        };
+        assert!(pane.apply_listing_result(gen1, Ok(listing), true));
+        assert_eq!(pane.dev_id, Some(20));
+        assert_eq!(pane.parent_dev_id, Some(10));
+
+        // Stale generation is ignored without overwriting cached IDs.
+        assert!(!pane.apply_listing_result(gen1 - 1, Err("stale".to_owned()), true));
+        assert_eq!(pane.dev_id, Some(20));
+        assert_eq!(pane.parent_dev_id, Some(10));
+
+        // Refresh error clears cached IDs cleanly.
+        let gen2 = pane.begin_refresh(None, 0);
+        assert!(pane.apply_listing_result(gen2, Err("denied".to_owned()), true));
+        assert_eq!(pane.dev_id, None);
+        assert_eq!(pane.parent_dev_id, None);
     }
 }

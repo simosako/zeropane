@@ -1,14 +1,15 @@
 //! Application state, dual-pane coordination, Quick Look preview pipeline, file operations,
 //! keyboard routing, and off-thread directory loading.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
-    AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, Player,
-    PlayerState, PointerPress, PopupItem, PopupMenu, Shortcut, TextEdit, Tx, Waker, WindowGeometry,
+    AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, Mods,
+    PayloadDragOutcome, PayloadHoverPhase, Player, PlayerState, PointerPress, PopupItem, PopupMenu,
+    Shortcut, TextEdit, Tx, Waker, WindowGeometry,
 };
 use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{DiffMode, DiffState};
@@ -327,6 +328,123 @@ pub struct BookmarksPopoverState {
     pub quick_access: Vec<QuickAccessItem>,
 }
 
+/// Lightweight metadata for a single dragged filesystem entry inside an in-app drag payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DragSourceItem {
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: EntryKind,
+}
+
+/// Typed in-app drag payload carried via Rune's `DragPayload`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileDragPayload {
+    pub source_side: PaneSide,
+    pub source_dir: PathBuf,
+    pub source_dev_id: Option<u64>,
+    pub items: Vec<DragSourceItem>,
+}
+
+/// Identifies the specific UI drop target currently hovered by an active drag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropTarget {
+    Pane(PaneSide),
+    DirectoryRow {
+        side: PaneSide,
+        index: usize,
+        path: PathBuf,
+    },
+    ParentRow {
+        side: PaneSide,
+        path: PathBuf,
+    },
+}
+
+impl DropTarget {
+    /// Returns the pane side owning this drop target.
+    #[must_use]
+    pub const fn side(&self) -> PaneSide {
+        match self {
+            Self::Pane(side) | Self::DirectoryRow { side, .. } | Self::ParentRow { side, .. } => {
+                *side
+            }
+        }
+    }
+}
+
+/// Resolved destination metadata for the currently hovered drop target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoveredDropTarget {
+    pub target: DropTarget,
+    pub dst_dir: PathBuf,
+    pub dst_dev_id: Option<u64>,
+}
+
+/// Live UI state for an active in-app file drag session.
+#[derive(Clone, Debug)]
+pub struct ActiveDragState {
+    pub payload: FileDragPayload,
+    /// O(1) lookup set for dimming dragged source rows in the source pane.
+    pub source_paths: HashSet<PathBuf>,
+    pub hovered_target: Option<HoveredDropTarget>,
+}
+
+/// Pure lexical guard validating whether `sources` may be dropped into `dst_dir`.
+///
+/// Rejects empty source slices, same-directory drops (for both Move and Copy), self-drops,
+/// and drops into any descendant of a dragged directory without performing UI-thread disk I/O.
+#[must_use]
+pub fn is_valid_drop_destination(sources: &[PathBuf], dst_dir: &Path) -> bool {
+    if sources.is_empty() {
+        return false;
+    }
+    sources
+        .iter()
+        .all(|src| is_valid_drop_source_path(src, dst_dir))
+}
+
+fn is_valid_drop_items(items: &[DragSourceItem], dst_dir: &Path) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    items
+        .iter()
+        .all(|item| is_valid_drop_source_path(&item.path, dst_dir))
+}
+
+fn is_valid_drop_source_path(src: &Path, dst_dir: &Path) -> bool {
+    if src.parent() == Some(dst_dir) {
+        return false;
+    }
+    if dst_dir == src || dst_dir.starts_with(src) {
+        return false;
+    }
+    true
+}
+
+/// Resolves whether a drag-and-drop transfer performs a Move or Copy under macOS Finder rules:
+/// - `⌥ Option` held → Copy (takes precedence over `⌘ Command` for safety).
+/// - `⌘ Command` held → Move.
+/// - Cross-volume (`source_dev_id != dst_dev_id` when both are known) → Copy.
+/// - Same-volume (or unknown synthetic device IDs) → Move.
+#[must_use]
+pub const fn resolve_drag_transfer_kind(
+    source_dev_id: Option<u64>,
+    dst_dev_id: Option<u64>,
+    mods: Mods,
+) -> TransferKind {
+    if mods.alt {
+        return TransferKind::Copy;
+    }
+    if mods.cmd {
+        return TransferKind::Move;
+    }
+    match (source_dev_id, dst_dev_id) {
+        (Some(src), Some(dst)) if src != dst => TransferKind::Copy,
+        _ => TransferKind::Move,
+    }
+}
+
 /// Root state for the zeropane window.
 pub struct AppState {
     pub left: PaneState,
@@ -354,6 +472,10 @@ pub struct AppState {
     pub active_op: Option<ActiveOp>,
     /// Pending destination name conflict awaiting user resolution (if any).
     pub pending_conflict: Option<ConflictPrompt>,
+    /// Active in-app file drag-and-drop session state (if any).
+    pub active_drag: Option<ActiveDragState>,
+    /// Latest modifier key state tracked via `App::on_modifiers` and drag pointer actions.
+    pub active_mods: Mods,
     /// Active inline pane-header direct path editor metadata (when open via click, `⇧⌘G`, or `⌘L`).
     pub path_jump: Option<PathJumpMeta>,
     /// Owned single-line text editor state bound to `path_jump` so `on_edit` never panics.
@@ -451,6 +573,8 @@ impl AppState {
             preview: None,
             active_op: None,
             pending_conflict: None,
+            active_drag: None,
+            active_mods: Mods::default(),
             path_jump: None,
             path_jump_edit: TextEdit::default(),
             rename: None,
@@ -500,6 +624,8 @@ impl AppState {
             preview: None,
             active_op: None,
             pending_conflict: None,
+            active_drag: None,
+            active_mods: Mods::default(),
             path_jump: None,
             path_jump_edit: TextEdit::default(),
             rename: None,
@@ -1654,9 +1780,9 @@ impl AppState {
             PaneSide::Right => "zeropane read right dir",
         };
         let _ = rune::task::spawn(task_name, move || {
-            let result = read_directory_entries_safe(&target_dir);
+            let result = read_directory_listing_safe(&target_dir);
             handle.update_if(move |state, tx| {
-                let changed = state.apply_load_result(side, generation, result);
+                let changed = state.apply_listing_result(side, generation, result);
                 if changed {
                     tx.scroll_to_instant(side.scroll_key(), 0.0, 0.0);
                     if let Some(target_y) = state.pane(side).target_scroll_for_selection() {
@@ -1708,7 +1834,20 @@ impl AppState {
         true
     }
 
+    /// Applies an asynchronous directory listing result for `side` if `generation` is still current.
+    pub fn apply_listing_result(
+        &mut self,
+        side: PaneSide,
+        generation: u64,
+        result: Result<fs::DirListing, String>,
+    ) -> bool {
+        let show_hidden = self.show_hidden;
+        self.pane_mut(side)
+            .apply_listing_result(generation, result, show_hidden)
+    }
+
     /// Applies an asynchronous directory load result for `side` if `generation` is still current.
+    #[allow(dead_code)]
     pub fn apply_load_result(
         &mut self,
         side: PaneSide,
@@ -1859,7 +1998,7 @@ impl AppState {
         let Some(handle) = self.app_handle.clone() else {
             // In headless unit tests without a live AppHandle, apply synchronously if target exists.
             if target_dir.is_dir() {
-                let result = fs::read_directory_entries(&target_dir, SystemTime::now());
+                let result = fs::read_directory_listing(&target_dir, SystemTime::now());
                 self.finish_pane_refresh_with_options(
                     side,
                     generation,
@@ -1876,7 +2015,7 @@ impl AppState {
             PaneSide::Right => "zeropane refresh right dir",
         };
         let _ = rune::task::spawn(task_name, move || {
-            let result = read_directory_entries_safe(&target_dir);
+            let result = read_directory_listing_safe(&target_dir);
             handle.update_if(move |state, tx| {
                 state.finish_pane_refresh_with_options(
                     side,
@@ -1898,18 +2037,23 @@ impl AppState {
         result: Result<Vec<DirEntry>, String>,
         tx: &mut Tx,
     ) -> bool {
-        self.finish_pane_refresh_with_options(side, generation, result, false, tx)
+        let mapped = result.map(|entries| fs::DirListing {
+            entries,
+            dev_id: None,
+            parent_dev_id: None,
+        });
+        self.finish_pane_refresh_with_options(side, generation, mapped, false, tx)
     }
 
     fn finish_pane_refresh_with_options(
         &mut self,
         side: PaneSide,
         generation: u64,
-        result: Result<Vec<DirEntry>, String>,
+        result: Result<fs::DirListing, String>,
         force_preview_refresh: bool,
         tx: &mut Tx,
     ) -> bool {
-        let changed = self.apply_load_result(side, generation, result);
+        let changed = self.apply_listing_result(side, generation, result);
         if changed {
             let scroll_y = self.pane(side).current_scroll_y();
             tx.scroll_to_instant(side.scroll_key(), 0.0, scroll_y);
@@ -3180,6 +3324,282 @@ impl AppState {
         }
     }
 
+    /// Returns `true` when no transfer, conflict banner, popover, or inline editor blocks starting a drag.
+    #[must_use]
+    pub fn can_start_file_drag(&self) -> bool {
+        self.active_op.is_none()
+            && self.pending_conflict.is_none()
+            && self.rename.is_none()
+            && self.new_folder.is_none()
+            && self.path_jump.is_none()
+            && self.bookmarks_popover.is_none()
+    }
+
+    /// Builds an in-app [`FileDragPayload`] for row `index` in `side` following macOS Finder rules.
+    ///
+    /// Returns `None` for the synthetic `..` parent row, unready panes, or while another mutating
+    /// workflow/editor/popover is active.
+    #[must_use]
+    pub fn build_row_drag_payload(&self, side: PaneSide, index: usize) -> Option<FileDragPayload> {
+        if !self.can_start_file_drag() {
+            return None;
+        }
+        let pane = self.pane(side);
+        if pane.load_state != PaneLoadState::Ready {
+            return None;
+        }
+        let entry = pane.entries.get(index)?;
+        if entry.kind == EntryKind::Parent {
+            return None;
+        }
+
+        let (items, source_dev_id) = if pane.is_multi_selected(index) {
+            let targets = pane.action_targets();
+            if targets.len() >= 2 {
+                let dev_id = targets.first().and_then(|e| e.dev_id).or(pane.dev_id);
+                let items = targets
+                    .into_iter()
+                    .map(|e| DragSourceItem {
+                        path: e.path,
+                        name: e.name,
+                        kind: e.kind,
+                    })
+                    .collect();
+                (items, dev_id)
+            } else {
+                (
+                    vec![DragSourceItem {
+                        path: entry.path.clone(),
+                        name: entry.name.clone(),
+                        kind: entry.kind,
+                    }],
+                    entry.dev_id.or(pane.dev_id),
+                )
+            }
+        } else {
+            (
+                vec![DragSourceItem {
+                    path: entry.path.clone(),
+                    name: entry.name.clone(),
+                    kind: entry.kind,
+                }],
+                entry.dev_id.or(pane.dev_id),
+            )
+        };
+
+        Some(FileDragPayload {
+            source_side: side,
+            source_dir: pane.cwd.clone(),
+            source_dev_id,
+            items,
+        })
+    }
+
+    /// Starts an active in-app file drag, applying Finder selection semantics and dimming source rows.
+    pub fn begin_file_drag(
+        &mut self,
+        side: PaneSide,
+        index: usize,
+        payload: &FileDragPayload,
+        tx: &mut Tx,
+    ) {
+        self.clear_type_ahead();
+        self.last_click = None;
+        self.status_notice = None;
+        tx.blur();
+        self.set_active_pane(side);
+
+        let keep_multi =
+            self.pane(side).is_multi_selected(index) && self.pane(side).action_targets().len() >= 2;
+        if !keep_multi {
+            let changed = self.pane_mut(side).select_index(index);
+            if changed && self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+
+        let source_paths = payload.items.iter().map(|i| i.path.clone()).collect();
+        self.active_mods = tx.mods();
+        self.active_drag = Some(ActiveDragState {
+            payload: payload.clone(),
+            source_paths,
+            hovered_target: None,
+        });
+        self.pane_mut(side).bump_revision();
+    }
+
+    /// Returns `true` if `target` can accept `payload` without self/descendant/same-dir violations.
+    #[must_use]
+    pub fn accepts_file_drop_target(&self, payload: &FileDragPayload, target: &DropTarget) -> bool {
+        if self.active_op.is_some() || self.pending_conflict.is_some() {
+            return false;
+        }
+        let target_side = target.side();
+        if self.preview_for(target_side).is_some() {
+            return false;
+        }
+        let pane = self.pane(target_side);
+        if pane.load_state != PaneLoadState::Ready {
+            return false;
+        }
+        match target {
+            DropTarget::Pane(side) => {
+                *side != payload.source_side && is_valid_drop_items(&payload.items, &pane.cwd)
+            }
+            DropTarget::DirectoryRow { path, .. } | DropTarget::ParentRow { path, .. } => {
+                is_valid_drop_items(&payload.items, path)
+            }
+        }
+    }
+
+    /// Updates hovered drop target state and bumps virtual row revisions only on target changes.
+    pub fn update_drag_hover(
+        &mut self,
+        target: DropTarget,
+        dst_dir: PathBuf,
+        dst_dev_id: Option<u64>,
+        phase: PayloadHoverPhase,
+        tx: &mut Tx,
+    ) {
+        self.active_mods = tx.mods();
+        match phase {
+            PayloadHoverPhase::Leave => {
+                let clear_side = self.active_drag.as_mut().and_then(|drag| {
+                    let matches = drag
+                        .hovered_target
+                        .as_ref()
+                        .is_some_and(|hovered| hovered.target == target);
+                    if matches {
+                        drag.hovered_target = None;
+                        Some(target.side())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(side) = clear_side {
+                    self.pane_mut(side).bump_revision();
+                }
+            }
+            PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                let next_hover = HoveredDropTarget {
+                    target: target.clone(),
+                    dst_dir,
+                    dst_dev_id,
+                };
+                let changed_sides = self.active_drag.as_mut().and_then(|drag| {
+                    if drag.hovered_target.as_ref() == Some(&next_hover) {
+                        return None;
+                    }
+                    let prev_side = drag.hovered_target.as_ref().map(|h| h.target.side());
+                    drag.hovered_target = Some(next_hover);
+                    Some((prev_side, target.side()))
+                });
+                if let Some((prev_side, new_side)) = changed_sides {
+                    self.pane_mut(new_side).bump_revision();
+                    if let Some(prev) = prev_side
+                        && prev != new_side
+                    {
+                        self.pane_mut(prev).bump_revision();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clears active drag dimming and hover highlights cleanly on drop, Escape, or cancel.
+    pub fn end_file_drag(&mut self, _outcome: PayloadDragOutcome) {
+        let Some(drag) = self.active_drag.take() else {
+            return;
+        };
+        let source_side = drag.payload.source_side;
+        self.pane_mut(source_side).bump_revision();
+        if let Some(hovered) = drag.hovered_target {
+            let hover_side = hovered.target.side();
+            if hover_side != source_side {
+                self.pane_mut(hover_side).bump_revision();
+            }
+        }
+    }
+
+    /// Records live modifier key changes from `App::on_modifiers` for mid-drag Copy/Move switching.
+    pub fn update_modifiers(&mut self, mods: Mods, _tx: &mut Tx) {
+        if self.active_mods != mods {
+            self.active_mods = mods;
+        }
+    }
+
+    /// Returns the currently resolved Move/Copy operation for an active in-app drag (if any).
+    #[must_use]
+    pub fn resolved_active_drag_kind(&self) -> Option<TransferKind> {
+        let drag = self.active_drag.as_ref()?;
+        let dst_dev_id = drag.hovered_target.as_ref().and_then(|h| h.dst_dev_id);
+        Some(resolve_drag_transfer_kind(
+            drag.payload.source_dev_id,
+            dst_dev_id,
+            self.active_mods,
+        ))
+    }
+
+    /// Returns `true` if `path` in `side` is currently dimmed as part of an active in-app drag.
+    #[must_use]
+    pub fn is_path_dragged(&self, side: PaneSide, path: &Path) -> bool {
+        self.active_drag.as_ref().is_some_and(|drag| {
+            drag.payload.source_side == side && drag.source_paths.contains(path)
+        })
+    }
+
+    /// Handles an accepted in-app file drop, resolving Finder Move/Copy semantics and enqueuing
+    /// the transfer onto the off-thread queue.
+    pub fn handle_file_drop(
+        &mut self,
+        payload: &FileDragPayload,
+        target: DropTarget,
+        dst_dir: PathBuf,
+        dst_dev_id: Option<u64>,
+        tx: &mut Tx,
+    ) {
+        let mods = tx.mods();
+        self.active_mods = mods;
+        if !self.accepts_file_drop_target(payload, &target) {
+            self.end_file_drag(PayloadDragOutcome::Cancelled);
+            return;
+        }
+        let kind = resolve_drag_transfer_kind(payload.source_dev_id, dst_dev_id, mods);
+        let sources: Vec<PathBuf> = payload.items.iter().map(|i| i.path.clone()).collect();
+        let source_side = payload.source_side;
+        self.end_file_drag(PayloadDragOutcome::Dropped);
+        self.enqueue_dropped_transfer(sources, dst_dir, kind, Some(source_side), tx);
+    }
+
+    /// Shared drop-transfer entrypoint reusable by both in-app drops and future external OS drops.
+    pub fn enqueue_dropped_transfer(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dst_dir: PathBuf,
+        kind: TransferKind,
+        source_pane: Option<PaneSide>,
+        tx: &mut Tx,
+    ) -> bool {
+        if !self.ensure_not_busy() {
+            return false;
+        }
+        if !is_valid_drop_destination(&sources, &dst_dir) {
+            return false;
+        }
+        let mut queue = VecDeque::with_capacity(sources.len());
+        for src in sources {
+            queue.push_back(QueuedTransfer {
+                kind,
+                item: TransferItem {
+                    src,
+                    dst_dir: dst_dir.clone(),
+                },
+            });
+        }
+        self.start_transfer_queue(queue, source_pane, tx);
+        true
+    }
+
     fn refresh_panes_after_removal(&mut self, removed_path: &Path, tx: &mut Tx) {
         let removed_parent = removed_path.parent();
         for side in [PaneSide::Left, PaneSide::Right] {
@@ -4141,8 +4561,8 @@ impl AppState {
     }
 }
 
-fn read_directory_entries_safe(dir: &Path) -> Result<Vec<DirEntry>, String> {
-    match std::panic::catch_unwind(|| fs::read_directory_entries(dir, SystemTime::now())) {
+fn read_directory_listing_safe(dir: &Path) -> Result<fs::DirListing, String> {
+    match std::panic::catch_unwind(|| fs::read_directory_listing(dir, SystemTime::now())) {
         Ok(result) => result,
         Err(_) => Err(format!("Unexpected error reading {}", dir.display())),
     }
@@ -4935,18 +5355,21 @@ mod tests {
     }
 
     fn real_dir_state(left_dir: &Path, right_dir: &Path) -> AppState {
-        let left_entries =
-            fs::read_directory_entries(left_dir, SystemTime::now()).expect("read left");
-        let right_entries =
-            fs::read_directory_entries(right_dir, SystemTime::now()).expect("read right");
-        let left_sel = usize::from(left_entries.len() > 1);
-        let right_sel = usize::from(right_entries.len() > 1);
-        AppState::with_panes(
-            PaneState::with_entries(left_dir.to_path_buf(), left_entries, left_sel),
-            PaneState::with_entries(right_dir.to_path_buf(), right_entries, right_sel),
-            PaneSide::Left,
-            None,
-        )
+        let left_listing =
+            fs::read_directory_listing(left_dir, SystemTime::now()).expect("read left");
+        let right_listing =
+            fs::read_directory_listing(right_dir, SystemTime::now()).expect("read right");
+        let left_sel = usize::from(left_listing.entries.len() > 1);
+        let right_sel = usize::from(right_listing.entries.len() > 1);
+        let mut left_pane =
+            PaneState::with_entries(left_dir.to_path_buf(), left_listing.entries, left_sel);
+        left_pane.dev_id = left_listing.dev_id;
+        left_pane.parent_dev_id = left_listing.parent_dev_id;
+        let mut right_pane =
+            PaneState::with_entries(right_dir.to_path_buf(), right_listing.entries, right_sel);
+        right_pane.dev_id = right_listing.dev_id;
+        right_pane.parent_dev_id = right_listing.parent_dev_id;
+        AppState::with_panes(left_pane, right_pane, PaneSide::Left, None)
     }
 
     #[test]
@@ -7993,6 +8416,304 @@ mod tests {
             !cloned_player.is_playing(),
             "closing Quick Look must immediately pause the active Player"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drag_transfer_kind_and_destination_validation_follow_finder_rules() {
+        let none = Mods::default();
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let alt_cmd = Mods {
+            alt: true,
+            cmd: true,
+            ..Mods::default()
+        };
+
+        // Finder volume defaults: same volume -> Move, cross volume -> Copy, unknown -> Move.
+        assert_eq!(
+            resolve_drag_transfer_kind(Some(1), Some(1), none),
+            TransferKind::Move
+        );
+        assert_eq!(
+            resolve_drag_transfer_kind(Some(1), Some(2), none),
+            TransferKind::Copy
+        );
+        assert_eq!(
+            resolve_drag_transfer_kind(None, Some(2), none),
+            TransferKind::Move
+        );
+        assert_eq!(
+            resolve_drag_transfer_kind(Some(1), None, none),
+            TransferKind::Move
+        );
+
+        // Option forces Copy everywhere, including when combined with Command for safety.
+        assert_eq!(
+            resolve_drag_transfer_kind(Some(1), Some(1), alt),
+            TransferKind::Copy
+        );
+        assert_eq!(
+            resolve_drag_transfer_kind(Some(1), Some(2), alt),
+            TransferKind::Copy
+        );
+        assert_eq!(
+            resolve_drag_transfer_kind(Some(1), Some(1), alt_cmd),
+            TransferKind::Copy
+        );
+        assert_eq!(
+            resolve_drag_transfer_kind(Some(1), Some(2), alt_cmd),
+            TransferKind::Copy
+        );
+
+        // Command alone forces Move even across volumes.
+        assert_eq!(
+            resolve_drag_transfer_kind(Some(1), Some(2), cmd),
+            TransferKind::Move
+        );
+        assert_eq!(
+            resolve_drag_transfer_kind(Some(1), Some(1), cmd),
+            TransferKind::Move
+        );
+
+        // Destination validation guards.
+        assert!(!is_valid_drop_destination(&[], Path::new("/dst")));
+        assert!(is_valid_drop_destination(
+            &[PathBuf::from("/left/a.txt")],
+            Path::new("/right")
+        ));
+        assert!(is_valid_drop_destination(
+            &[PathBuf::from("/left/a.txt")],
+            Path::new("/left/sub")
+        ));
+        assert!(is_valid_drop_destination(
+            &[PathBuf::from("/left/sub/a.txt")],
+            Path::new("/left")
+        ));
+
+        // Same-directory drop is always rejected.
+        assert!(!is_valid_drop_destination(
+            &[PathBuf::from("/left/a.txt")],
+            Path::new("/left")
+        ));
+
+        // Self-drop and descendant-drop are rejected; sibling with shared name prefix is allowed.
+        assert!(!is_valid_drop_destination(
+            &[PathBuf::from("/left/dir")],
+            Path::new("/left/dir")
+        ));
+        assert!(!is_valid_drop_destination(
+            &[PathBuf::from("/left/dir")],
+            Path::new("/left/dir/nested")
+        ));
+        assert!(is_valid_drop_destination(
+            &[PathBuf::from("/left/dir")],
+            Path::new("/left/dir2")
+        ));
+
+        // Batch containing any invalid member rejects the destination.
+        assert!(!is_valid_drop_destination(
+            &[PathBuf::from("/left/a.txt"), PathBuf::from("/left/dir")],
+            Path::new("/left/dir/sub")
+        ));
+    }
+
+    #[test]
+    fn drag_lifecycle_selection_guards_single_batch_drop_and_conflict_handoff() {
+        let (root, left, right) = temp_workspace("drag-lifecycle");
+        let left_sub = left.join("sub");
+        std::fs::create_dir(&left_sub).expect("create left sub");
+        std::fs::write(left.join("alpha.txt"), b"alpha").expect("write alpha");
+        std::fs::write(left.join("beta.txt"), b"beta").expect("write beta");
+        std::fs::write(left.join("gamma.txt"), b"gamma").expect("write gamma");
+        std::fs::write(right.join("other.txt"), b"other").expect("write other");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+
+        // 1. Parent row `..` (index 0) cannot start a drag.
+        assert!(rt.state.build_row_drag_payload(PaneSide::Left, 0).is_none());
+
+        // 2. Dragging an unselected row from the inactive Right pane builds a single-item payload
+        //    and activates Right pane on begin_file_drag.
+        let right_idx = rt
+            .state
+            .right
+            .entries
+            .iter()
+            .position(|e| e.name == "other.txt")
+            .expect("other.txt index");
+        let right_payload = rt
+            .state
+            .build_row_drag_payload(PaneSide::Right, right_idx)
+            .expect("right payload");
+        assert_eq!(right_payload.items.len(), 1);
+        assert_eq!(right_payload.items[0].name, "other.txt");
+        let rev_before = rt.state.right.revision;
+        rt.update(|s, tx| {
+            s.begin_file_drag(PaneSide::Right, right_idx, &right_payload, tx);
+        });
+        assert_eq!(rt.state.active, PaneSide::Right);
+        assert!(
+            rt.state
+                .is_path_dragged(PaneSide::Right, &right.join("other.txt"))
+        );
+        assert!(rt.state.right.revision > rev_before);
+
+        // Cancel clears active_drag and bumps revision.
+        let rev_during = rt.state.right.revision;
+        rt.state.end_file_drag(PayloadDragOutcome::Escaped);
+        assert!(rt.state.active_drag.is_none());
+        assert!(
+            !rt.state
+                .is_path_dragged(PaneSide::Right, &right.join("other.txt"))
+        );
+        assert!(rt.state.right.revision > rev_during);
+
+        // 3. Multi-selection drag: select alpha.txt + beta.txt in Left pane.
+        rt.state.set_active_pane(PaneSide::Left);
+        let alpha_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "alpha.txt")
+            .expect("alpha idx");
+        let beta_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "beta.txt")
+            .expect("beta idx");
+        let gamma_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "gamma.txt")
+            .expect("gamma idx");
+
+        rt.update(|s, tx| {
+            s.click_row(PaneSide::Left, alpha_idx, Instant::now(), tx);
+            s.cmd_click_row(PaneSide::Left, beta_idx, tx);
+        });
+        assert_eq!(rt.state.left.action_targets().len(), 2);
+
+        // Dragging beta (part of multi-selection) carries BOTH alpha and beta in display order.
+        let batch_payload = rt
+            .state
+            .build_row_drag_payload(PaneSide::Left, beta_idx)
+            .expect("batch payload");
+        let batch_names: Vec<&str> = batch_payload
+            .items
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect();
+        assert_eq!(batch_names, vec!["alpha.txt", "beta.txt"]);
+
+        // Dragging gamma (NOT in multi-selection) carries only gamma and collapses selection on begin.
+        let gamma_payload = rt
+            .state
+            .build_row_drag_payload(PaneSide::Left, gamma_idx)
+            .expect("gamma payload");
+        assert_eq!(gamma_payload.items.len(), 1);
+        assert_eq!(gamma_payload.items[0].name, "gamma.txt");
+        rt.update(|s, tx| {
+            s.begin_file_drag(PaneSide::Left, gamma_idx, &gamma_payload, tx);
+        });
+        assert!(!rt.state.left.has_multi_selection());
+        assert_eq!(rt.state.left.selected, gamma_idx);
+
+        // Drop gamma into same-pane subfolder `sub/` (same volume -> Move).
+        let sub_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "sub")
+            .expect("sub idx");
+        let sub_target = DropTarget::DirectoryRow {
+            side: PaneSide::Left,
+            index: sub_idx,
+            path: left_sub.clone(),
+        };
+        assert!(
+            rt.state
+                .accepts_file_drop_target(&gamma_payload, &sub_target)
+        );
+        // Same pane background is rejected even for valid files.
+        assert!(
+            !rt.state
+                .accepts_file_drop_target(&gamma_payload, &DropTarget::Pane(PaneSide::Left))
+        );
+        let left_dev = rt.state.left.dev_id;
+        rt.update(|s, tx| {
+            s.handle_file_drop(&gamma_payload, sub_target, left_sub.clone(), left_dev, tx);
+        });
+        assert!(rt.state.active_drag.is_none());
+        assert!(!left.join("gamma.txt").exists());
+        assert!(left_sub.join("gamma.txt").is_file());
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Moved \"gamma.txt\"")
+        );
+
+        // 4. Busy/popover/inline-editor guards block drag initiation.
+        rt.update(|s, tx| s.open_path_jump(tx));
+        assert!(
+            rt.state
+                .build_row_drag_payload(PaneSide::Left, alpha_idx)
+                .is_none()
+        );
+        rt.update(|s, tx| s.cancel_path_jump(tx));
+
+        rt.update(|s, tx| {
+            let _ = s.toggle_bookmarks_popover(tx);
+        });
+        assert!(
+            rt.state
+                .build_row_drag_payload(PaneSide::Left, alpha_idx)
+                .is_none()
+        );
+        rt.state.close_bookmarks_popover();
+
+        // 5. Batch drop with destination conflict triggers existing inline conflict banner.
+        std::fs::write(right.join("alpha.txt"), b"existing").expect("write conflict");
+        rt.update(|s, tx| {
+            let ok = s.enqueue_dropped_transfer(
+                vec![left.join("alpha.txt"), left.join("beta.txt")],
+                right.clone(),
+                TransferKind::Copy,
+                Some(PaneSide::Left),
+                tx,
+            );
+            assert!(ok);
+        });
+        assert!(rt.state.pending_conflict.is_some());
+        // While conflict banner is open, starting another drag is suppressed.
+        assert!(
+            rt.state
+                .build_row_drag_payload(PaneSide::Left, alpha_idx)
+                .is_none()
+        );
+
+        // Resolve conflict with Keep Both -> copies alpha (auto-renamed) and beta cleanly.
+        rt.update(|s, tx| {
+            s.resolve_conflict(ConflictResolution::KeepBoth, tx);
+        });
+        assert!(rt.state.pending_conflict.is_none());
+        assert!(right.join("alpha 2.txt").is_file());
+        assert!(right.join("beta.txt").is_file());
+        assert!(left.join("alpha.txt").is_file());
+        assert!(left.join("beta.txt").is_file());
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Copied 2 items"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

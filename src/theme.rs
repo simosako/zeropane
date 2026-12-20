@@ -47,6 +47,8 @@ pub struct Palette {
     pub btn_danger_hover: Color,
     pub btn_danger_press: Color,
     pub btn_danger_text: Color,
+    pub drag_copy_badge_bg: Color,
+    pub drag_copy_badge_text: Color,
 }
 
 /// Syntax-highlighting token colors tuned for dark Quick Look code previews (`design/mock.jpg`).
@@ -114,6 +116,8 @@ pub fn dark_palette() -> Palette {
         btn_danger_hover: Color::srgb(0x6B2F37),
         btn_danger_press: Color::srgb(0x3F1C21),
         btn_danger_text: Color::srgb(0xFAD2D6),
+        drag_copy_badge_bg: Color::srgb(0x1E8E4E),
+        drag_copy_badge_text: Color::srgb(0xFFFFFF),
     }
 }
 
