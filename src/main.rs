@@ -26,7 +26,10 @@ use crate::app::{
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
 use crate::ops::{ConflictInfo, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
-use crate::preview::{ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState};
+use crate::preview::{
+    ArchiveEntry, ArchivePreview, ImagePreview, ImageStatus, MetadataPreview, PreviewContent,
+    PreviewState,
+};
 
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1200.0, 760.0);
 
@@ -297,6 +300,88 @@ fn scene_preview_image(state: &mut AppState) {
     ));
 }
 
+fn scene_preview_archive(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let entry = DirEntry::from_parts(
+        "zeropane-v0.2.4-macos.zip".to_owned(),
+        PathBuf::from("/Users/sim/Projects/zeropane/zeropane-v0.2.4-macos.zip"),
+        EntryKind::File,
+        Some(4_120_000),
+        "3m ago".to_owned(),
+    );
+    let archive = ArchivePreview {
+        entries: vec![
+            ArchiveEntry {
+                path: "docs/".to_owned(),
+                is_dir: true,
+                uncompressed_size: 0,
+                compressed_size: 0,
+                encrypted: false,
+            },
+            ArchiveEntry {
+                path: "docs/architecture-and-very-long-release-notes-overview.md".to_owned(),
+                is_dir: false,
+                uncompressed_size: 18_420,
+                compressed_size: 6_140,
+                encrypted: false,
+            },
+            ArchiveEntry {
+                path: "docs/README.md".to_owned(),
+                is_dir: false,
+                uncompressed_size: 4_200,
+                compressed_size: 1_820,
+                encrypted: false,
+            },
+            ArchiveEntry {
+                path: "docs/リリースノート.md".to_owned(),
+                is_dir: false,
+                uncompressed_size: 3_120,
+                compressed_size: 1_450,
+                encrypted: false,
+            },
+            ArchiveEntry {
+                path: "secrets/signing-credentials.p12".to_owned(),
+                is_dir: false,
+                uncompressed_size: 4_096,
+                compressed_size: 3_980,
+                encrypted: true,
+            },
+            ArchiveEntry {
+                path: "zeropane.app/".to_owned(),
+                is_dir: true,
+                uncompressed_size: 0,
+                compressed_size: 0,
+                encrypted: false,
+            },
+            ArchiveEntry {
+                path: "zeropane.app/Contents/Info.plist".to_owned(),
+                is_dir: false,
+                uncompressed_size: 1_640,
+                compressed_size: 720,
+                encrypted: false,
+            },
+            ArchiveEntry {
+                path: "zeropane.app/Contents/MacOS/zeropane".to_owned(),
+                is_dir: false,
+                uncompressed_size: 12_368_524,
+                compressed_size: 4_105_890,
+                encrypted: false,
+            },
+        ],
+        total_entries: 8,
+        total_uncompressed: 12_400_000,
+        total_compressed: 4_120_000,
+        has_encrypted: true,
+        truncated: false,
+    };
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &entry,
+        "ZIP archive",
+        PreviewContent::Archive(archive),
+    ));
+}
+
 fn scene_preview_metadata(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Right);
     state.right.select_index(5); // zeropane.dmg
@@ -541,6 +626,7 @@ fn main() {
             ("error", scene_error),
             ("preview-code", scene_preview_code),
             ("preview-image", scene_preview_image),
+            ("preview-archive", scene_preview_archive),
             ("preview-metadata", scene_preview_metadata),
             ("conflict-banner", scene_conflict_banner),
             ("conflict-same-dir", scene_conflict_same_dir),

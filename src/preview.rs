@@ -1,8 +1,9 @@
 //! Opposite-pane Quick Look preview models, file classification, bounded syntax-highlighted
 //! text loading, and off-thread metadata extraction.
 
+use std::cmp::Ordering;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -29,6 +30,12 @@ pub const DIR_COUNT_LIMIT: usize = 1_000;
 /// Maximum display dimension (in logical points) requested for scaled Quick Look image decodes.
 pub const IMAGE_PREVIEW_MAX_PT: f32 = 960.0;
 
+/// Maximum archive entries stored for Quick Look preview so large archives stay instant.
+pub const ARCHIVE_PREVIEW_MAX_ENTRIES: usize = 2_000;
+
+/// Maximum ZIP Central Directory bytes read into memory (4 MiB).
+pub const ARCHIVE_CD_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// High-level preview rendering classification for a filesystem entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewKind {
@@ -40,6 +47,9 @@ pub enum PreviewKind {
         kind_label: &'static str,
     },
     Image {
+        kind_label: &'static str,
+    },
+    Archive {
         kind_label: &'static str,
     },
     Metadata {
@@ -55,6 +65,7 @@ impl PreviewKind {
             Self::Code { kind_label, .. }
             | Self::PlainText { kind_label }
             | Self::Image { kind_label }
+            | Self::Archive { kind_label }
             | Self::Metadata { kind_label } => kind_label,
         }
     }
@@ -104,12 +115,34 @@ pub struct MetadataPreview {
     pub note: Option<String>,
 }
 
+/// One entry inside a read-only archive preview listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub uncompressed_size: u64,
+    pub compressed_size: u64,
+    pub encrypted: bool,
+}
+
+/// Bounded read-only archive contents preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchivePreview {
+    pub entries: Vec<ArchiveEntry>,
+    pub total_entries: u64,
+    pub total_uncompressed: u64,
+    pub total_compressed: u64,
+    pub has_encrypted: bool,
+    pub truncated: bool,
+}
+
 /// Body content currently rendered inside the Quick Look pane.
 #[derive(Clone, Debug)]
 pub enum PreviewContent {
     Loading,
     Text(TextPreview),
     Image(ImagePreview),
+    Archive(ArchivePreview),
     Metadata(MetadataPreview),
     Empty,
     Error(String),
@@ -198,10 +231,16 @@ impl PreviewState {
         if !self.kind_label.is_empty() {
             parts.push(self.kind_label.clone());
         }
-        if let PreviewContent::Image(img) = &self.content
-            && let ImageStatus::Ready([w, h]) = img.status
-        {
-            parts.push(format!("{w} × {h} px"));
+        match &self.content {
+            PreviewContent::Image(img) => {
+                if let ImageStatus::Ready([w, h]) = img.status {
+                    parts.push(format!("{w} × {h} px"));
+                }
+            }
+            PreviewContent::Archive(archive) => {
+                parts.push(format_item_count(archive.total_entries));
+            }
+            _ => {}
         }
         parts.join(" • ")
     }
@@ -233,6 +272,7 @@ pub enum PreviewPayload {
     StartImage {
         fallback_meta: MetadataPreview,
     },
+    Archive(ArchivePreview),
     Metadata(MetadataPreview),
     Error(String),
 }
@@ -282,6 +322,10 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {
 
     if let Some(kind_label) = classify_image_extension(&ext) {
         return PreviewKind::Image { kind_label };
+    }
+
+    if let Some(kind_label) = classify_archive_extension(&ext) {
+        return PreviewKind::Archive { kind_label };
     }
 
     if let Some(kind_label) = classify_unsupported_binary_extension(&ext) {
@@ -363,12 +407,19 @@ fn classify_image_extension(ext: &str) -> Option<&'static str> {
     }
 }
 
+fn classify_archive_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "zip" => Some("ZIP archive"),
+        _ => None,
+    }
+}
+
 fn classify_unsupported_binary_extension(ext: &str) -> Option<&'static str> {
     match ext {
         "pdf" => Some("PDF document"),
         "dmg" => Some("macOS Disk Image"),
         "pkg" => Some("macOS Installer Package"),
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => Some("Archive file"),
+        "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => Some("Archive file"),
         "mp3" | "m4a" | "wav" | "flac" | "ogg" | "aac" | "aiff" => Some("Audio file"),
         "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => Some("Video file"),
         "ttf" | "otf" | "woff" | "woff2" => Some("Font file"),
@@ -440,6 +491,7 @@ pub fn load_preview(
             load_text_or_binary_preview(path, Lang::PLAIN, kind_label, home_dir, now)
         }
         PreviewKind::Image { kind_label } => load_image_handoff(path, kind_label, home_dir, now),
+        PreviewKind::Archive { kind_label } => load_zip_preview(path, kind_label, home_dir, now),
         PreviewKind::Metadata { kind_label } => {
             let note = match entry_kind {
                 EntryKind::File => Some(
@@ -454,6 +506,514 @@ pub fn load_preview(
             load_metadata_outcome(path, entry_kind, kind_label, home_dir, now, note)
         }
     }
+}
+
+const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
+const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
+const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+const ZIP_CD_HEADER_SIG: u32 = 0x0201_4b50;
+const ZIP64_EXTRA_ID: u16 = 0x0001;
+const ZIP_EOCD_MIN_LEN: usize = 22;
+const ZIP_MAX_COMMENT_LEN: usize = 65_535;
+const ZIP64_LOCATOR_LEN: usize = 20;
+const ZIP64_EOCD_MIN_LEN: usize = 56;
+const ZIP_CD_HEADER_LEN: usize = 46;
+
+#[derive(Debug)]
+enum ZipReadError {
+    Io(std::io::Error),
+    Invalid(&'static str),
+}
+
+impl From<std::io::Error> for ZipReadError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+struct ZipCentralDirectorySpec {
+    total_entries: u64,
+    cd_size: u64,
+    cd_offset: u64,
+    cd_end_bound: u64,
+}
+
+/// Inspects a `.zip` file off-thread by reading only its Central Directory under strict bounds.
+#[must_use]
+pub fn load_zip_preview(
+    path: &Path,
+    kind_label: &'static str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+) -> PreviewOutcome {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            return PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size: None,
+                payload: PreviewPayload::Error(format_read_error(path, &err)),
+            };
+        }
+    };
+
+    let file_size = file.metadata().ok().map(|m| m.len());
+
+    match read_zip_central_directory_with_limits(
+        &mut file,
+        ARCHIVE_PREVIEW_MAX_ENTRIES,
+        ARCHIVE_CD_MAX_BYTES,
+    ) {
+        Ok(archive) => PreviewOutcome {
+            path: path.to_path_buf(),
+            kind_label: kind_label.to_owned(),
+            file_size,
+            payload: PreviewPayload::Archive(archive),
+        },
+        Err(ZipReadError::Invalid(reason)) => load_metadata_outcome(
+            path,
+            EntryKind::File,
+            kind_label,
+            home_dir,
+            now,
+            Some(format!("Unable to inspect ZIP archive: {reason}.")),
+        ),
+        Err(ZipReadError::Io(err)) => PreviewOutcome {
+            path: path.to_path_buf(),
+            kind_label: kind_label.to_owned(),
+            file_size,
+            payload: PreviewPayload::Error(format_read_error(path, &err)),
+        },
+    }
+}
+
+fn read_zip_central_directory_with_limits(
+    file: &mut File,
+    max_entries: usize,
+    max_cd_bytes: usize,
+) -> Result<ArchivePreview, ZipReadError> {
+    let file_len = file.metadata()?.len();
+    let spec = locate_zip_central_directory(file, file_len)?;
+
+    if spec.total_entries == 0 {
+        return Ok(ArchivePreview {
+            entries: Vec::new(),
+            total_entries: 0,
+            total_uncompressed: 0,
+            total_compressed: 0,
+            has_encrypted: false,
+            truncated: false,
+        });
+    }
+
+    if spec.cd_size > spec.cd_end_bound {
+        return Err(ZipReadError::Invalid(
+            "ZIP Central Directory exceeds archive size",
+        ));
+    }
+
+    let cd_capped = spec.cd_size > max_cd_bytes as u64;
+    let read_len = spec.cd_size.min(max_cd_bytes as u64) as usize;
+    let cd_buf = read_central_directory_bytes(file, &spec, read_len)?;
+
+    let mut entries = Vec::with_capacity((spec.total_entries as usize).min(max_entries));
+    let mut total_uncompressed = 0u64;
+    let mut total_compressed = 0u64;
+    let mut has_encrypted = false;
+    let mut truncated = cd_capped;
+    let mut cursor = 0usize;
+    let mut parsed_count = 0u64;
+
+    while parsed_count < spec.total_entries {
+        if cursor.saturating_add(ZIP_CD_HEADER_LEN) > cd_buf.len() {
+            if cd_capped {
+                truncated = true;
+                break;
+            }
+            return Err(ZipReadError::Invalid("Truncated ZIP Central Directory"));
+        }
+
+        if read_u32_le(&cd_buf, cursor) != Some(ZIP_CD_HEADER_SIG) {
+            return Err(ZipReadError::Invalid(
+                "Invalid ZIP Central Directory header",
+            ));
+        }
+
+        let version_made_by = read_u16_le(&cd_buf, cursor + 4)
+            .ok_or(ZipReadError::Invalid("Truncated ZIP header"))?;
+        let flags = read_u16_le(&cd_buf, cursor + 8)
+            .ok_or(ZipReadError::Invalid("Truncated ZIP header"))?;
+        let comp_u32 = read_u32_le(&cd_buf, cursor + 20)
+            .ok_or(ZipReadError::Invalid("Truncated ZIP header"))?;
+        let uncomp_u32 = read_u32_le(&cd_buf, cursor + 24)
+            .ok_or(ZipReadError::Invalid("Truncated ZIP header"))?;
+        let name_len = read_u16_le(&cd_buf, cursor + 28)
+            .ok_or(ZipReadError::Invalid("Truncated ZIP header"))? as usize;
+        let extra_len = read_u16_le(&cd_buf, cursor + 30)
+            .ok_or(ZipReadError::Invalid("Truncated ZIP header"))? as usize;
+        let comment_len = read_u16_le(&cd_buf, cursor + 32)
+            .ok_or(ZipReadError::Invalid("Truncated ZIP header"))?
+            as usize;
+        let external_attrs = read_u32_le(&cd_buf, cursor + 38)
+            .ok_or(ZipReadError::Invalid("Truncated ZIP header"))?;
+
+        let name_start = cursor + ZIP_CD_HEADER_LEN;
+        let Some(extra_start) = name_start.checked_add(name_len) else {
+            return Err(ZipReadError::Invalid("ZIP entry length overflow"));
+        };
+        let Some(comment_start) = extra_start.checked_add(extra_len) else {
+            return Err(ZipReadError::Invalid("ZIP entry length overflow"));
+        };
+        let Some(next_cursor) = comment_start.checked_add(comment_len) else {
+            return Err(ZipReadError::Invalid("ZIP entry length overflow"));
+        };
+
+        if next_cursor > cd_buf.len() {
+            if cd_capped {
+                truncated = true;
+                break;
+            }
+            return Err(ZipReadError::Invalid(
+                "Truncated ZIP Central Directory entry",
+            ));
+        }
+
+        let (uncompressed_size, compressed_size) = if uncomp_u32 == u32::MAX || comp_u32 == u32::MAX
+        {
+            resolve_zip64_entry_sizes(&cd_buf[extra_start..comment_start], uncomp_u32, comp_u32)?
+        } else {
+            (u64::from(uncomp_u32), u64::from(comp_u32))
+        };
+
+        let encrypted = (flags & 0x0001) != 0 || (flags & 0x0040) != 0;
+        total_uncompressed = total_uncompressed.saturating_add(uncompressed_size);
+        total_compressed = total_compressed.saturating_add(compressed_size);
+        has_encrypted |= encrypted;
+
+        if entries.len() < max_entries {
+            let path = String::from_utf8_lossy(&cd_buf[name_start..extra_start]).into_owned();
+            let host_os = version_made_by >> 8;
+            let is_unix_dir =
+                matches!(host_os, 3 | 19) && (((external_attrs >> 16) & 0o170_000) == 0o040_000);
+            let is_dos_dir = host_os == 0 && (external_attrs & 0x10) != 0;
+            let is_dir = path.ends_with('/') || is_unix_dir || is_dos_dir;
+            entries.push(ArchiveEntry {
+                path,
+                is_dir,
+                uncompressed_size,
+                compressed_size,
+                encrypted,
+            });
+        } else {
+            truncated = true;
+        }
+
+        parsed_count += 1;
+        cursor = next_cursor;
+    }
+
+    if parsed_count < spec.total_entries {
+        truncated = true;
+    }
+
+    entries.sort_by(|a, b| cmp_ascii_case_insensitive(&a.path, &b.path));
+
+    Ok(ArchivePreview {
+        entries,
+        total_entries: spec.total_entries,
+        total_uncompressed,
+        total_compressed,
+        has_encrypted,
+        truncated,
+    })
+}
+
+fn locate_zip_central_directory(
+    file: &mut File,
+    file_len: u64,
+) -> Result<ZipCentralDirectorySpec, ZipReadError> {
+    if file_len < ZIP_EOCD_MIN_LEN as u64 {
+        return Err(ZipReadError::Invalid("Not a valid ZIP archive"));
+    }
+
+    let tail_len = file_len.min((ZIP_EOCD_MIN_LEN + ZIP_MAX_COMMENT_LEN) as u64) as usize;
+    let tail_start = file_len - tail_len as u64;
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)?;
+
+    let eocd_rel = (0..=tail_len - ZIP_EOCD_MIN_LEN).rev().find(|&pos| {
+        if read_u32_le(&tail, pos) != Some(ZIP_EOCD_SIG) {
+            return false;
+        }
+        let Some(comment_len) = read_u16_le(&tail, pos + 20) else {
+            return false;
+        };
+        pos + ZIP_EOCD_MIN_LEN + usize::from(comment_len) == tail_len
+    });
+
+    let Some(eocd_rel) = eocd_rel else {
+        return Err(ZipReadError::Invalid(
+            "End of Central Directory record not found",
+        ));
+    };
+
+    let eocd_offset = tail_start + eocd_rel as u64;
+    let disk_number =
+        read_u16_le(&tail, eocd_rel + 4).ok_or(ZipReadError::Invalid("Invalid ZIP EOCD record"))?;
+    let cd_start_disk =
+        read_u16_le(&tail, eocd_rel + 6).ok_or(ZipReadError::Invalid("Invalid ZIP EOCD record"))?;
+    let entries_on_disk =
+        read_u16_le(&tail, eocd_rel + 8).ok_or(ZipReadError::Invalid("Invalid ZIP EOCD record"))?;
+    let entries_total = read_u16_le(&tail, eocd_rel + 10)
+        .ok_or(ZipReadError::Invalid("Invalid ZIP EOCD record"))?;
+    let cd_size = read_u32_le(&tail, eocd_rel + 12)
+        .ok_or(ZipReadError::Invalid("Invalid ZIP EOCD record"))?;
+    let cd_offset = read_u32_le(&tail, eocd_rel + 16)
+        .ok_or(ZipReadError::Invalid("Invalid ZIP EOCD record"))?;
+
+    // Check for an immediately preceding ZIP64 EOCD Locator.
+    if eocd_offset >= ZIP64_LOCATOR_LEN as u64 {
+        let mut locator = [0u8; ZIP64_LOCATOR_LEN];
+        if eocd_rel >= ZIP64_LOCATOR_LEN {
+            locator.copy_from_slice(&tail[eocd_rel - ZIP64_LOCATOR_LEN..eocd_rel]);
+        } else {
+            file.seek(SeekFrom::Start(eocd_offset - ZIP64_LOCATOR_LEN as u64))?;
+            file.read_exact(&mut locator)?;
+        }
+
+        if read_u32_le(&locator, 0) == Some(ZIP64_LOCATOR_SIG) {
+            return parse_zip64_eocd(file, &locator, eocd_offset);
+        }
+    }
+
+    if disk_number == u16::MAX
+        || cd_start_disk == u16::MAX
+        || entries_on_disk == u16::MAX
+        || entries_total == u16::MAX
+        || cd_size == u32::MAX
+        || cd_offset == u32::MAX
+    {
+        return Err(ZipReadError::Invalid("Invalid or incomplete ZIP64 header"));
+    }
+
+    if disk_number != 0 || cd_start_disk != 0 || entries_on_disk != entries_total {
+        return Err(ZipReadError::Invalid(
+            "Multi-disk ZIP archives are not supported",
+        ));
+    }
+
+    Ok(ZipCentralDirectorySpec {
+        total_entries: u64::from(entries_total),
+        cd_size: u64::from(cd_size),
+        cd_offset: u64::from(cd_offset),
+        cd_end_bound: eocd_offset,
+    })
+}
+
+fn parse_zip64_eocd(
+    file: &mut File,
+    locator: &[u8; ZIP64_LOCATOR_LEN],
+    eocd_offset: u64,
+) -> Result<ZipCentralDirectorySpec, ZipReadError> {
+    let zip64_eocd_disk =
+        read_u32_le(locator, 4).ok_or(ZipReadError::Invalid("Invalid ZIP64 locator"))?;
+    let zip64_eocd_offset =
+        read_u64_le(locator, 8).ok_or(ZipReadError::Invalid("Invalid ZIP64 locator"))?;
+    let total_disks =
+        read_u32_le(locator, 16).ok_or(ZipReadError::Invalid("Invalid ZIP64 locator"))?;
+
+    if zip64_eocd_disk != 0 || total_disks > 1 {
+        return Err(ZipReadError::Invalid(
+            "Multi-disk ZIP archives are not supported",
+        ));
+    }
+
+    let locator_offset = eocd_offset - ZIP64_LOCATOR_LEN as u64;
+    if zip64_eocd_offset
+        .checked_add(ZIP64_EOCD_MIN_LEN as u64)
+        .is_none_or(|end| end > locator_offset)
+    {
+        return Err(ZipReadError::Invalid("Invalid ZIP64 EOCD offset"));
+    }
+
+    file.seek(SeekFrom::Start(zip64_eocd_offset))?;
+    let mut rec = [0u8; ZIP64_EOCD_MIN_LEN];
+    file.read_exact(&mut rec)?;
+
+    if read_u32_le(&rec, 0) != Some(ZIP64_EOCD_SIG) {
+        return Err(ZipReadError::Invalid("Invalid ZIP64 EOCD signature"));
+    }
+    let record_size =
+        read_u64_le(&rec, 4).ok_or(ZipReadError::Invalid("Invalid ZIP64 EOCD record"))?;
+    if record_size < 44 {
+        return Err(ZipReadError::Invalid("Truncated ZIP64 EOCD record"));
+    }
+
+    let disk_number =
+        read_u32_le(&rec, 16).ok_or(ZipReadError::Invalid("Invalid ZIP64 EOCD record"))?;
+    let cd_start_disk =
+        read_u32_le(&rec, 20).ok_or(ZipReadError::Invalid("Invalid ZIP64 EOCD record"))?;
+    let entries_on_disk =
+        read_u64_le(&rec, 24).ok_or(ZipReadError::Invalid("Invalid ZIP64 EOCD record"))?;
+    let entries_total =
+        read_u64_le(&rec, 32).ok_or(ZipReadError::Invalid("Invalid ZIP64 EOCD record"))?;
+    let cd_size =
+        read_u64_le(&rec, 40).ok_or(ZipReadError::Invalid("Invalid ZIP64 EOCD record"))?;
+    let cd_offset =
+        read_u64_le(&rec, 48).ok_or(ZipReadError::Invalid("Invalid ZIP64 EOCD record"))?;
+
+    if disk_number != 0 || cd_start_disk != 0 || entries_on_disk != entries_total {
+        return Err(ZipReadError::Invalid(
+            "Multi-disk ZIP archives are not supported",
+        ));
+    }
+
+    Ok(ZipCentralDirectorySpec {
+        total_entries: entries_total,
+        cd_size,
+        cd_offset,
+        cd_end_bound: zip64_eocd_offset,
+    })
+}
+
+fn read_central_directory_bytes(
+    file: &mut File,
+    spec: &ZipCentralDirectorySpec,
+    read_len: usize,
+) -> Result<Vec<u8>, ZipReadError> {
+    let mut buf = vec![0u8; read_len];
+
+    if spec
+        .cd_offset
+        .checked_add(read_len as u64)
+        .is_some_and(|end| end <= spec.cd_end_bound)
+    {
+        file.seek(SeekFrom::Start(spec.cd_offset))?;
+        file.read_exact(&mut buf)?;
+        if read_u32_le(&buf, 0) == Some(ZIP_CD_HEADER_SIG) {
+            return Ok(buf);
+        }
+    }
+
+    // Handle prepended SFX stubs where `cd_offset` is relative to archive start rather than 0.
+    let Some(sfx_offset) = spec.cd_end_bound.checked_sub(spec.cd_size) else {
+        return Err(ZipReadError::Invalid(
+            "Invalid ZIP Central Directory offset",
+        ));
+    };
+    if sfx_offset != spec.cd_offset
+        && sfx_offset
+            .checked_add(read_len as u64)
+            .is_some_and(|end| end <= spec.cd_end_bound)
+    {
+        file.seek(SeekFrom::Start(sfx_offset))?;
+        file.read_exact(&mut buf)?;
+        if read_u32_le(&buf, 0) == Some(ZIP_CD_HEADER_SIG) {
+            return Ok(buf);
+        }
+    }
+
+    Err(ZipReadError::Invalid(
+        "Invalid ZIP Central Directory header",
+    ))
+}
+
+fn resolve_zip64_entry_sizes(
+    extra: &[u8],
+    uncomp_u32: u32,
+    comp_u32: u32,
+) -> Result<(u64, u64), ZipReadError> {
+    let mut pos = 0usize;
+    while pos.saturating_add(4) <= extra.len() {
+        let header_id =
+            read_u16_le(extra, pos).ok_or(ZipReadError::Invalid("Invalid ZIP extra field"))?;
+        let data_size = read_u16_le(extra, pos + 2)
+            .ok_or(ZipReadError::Invalid("Invalid ZIP extra field"))?
+            as usize;
+        let data_start = pos + 4;
+        let Some(data_end) = data_start.checked_add(data_size) else {
+            return Err(ZipReadError::Invalid("Invalid ZIP extra field length"));
+        };
+        if data_end > extra.len() {
+            return Err(ZipReadError::Invalid("Truncated ZIP extra field"));
+        }
+
+        if header_id == ZIP64_EXTRA_ID {
+            let block = &extra[data_start..data_end];
+            let mut off = 0usize;
+            let uncompressed = if uncomp_u32 == u32::MAX {
+                let val = read_u64_le(block, off)
+                    .ok_or(ZipReadError::Invalid("Truncated ZIP64 extra field"))?;
+                off += 8;
+                val
+            } else {
+                u64::from(uncomp_u32)
+            };
+            let compressed = if comp_u32 == u32::MAX {
+                read_u64_le(block, off)
+                    .ok_or(ZipReadError::Invalid("Truncated ZIP64 extra field"))?
+            } else {
+                u64::from(comp_u32)
+            };
+            return Ok((uncompressed, compressed));
+        }
+
+        pos = data_end;
+    }
+
+    Err(ZipReadError::Invalid("Missing ZIP64 extra field"))
+}
+
+/// Formats a non-negative integer with thousands separators (e.g., `15,432`).
+#[must_use]
+pub fn format_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formats an item count with singular/plural noun and thousands separators (e.g., `1 item`, `2,000 items`).
+#[must_use]
+pub fn format_item_count(count: u64) -> String {
+    let noun = if count == 1 { "item" } else { "items" };
+    format!("{} {noun}", format_thousands(count))
+}
+
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
+    let bytes: [u8; 2] = buf.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(bytes))
+}
+
+fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn read_u64_le(buf: &[u8], offset: usize) -> Option<u64> {
+    let bytes: [u8; 8] = buf.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
 }
 
 fn load_image_handoff(
@@ -874,6 +1434,24 @@ mod tests {
             }
         ));
         assert!(matches!(
+            classify_path(Path::new("/work/archive.ZIP"), EntryKind::File),
+            PreviewKind::Archive {
+                kind_label: "ZIP archive"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/work/release.tar.gz"), EntryKind::File),
+            PreviewKind::Metadata {
+                kind_label: "Archive file"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/work/bundle.7z"), EntryKind::File),
+            PreviewKind::Metadata {
+                kind_label: "Archive file"
+            }
+        ));
+        assert!(matches!(
             classify_path(Path::new("/work/zeropane.dmg"), EntryKind::File),
             PreviewKind::Metadata {
                 kind_label: "macOS Disk Image"
@@ -1001,6 +1579,376 @@ mod tests {
 
         assert_eq!(format_posix_permissions(0o100_755), "rwxr-xr-x (0755)");
         assert_eq!(format_posix_permissions(0o100_644), "rw-r--r-- (0644)");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct SyntheticZipEntry<'a> {
+        name: &'a [u8],
+        flags: u16,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        version_made_by: u16,
+        external_attrs: u32,
+        force_zip64_extra: bool,
+    }
+
+    fn build_synthetic_zip(
+        entries: &[SyntheticZipEntry<'_>],
+        force_zip64_eocd: bool,
+        disk_number: u16,
+        comment: &[u8],
+    ) -> Vec<u8> {
+        let mut cd = Vec::new();
+        for entry in entries {
+            let need_uncomp64 =
+                entry.force_zip64_extra || entry.uncompressed_size >= u64::from(u32::MAX);
+            let need_comp64 =
+                entry.force_zip64_extra || entry.compressed_size >= u64::from(u32::MAX);
+            let mut extra = Vec::new();
+            if need_uncomp64 || need_comp64 {
+                let mut z64 = Vec::new();
+                if need_uncomp64 {
+                    z64.extend_from_slice(&entry.uncompressed_size.to_le_bytes());
+                }
+                if need_comp64 {
+                    z64.extend_from_slice(&entry.compressed_size.to_le_bytes());
+                }
+                extra.extend_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
+                extra.extend_from_slice(&(z64.len() as u16).to_le_bytes());
+                extra.extend_from_slice(&z64);
+            }
+
+            let comp_u32 = if need_comp64 {
+                u32::MAX
+            } else {
+                entry.compressed_size as u32
+            };
+            let uncomp_u32 = if need_uncomp64 {
+                u32::MAX
+            } else {
+                entry.uncompressed_size as u32
+            };
+
+            cd.extend_from_slice(&ZIP_CD_HEADER_SIG.to_le_bytes());
+            cd.extend_from_slice(&entry.version_made_by.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&entry.flags.to_le_bytes());
+            cd.extend_from_slice(&8u16.to_le_bytes()); // deflate
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            cd.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            cd.extend_from_slice(&comp_u32.to_le_bytes());
+            cd.extend_from_slice(&uncomp_u32.to_le_bytes());
+            cd.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            cd.extend_from_slice(&entry.external_attrs.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+            cd.extend_from_slice(entry.name);
+            cd.extend_from_slice(&extra);
+        }
+
+        let mut out = Vec::new();
+        if !entries.is_empty() {
+            // Simulate local file headers + compressed payloads preceding the Central Directory.
+            out.extend_from_slice(b"PK\x03\x04dummy-local-entry-payload-bytes");
+        }
+        let cd_offset = out.len() as u64;
+        let cd_size = cd.len() as u64;
+        out.extend_from_slice(&cd);
+
+        let use_zip64 = force_zip64_eocd || entries.len() >= usize::from(u16::MAX);
+        if use_zip64 {
+            let zip64_eocd_offset = out.len() as u64;
+            out.extend_from_slice(&ZIP64_EOCD_SIG.to_le_bytes());
+            out.extend_from_slice(&44u64.to_le_bytes()); // remaining size
+            out.extend_from_slice(&45u16.to_le_bytes()); // version made by
+            out.extend_from_slice(&45u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&u32::from(disk_number).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // cd start disk
+            out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+
+            // ZIP64 EOCD Locator
+            out.extend_from_slice(&ZIP64_LOCATOR_SIG.to_le_bytes());
+            out.extend_from_slice(&u32::from(disk_number).to_le_bytes());
+            out.extend_from_slice(&zip64_eocd_offset.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        }
+
+        let eocd_entries = if use_zip64 {
+            u16::MAX
+        } else {
+            entries.len() as u16
+        };
+        let eocd_cd_size = if use_zip64 { u32::MAX } else { cd_size as u32 };
+        let eocd_cd_offset = if use_zip64 {
+            u32::MAX
+        } else {
+            cd_offset as u32
+        };
+
+        out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
+        out.extend_from_slice(&disk_number.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&eocd_entries.to_le_bytes());
+        out.extend_from_slice(&eocd_entries.to_le_bytes());
+        out.extend_from_slice(&eocd_cd_size.to_le_bytes());
+        out.extend_from_slice(&eocd_cd_offset.to_le_bytes());
+        out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(comment);
+        out
+    }
+
+    #[test]
+    fn load_zip_preview_reads_sorted_entries_utf8_lossy_and_encryption() {
+        let dir = temp_test_dir("zip-valid");
+        let zip_path = dir.join("bundle.zip");
+        let bytes = build_synthetic_zip(
+            &[
+                SyntheticZipEntry {
+                    name: "src/main.rs".as_bytes(),
+                    flags: 0x0801, // UTF-8 + encrypted
+                    compressed_size: 512,
+                    uncompressed_size: 2_048,
+                    version_made_by: 3 << 8,
+                    external_attrs: 0o100_644 << 16,
+                    force_zip64_extra: false,
+                },
+                SyntheticZipEntry {
+                    name: "docs/".as_bytes(),
+                    flags: 0x0800,
+                    compressed_size: 0,
+                    uncompressed_size: 0,
+                    version_made_by: 3 << 8,
+                    external_attrs: 0o040_755 << 16,
+                    force_zip64_extra: false,
+                },
+                SyntheticZipEntry {
+                    name: "ドキュメント/議事録.md".as_bytes(),
+                    flags: 0x0800,
+                    compressed_size: 100,
+                    uncompressed_size: 100, // stored
+                    version_made_by: 3 << 8,
+                    external_attrs: 0o100_644 << 16,
+                    force_zip64_extra: false,
+                },
+                SyntheticZipEntry {
+                    name: b"legacy/\x82\xa0.txt",
+                    flags: 0,
+                    compressed_size: 40,
+                    uncompressed_size: 80,
+                    version_made_by: 0,
+                    external_attrs: 0,
+                    force_zip64_extra: false,
+                },
+            ],
+            false,
+            0,
+            b"archive comment",
+        );
+        fs::write(&zip_path, bytes).expect("write zip");
+
+        let outcome = load_preview(&zip_path, EntryKind::File, None, SystemTime::now());
+        assert_eq!(outcome.kind_label, "ZIP archive");
+        match outcome.payload {
+            PreviewPayload::Archive(archive) => {
+                assert_eq!(archive.total_entries, 4);
+                assert_eq!(archive.entries.len(), 4);
+                assert_eq!(archive.total_uncompressed, 2_228);
+                assert_eq!(archive.total_compressed, 652);
+                assert!(archive.has_encrypted);
+                assert!(!archive.truncated);
+
+                // Sorted ASCII case-insensitively
+                assert_eq!(archive.entries[0].path, "docs/");
+                assert!(archive.entries[0].is_dir);
+                assert_eq!(archive.entries[1].path, "legacy/\u{FFFD}\u{FFFD}.txt");
+                assert!(!archive.entries[1].is_dir);
+                assert_eq!(archive.entries[2].path, "src/main.rs");
+                assert!(archive.entries[2].encrypted);
+                assert_eq!(archive.entries[3].path, "ドキュメント/議事録.md");
+            }
+            other => panic!("expected Archive preview, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_zip_preview_handles_empty_zip_and_zip64_sizes() {
+        let dir = temp_test_dir("zip-empty-z64");
+
+        // 1. Empty ZIP
+        let empty_path = dir.join("empty.zip");
+        fs::write(&empty_path, build_synthetic_zip(&[], false, 0, b"")).expect("write empty zip");
+        let empty_outcome = load_preview(&empty_path, EntryKind::File, None, SystemTime::now());
+        match empty_outcome.payload {
+            PreviewPayload::Archive(archive) => {
+                assert!(archive.entries.is_empty());
+                assert_eq!(archive.total_entries, 0);
+                assert!(!archive.truncated);
+                assert!(!archive.has_encrypted);
+            }
+            other => panic!("expected empty Archive preview, got {other:?}"),
+        }
+
+        // 2. ZIP64 with >4 GiB file sizes
+        let z64_path = dir.join("huge.zip");
+        let big_uncomp = 5_u64 * 1024 * 1024 * 1024;
+        let big_comp = 4_500_000_000_u64;
+        let z64_bytes = build_synthetic_zip(
+            &[SyntheticZipEntry {
+                name: b"backup.img",
+                flags: 0x0800,
+                compressed_size: big_comp,
+                uncompressed_size: big_uncomp,
+                version_made_by: 3 << 8,
+                external_attrs: 0o100_644 << 16,
+                force_zip64_extra: true,
+            }],
+            true,
+            0,
+            b"",
+        );
+        fs::write(&z64_path, z64_bytes).expect("write zip64");
+        let z64_outcome = load_preview(&z64_path, EntryKind::File, None, SystemTime::now());
+        match z64_outcome.payload {
+            PreviewPayload::Archive(archive) => {
+                assert_eq!(archive.total_entries, 1);
+                assert_eq!(archive.entries[0].path, "backup.img");
+                assert_eq!(archive.entries[0].uncompressed_size, big_uncomp);
+                assert_eq!(archive.entries[0].compressed_size, big_comp);
+                assert_eq!(archive.total_uncompressed, big_uncomp);
+                assert_eq!(archive.total_compressed, big_comp);
+            }
+            other => panic!("expected ZIP64 Archive preview, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_zip_preview_enforces_entry_cap_and_cd_byte_cap() {
+        let dir = temp_test_dir("zip-caps");
+
+        let names: Vec<String> = (0..12).map(|i| format!("item-{i:02}.txt")).collect();
+        let specs: Vec<SyntheticZipEntry<'_>> = names
+            .iter()
+            .map(|name| SyntheticZipEntry {
+                name: name.as_bytes(),
+                flags: 0x0800,
+                compressed_size: 10,
+                uncompressed_size: 20,
+                version_made_by: 3 << 8,
+                external_attrs: 0o100_644 << 16,
+                force_zip64_extra: false,
+            })
+            .collect();
+
+        let zip_path = dir.join("many.zip");
+        fs::write(&zip_path, build_synthetic_zip(&specs, false, 0, b"")).expect("write zip");
+
+        // Entry cap truncation
+        let mut file = File::open(&zip_path).expect("open zip");
+        let entry_capped =
+            read_zip_central_directory_with_limits(&mut file, 5, ARCHIVE_CD_MAX_BYTES)
+                .expect("entry-capped read");
+        assert!(entry_capped.truncated);
+        assert_eq!(entry_capped.entries.len(), 5);
+        assert_eq!(entry_capped.total_entries, 12);
+        assert_eq!(entry_capped.total_uncompressed, 240);
+
+        // Central Directory byte cap truncation (each header is 46 + 11 = 57 bytes -> cap at 130 yields 2 entries)
+        let cd_capped =
+            read_zip_central_directory_with_limits(&mut file, ARCHIVE_PREVIEW_MAX_ENTRIES, 130)
+                .expect("cd-capped read");
+        assert!(cd_capped.truncated);
+        assert_eq!(cd_capped.entries.len(), 2);
+        assert_eq!(cd_capped.total_entries, 12);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_zip_preview_falls_back_to_metadata_on_corrupt_non_zip_or_multidisk() {
+        let dir = temp_test_dir("zip-fallback");
+
+        // 1. Non-ZIP bytes with .zip extension
+        let fake_zip = dir.join("not-a-zip.zip");
+        fs::write(&fake_zip, b"hello plain bytes not a zip").expect("write fake zip");
+        let fake_outcome = load_preview(&fake_zip, EntryKind::File, None, SystemTime::now());
+        match fake_outcome.payload {
+            PreviewPayload::Metadata(meta) => {
+                assert_eq!(meta.kind_label, "ZIP archive");
+                assert!(
+                    meta.note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("Unable to inspect ZIP archive"))
+                );
+            }
+            other => panic!("expected Metadata fallback for non-zip, got {other:?}"),
+        }
+
+        // 2. Truncated ZIP (valid EOCD pointing to truncated Central Directory)
+        let mut truncated_bytes = build_synthetic_zip(
+            &[SyntheticZipEntry {
+                name: b"a.txt",
+                flags: 0x0800,
+                compressed_size: 5,
+                uncompressed_size: 10,
+                version_made_by: 3 << 8,
+                external_attrs: 0o100_644 << 16,
+                force_zip64_extra: false,
+            }],
+            false,
+            0,
+            b"",
+        );
+        // Corrupt CD header signature at the non-zero Central Directory offset
+        let cd_pos = b"PK\x03\x04dummy-local-entry-payload-bytes".len();
+        truncated_bytes[cd_pos] = 0x00;
+        let corrupt_zip = dir.join("corrupt.zip");
+        fs::write(&corrupt_zip, truncated_bytes).expect("write corrupt zip");
+        let corrupt_outcome = load_preview(&corrupt_zip, EntryKind::File, None, SystemTime::now());
+        assert!(matches!(
+            corrupt_outcome.payload,
+            PreviewPayload::Metadata(_)
+        ));
+
+        // 3. Multi-disk ZIP archive
+        let multidisk_zip = dir.join("split.zip");
+        let multidisk_bytes = build_synthetic_zip(
+            &[SyntheticZipEntry {
+                name: b"part.bin",
+                flags: 0x0800,
+                compressed_size: 10,
+                uncompressed_size: 20,
+                version_made_by: 3 << 8,
+                external_attrs: 0o100_644 << 16,
+                force_zip64_extra: false,
+            }],
+            false,
+            1, // non-zero disk number
+            b"",
+        );
+        fs::write(&multidisk_zip, multidisk_bytes).expect("write multidisk zip");
+        let md_outcome = load_preview(&multidisk_zip, EntryKind::File, None, SystemTime::now());
+        match md_outcome.payload {
+            PreviewPayload::Metadata(meta) => {
+                assert!(
+                    meta.note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("Multi-disk ZIP archives are not supported"))
+                );
+            }
+            other => panic!("expected Metadata fallback for multi-disk zip, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

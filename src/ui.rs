@@ -17,7 +17,8 @@ use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
 use crate::ops::ConflictResolution;
 use crate::pane::{PaneLoadState, PaneSide, ROW_HEIGHT};
 use crate::preview::{
-    ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState, TextPreview,
+    self, ArchivePreview, ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState,
+    TextPreview,
 };
 use crate::theme::{self, Palette};
 
@@ -911,6 +912,7 @@ fn preview_body(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: f3
             preview_text_body(p, preview, text_preview, preview_wrap, hair)
         }
         PreviewContent::Image(img_preview) => preview_image_body(p, preview, img_preview, hair),
+        PreviewContent::Archive(archive) => preview_archive_body(p, preview, archive, hair),
         PreviewContent::Metadata(meta) => preview_metadata_body(p, preview, meta, None, hair),
     }
 }
@@ -1112,6 +1114,246 @@ fn preview_image_body(
                     .color(p.text_muted),
             ),
     }
+}
+
+fn format_archive_summary(archive: &ArchivePreview) -> String {
+    let mut parts = Vec::with_capacity(3);
+    parts.push(preview::format_item_count(archive.total_entries));
+    parts.push(format!(
+        "{} uncompressed",
+        fs::format_bytes(archive.total_uncompressed)
+    ));
+    if archive.total_uncompressed > 0 && archive.total_compressed < archive.total_uncompressed {
+        let saved_pct = ((archive.total_uncompressed - archive.total_compressed) * 100)
+            / archive.total_uncompressed;
+        if saved_pct > 0 {
+            parts.push(format!("{saved_pct}% saved"));
+        }
+    }
+    parts.join(" • ")
+}
+
+fn preview_archive_body(
+    p: Palette,
+    preview: &PreviewState,
+    archive: &ArchivePreview,
+    hair: f32,
+) -> El {
+    let mut container = col()
+        .key("quick-look-archive-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0);
+
+    if archive.entries.is_empty() {
+        return container.child(preview_status_placeholder(
+            p,
+            "quick-look-archive-empty",
+            "Empty ZIP archive (0 items)",
+        ));
+    }
+
+    let mut summary_strip = row()
+        .key("quick-look-archive-summary")
+        .role("status")
+        .w_full()
+        .px(16.0)
+        .py(7.0)
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .fill(p.pane_header_bg)
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .child(
+            text(format_archive_summary(archive))
+                .grow(1.0)
+                .min_w(0.0)
+                .font(theme::FONT_META)
+                .color(p.text_secondary)
+                .truncate(),
+        );
+
+    if archive.has_encrypted {
+        summary_strip = summary_strip.child(
+            el().key("quick-look-archive-encrypted-badge")
+                .px(7.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(p.conflict_bg)
+                .border_sides([hair, hair, hair, hair], p.conflict_border)
+                .child(
+                    text("Encrypted")
+                        .font(theme::FONT_META)
+                        .color(p.conflict_accent),
+                ),
+        );
+    }
+
+    container = container.child(summary_strip);
+
+    if archive.truncated {
+        let shown = preview::format_thousands(archive.entries.len() as u64);
+        let total = preview::format_thousands(archive.total_entries);
+        container = container.child(
+            row()
+                .key("quick-look-archive-truncated")
+                .role("status")
+                .w_full()
+                .px(16.0)
+                .py(6.0)
+                .fill(p.preview_banner_bg)
+                .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+                .child(
+                    text(format!(
+                        "Showing first {shown} of {total} items (truncated for fast preview)"
+                    ))
+                    .font(theme::FONT_META)
+                    .color(p.preview_banner_text)
+                    .truncate(),
+                ),
+        );
+    }
+
+    let col_header = row()
+        .key("quick-look-archive-columns")
+        .w_full()
+        .h(theme::COLUMN_HEADER_HEIGHT)
+        .px(16.0)
+        .center_y()
+        .gap(10.0)
+        .fill(p.pane_header_bg)
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .child(
+            text("Name")
+                .grow(1.0)
+                .min_w(0.0)
+                .font(theme::FONT_HEADER)
+                .color(p.text_secondary)
+                .truncate(),
+        )
+        .child(
+            row().w(theme::SIZE_COL_WIDTH).justify_end().child(
+                text("Size")
+                    .font(theme::FONT_HEADER)
+                    .color(p.text_secondary),
+            ),
+        )
+        .child(
+            row().w(theme::SIZE_COL_WIDTH).justify_end().child(
+                text("Packed")
+                    .font(theme::FONT_HEADER)
+                    .color(p.text_secondary),
+            ),
+        );
+
+    let entry_count = archive.entries.len();
+    let revision = preview.revision;
+    let list = col()
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows_version(revision)
+        .virtual_rows_key_with(
+            entry_count,
+            ROW_HEIGHT,
+            move |_: &AppState, index: usize, emit: &mut dyn FnMut(&str)| {
+                let mut buf = StackKey::new();
+                let _ = write!(&mut buf, "qa-{index}");
+                emit(buf.as_str());
+            },
+            move |s: &AppState, index: usize| {
+                let Some(PreviewContent::Archive(ar)) = s.preview.as_ref().map(|pr| &pr.content)
+                else {
+                    return el().h(ROW_HEIGHT);
+                };
+                let Some(entry) = ar.entries.get(index) else {
+                    return el().h(ROW_HEIGHT);
+                };
+
+                let icon = if entry.is_dir {
+                    theme::folder_icon(p.icon_folder)
+                } else {
+                    theme::file_icon(p.icon_file)
+                };
+
+                let path_el = if entry.is_dir && !entry.path.ends_with('/') {
+                    text(format!("{}/", entry.path))
+                } else {
+                    text(entry.path.as_str())
+                }
+                .grow(1.0)
+                .min_w(0.0)
+                .font(theme::FONT_BODY)
+                .color(p.text_primary)
+                .truncate();
+
+                let mut name_cell = row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(8.0)
+                    .child(icon)
+                    .child(path_el);
+
+                if entry.encrypted {
+                    name_cell = name_cell.child(
+                        el().px(5.0)
+                            .py(1.0)
+                            .radius(3.0)
+                            .fill(p.conflict_bg)
+                            .border_sides([hair, hair, hair, hair], p.conflict_border)
+                            .child(
+                                text("Locked")
+                                    .font(theme::FONT_META)
+                                    .color(p.conflict_accent),
+                            ),
+                    );
+                }
+
+                let (size_label, packed_label) = if entry.is_dir {
+                    ("--".to_owned(), "--".to_owned())
+                } else {
+                    (
+                        fs::format_bytes(entry.uncompressed_size),
+                        fs::format_bytes(entry.compressed_size),
+                    )
+                };
+
+                row()
+                    .w_full()
+                    .h(ROW_HEIGHT)
+                    .px(16.0)
+                    .center_y()
+                    .gap(10.0)
+                    .child(name_cell)
+                    .child(
+                        row().w(theme::SIZE_COL_WIDTH).justify_end().child(
+                            text(size_label)
+                                .font(theme::FONT_META)
+                                .color(p.text_secondary),
+                        ),
+                    )
+                    .child(
+                        row().w(theme::SIZE_COL_WIDTH).justify_end().child(
+                            text(packed_label)
+                                .font(theme::FONT_META)
+                                .color(p.text_muted),
+                        ),
+                    )
+            },
+        );
+
+    let viewport = col()
+        .key(preview.scroll_key())
+        .role("list")
+        .label(format!("Archive contents of {}", preview.entry_name))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .py(4.0)
+        .scroll(ScrollSpec::default())
+        .child(list);
+
+    container.child(col_header).child(viewport)
 }
 
 fn preview_metadata_body(
@@ -2714,6 +2956,117 @@ mod tests {
         assert!(rt_meta.state.preview.is_none());
         assert_eq!(rt_meta.state.active, PaneSide::Left);
         assert!(rt_meta.find("pane-left-columns").is_some());
+    }
+
+    #[test]
+    fn quick_look_renders_archive_normal_encrypted_empty_and_truncated_states() {
+        use crate::preview::{ArchiveEntry, ArchivePreview, PreviewState};
+
+        let zip_entry = DirEntry::from_parts(
+            "release.zip".to_owned(),
+            PathBuf::from("/Users/sim/Projects/zeropane/release.zip"),
+            EntryKind::File,
+            Some(4_100_000),
+            "1m ago".to_owned(),
+        );
+
+        // 1. Normal + encrypted archive
+        let mut state = sample_state();
+        state.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &zip_entry,
+            "ZIP archive",
+            PreviewContent::Archive(ArchivePreview {
+                entries: vec![
+                    ArchiveEntry {
+                        path: "docs/".to_owned(),
+                        is_dir: true,
+                        uncompressed_size: 0,
+                        compressed_size: 0,
+                        encrypted: false,
+                    },
+                    ArchiveEntry {
+                        path: "docs/README.md".to_owned(),
+                        is_dir: false,
+                        uncompressed_size: 4_200,
+                        compressed_size: 1_800,
+                        encrypted: false,
+                    },
+                    ArchiveEntry {
+                        path: "secret.key".to_owned(),
+                        is_dir: false,
+                        uncompressed_size: 1_024,
+                        compressed_size: 512,
+                        encrypted: true,
+                    },
+                ],
+                total_entries: 3,
+                total_uncompressed: 5_224,
+                total_compressed: 2_312,
+                has_encrypted: true,
+                truncated: false,
+            }),
+        ));
+        let rt = runtime(state);
+        assert!(rt.find("quick-look-archive-body").is_some());
+        assert!(rt.find("quick-look-archive-summary").is_some());
+        assert!(rt.find("quick-look-archive-encrypted-badge").is_some());
+        assert!(rt.find("quick-look-archive-columns").is_some());
+        assert!(rt.find("quick-look-archive-truncated").is_none());
+        assert!(rt.find("quick-look-wrap").is_none());
+        assert!(rt.find("qa-0").is_some());
+        assert!(rt.find("qa-2").is_some());
+
+        // 2. Empty archive
+        let mut empty_state = sample_state();
+        empty_state.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &zip_entry,
+            "ZIP archive",
+            PreviewContent::Archive(ArchivePreview {
+                entries: Vec::new(),
+                total_entries: 0,
+                total_uncompressed: 0,
+                total_compressed: 0,
+                has_encrypted: false,
+                truncated: false,
+            }),
+        ));
+        let rt_empty = runtime(empty_state);
+        assert!(rt_empty.find("quick-look-archive-body").is_some());
+        assert!(rt_empty.find("quick-look-archive-empty").is_some());
+        assert!(rt_empty.find("quick-look-archive-columns").is_none());
+        assert!(rt_empty.find("quick-look-wrap").is_none());
+
+        // 3. Truncated archive
+        let mut trunc_state = sample_state();
+        trunc_state.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &zip_entry,
+            "ZIP archive",
+            PreviewContent::Archive(ArchivePreview {
+                entries: vec![ArchiveEntry {
+                    path: "item-0001.txt".to_owned(),
+                    is_dir: false,
+                    uncompressed_size: 512,
+                    compressed_size: 256,
+                    encrypted: false,
+                }],
+                total_entries: 15_432,
+                total_uncompressed: 12_400_000,
+                total_compressed: 4_100_000,
+                has_encrypted: false,
+                truncated: true,
+            }),
+        ));
+        let rt_trunc = runtime(trunc_state);
+        assert!(rt_trunc.find("quick-look-archive-truncated").is_some());
+        assert!(
+            rt_trunc
+                .find("quick-look-archive-encrypted-badge")
+                .is_none()
+        );
+        assert!(rt_trunc.find("qa-0").is_some());
     }
 
     #[test]

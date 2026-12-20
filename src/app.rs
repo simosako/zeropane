@@ -716,6 +716,7 @@ impl AppState {
         let scroll_key = preview.scroll_key();
         let content = match outcome.payload {
             PreviewPayload::Text(text) => PreviewContent::Text(text),
+            PreviewPayload::Archive(archive) => PreviewContent::Archive(archive),
             PreviewPayload::Metadata(meta) => PreviewContent::Metadata(meta),
             PreviewPayload::Error(msg) => PreviewContent::Error(msg),
             PreviewPayload::StartImage { fallback_meta } => {
@@ -4030,6 +4031,97 @@ mod tests {
             rt.state.preview.as_ref().map(|p| &p.content),
             Some(PreviewContent::Text(_))
         ));
+    }
+
+    #[test]
+    fn apply_archive_preview_outcome_updates_subtitle_and_releases_on_switch_or_close() {
+        use crate::preview::{ArchiveEntry, ArchivePreview};
+
+        let mut state = fixture_state();
+        let zip_path = PathBuf::from("/Users/sim/Projects/zeropane/release.zip");
+        state.left = PaneState::with_entries(
+            PathBuf::from("/Users/sim/Projects/zeropane"),
+            vec![
+                DirEntry::from_parts(
+                    "release.zip".to_owned(),
+                    zip_path.clone(),
+                    EntryKind::File,
+                    Some(4_096),
+                    "1m ago".to_owned(),
+                ),
+                DirEntry::from_parts(
+                    "README.md".to_owned(),
+                    PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+                    EntryKind::File,
+                    Some(512),
+                    "2m ago".to_owned(),
+                ),
+            ],
+            0,
+        );
+        let mut rt = runtime_with_keys(state);
+
+        // Open Quick Look on release.zip
+        send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+        assert_eq!(
+            rt.state.preview.as_ref().map(|p| p.kind_label.as_str()),
+            Some("ZIP archive")
+        );
+
+        let archive = ArchivePreview {
+            entries: vec![
+                ArchiveEntry {
+                    path: "docs/".to_owned(),
+                    is_dir: true,
+                    uncompressed_size: 0,
+                    compressed_size: 0,
+                    encrypted: false,
+                },
+                ArchiveEntry {
+                    path: "docs/guide.md".to_owned(),
+                    is_dir: false,
+                    uncompressed_size: 8_192,
+                    compressed_size: 2_048,
+                    encrypted: false,
+                },
+            ],
+            total_entries: 2,
+            total_uncompressed: 8_192,
+            total_compressed: 2_048,
+            has_encrypted: false,
+            truncated: false,
+        };
+
+        let outcome = PreviewOutcome {
+            path: zip_path,
+            kind_label: "ZIP archive".to_owned(),
+            file_size: Some(4_096),
+            payload: PreviewPayload::Archive(archive),
+        };
+        let mut applied = false;
+        rt.update(|s, tx| {
+            applied = s.apply_preview_outcome(outcome, tx);
+        });
+        assert!(applied);
+        assert!(matches!(
+            rt.state.preview.as_ref().map(|p| &p.content),
+            Some(PreviewContent::Archive(_))
+        ));
+        assert_eq!(
+            rt.state.preview.as_ref().map(PreviewState::subtitle),
+            Some("4.1 KB • ZIP archive • 2 items".to_owned())
+        );
+
+        // Switching cursor replaces the archive payload with loading state for the new selection
+        send_key(&mut rt, Key::Down, Mods::default());
+        assert!(matches!(
+            rt.state.preview.as_ref().map(|p| &p.content),
+            Some(PreviewContent::Loading)
+        ));
+
+        // Closing Quick Look drops preview state completely
+        send_key(&mut rt, Key::Escape, Mods::default());
+        assert!(rt.state.preview.is_none());
     }
 
     fn temp_workspace(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
