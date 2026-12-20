@@ -24,7 +24,7 @@
 
 ### Homebrew (Recommended)
 
-Install zeropane from the [simosako/homebrew-tap](https://github.com/simosako/homebrew-tap) Cask:
+Install zeropane from the [simosako/homebrew-tap](https://github.com/simosako/homebrew-tap) Cask (Homebrew automatically downloads the native Apple Silicon or Intel build for your Mac):
 
 ```bash
 brew install --cask simosako/tap/zeropane
@@ -45,7 +45,9 @@ brew uninstall --cask --zap zeropane
 
 ### Manual DMG Download
 
-1. Download the latest `zeropane-<version>-macos-universal.dmg` from [GitHub Releases](https://github.com/simosako/zeropane/releases).
+1. Download the `.dmg` matching your Mac from [GitHub Releases](https://github.com/simosako/zeropane/releases):
+   - **Apple Silicon (M-series):** `zeropane-<version>-macos-arm64.dmg`
+   - **Intel:** `zeropane-<version>-macos-x86_64.dmg`
 2. Open the `.dmg` and drag **zeropane.app** into **Applications**.
 3. **First launch (unsigned build):** If macOS Gatekeeper warns that the app cannot be verified, clear the quarantine attribute once from Terminal:
 
@@ -137,10 +139,11 @@ cargo run --release
 ### Packaging a `.app` Bundle and `.dmg` Locally
 
 ```bash
-# Single-architecture build matching Apple Silicon
+# Single-architecture build for Apple Silicon (arm64) or Intel (x86_64)
 ./scripts/package-macos.sh --arch arm64
+./scripts/package-macos.sh --arch x86_64
 
-# Universal binary (.dmg for both arm64 and x86_64)
+# Optional Universal binary (.dmg containing both arm64 and x86_64)
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 ./scripts/package-macos.sh --arch universal
 ```
