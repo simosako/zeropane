@@ -67,9 +67,32 @@
 
 ## Installation (macOS)
 
+### Homebrew (Recommended)
+
+Install zeropane from the [simosako/homebrew-tap](https://github.com/simosako/homebrew-tap) Cask:
+
+```bash
+brew install --cask simosako/tap/zeropane
+```
+
+On Homebrew 7+, confirm the one-time prompt to trust the `simosako/tap/zeropane` cask.
+
+To upgrade or uninstall later:
+
+```bash
+brew upgrade --cask zeropane
+brew uninstall --cask zeropane
+# Or also remove saved bookmarks and preferences:
+brew uninstall --cask --zap zeropane
+```
+
+> **Note (unsigned build):** zeropane is currently ad-hoc signed without Apple Developer notarization. The Homebrew Cask verifies the release `.dmg` SHA-256 checksum and automatically clears `com.apple.quarantine` on `zeropane.app` in its `postflight_steps` hook so you do not need to run `xattr` manually.
+
+### Manual DMG Download
+
 1. Download the latest `zeropane-<version>-macos-universal.dmg` from [GitHub Releases](https://github.com/simosako/zeropane/releases).
 2. Open the `.dmg` and drag **zeropane.app** into **Applications**.
-3. **First launch (unsigned build):** zeropane is currently ad-hoc signed without Apple Developer notarization. If macOS Gatekeeper warns that the app cannot be verified, clear the quarantine attribute once from Terminal:
+3. **First launch (unsigned build):** If macOS Gatekeeper warns that the app cannot be verified, clear the quarantine attribute once from Terminal:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/zeropane.app

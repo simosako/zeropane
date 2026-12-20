@@ -25,6 +25,9 @@ jobs:
   package:
     name: Build & Publish macOS DMG
     runs-on: macos-15
+    outputs:
+      version: ${{ steps.release-meta.outputs.version }}
+      sha256: ${{ steps.release-meta.outputs.sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -80,6 +83,24 @@ jobs:
           (cd dist && shasum -a 256 -c *.dmg.sha256)
           ls -lh dist/*.dmg dist/*.dmg.sha256
 
+      - name: Capture release version and SHA-256
+        id: release-meta
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          SHA_FILE="dist/zeropane-${VERSION}-macos-universal.dmg.sha256"
+          if [[ ! -f "${SHA_FILE}" ]]; then
+            echo "Error: expected checksum file '${SHA_FILE}' not found" >&2
+            exit 1
+          fi
+          SHA256="$(awk '{print $1}' "${SHA_FILE}")"
+          if [[ ! "${SHA256}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "Error: invalid SHA-256 '${SHA256}' in ${SHA_FILE}" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "sha256=${SHA256}" >> "${GITHUB_OUTPUT}"
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -97,3 +118,57 @@ jobs:
           path: |
             dist/*.dmg
             dist/*.dmg.sha256
+
+  update-homebrew-tap:
+    name: Update Homebrew Tap
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify HOMEBREW_TAP_TOKEN is configured
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not configured. Create a fine-grained PAT with Contents (Read and write) on simosako/homebrew-tap and add it to simosako/zeropane repository secrets, then re-run this job."
+            exit 1
+          fi
+
+      - name: Checkout zeropane (for Cask renderer)
+        uses: actions/checkout@v4
+        with:
+          path: zeropane
+
+      - name: Checkout simosako/homebrew-tap
+        uses: actions/checkout@v4
+        with:
+          repository: simosako/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Render Casks/zeropane.rb
+        env:
+          RELEASE_VERSION: ${{ needs.package.outputs.version }}
+          RELEASE_SHA256: ${{ needs.package.outputs.sha256 }}
+        run: |
+          ./zeropane/scripts/render-homebrew-cask.sh \
+            --version "${RELEASE_VERSION}" \
+            --sha256 "${RELEASE_SHA256}" \
+            --output homebrew-tap/Casks/zeropane.rb
+
+      - name: Commit and push updated Cask
+        working-directory: homebrew-tap
+        env:
+          RELEASE_VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- Casks/zeropane.rb && [[ -z "$(git status --porcelain -- Casks/zeropane.rb)" ]]; then
+            echo "Casks/zeropane.rb is already up to date for v${RELEASE_VERSION}."
+            exit 0
+          fi
+          git add Casks/zeropane.rb
+          git commit -m "chore: update zeropane to v${RELEASE_VERSION}"
+          git push
