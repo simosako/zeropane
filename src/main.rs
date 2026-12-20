@@ -27,8 +27,8 @@ use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
 use crate::ops::{ConflictInfo, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{
-    ArchiveEntry, ArchivePreview, ImagePreview, ImageStatus, MetadataPreview, PreviewContent,
-    PreviewState,
+    ArchiveEntry, ArchivePreview, ImagePreview, ImageStatus, MarkdownPreview, MetadataPreview,
+    PreviewContent, PreviewState,
 };
 
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1200.0, 760.0);
@@ -297,6 +297,72 @@ fn scene_preview_image(state: &mut AppState) {
             status: ImageStatus::Ready([width, height]),
             fallback_meta,
         }),
+    ));
+}
+
+fn scene_preview_markdown(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    state.left.select_index(9); // README.md
+    let entry = state.left.selected_entry().cloned().unwrap_or_else(|| {
+        DirEntry::from_parts(
+            "README.md".to_owned(),
+            PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+            EntryKind::File,
+            Some(1_800),
+            "2m ago".to_owned(),
+        )
+    });
+
+    // Build a deterministic 240x72 gradient banner image to showcase embedded local image rendering.
+    let width = 240u32;
+    let height = 72u32;
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            let fx = x as f32 / width as f32;
+            let fy = y as f32 / height as f32;
+            rgba[idx] = (24.0 + 52.0 * fx) as u8;
+            rgba[idx + 1] = (54.0 + 96.0 * (1.0 - fy)) as u8;
+            rgba[idx + 2] = (118.0 + 110.0 * fx) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let image = cache.rgba(width, height, rgba);
+    let _ = image.wait();
+
+    let sample_md = concat!(
+        "# zeropane Quick Look\n\n",
+        "Fast **native macOS** preview with *italic*, ~~strike~~, `inline code`, and [Rune docs](https://github.com/anomalyco/rune).\n\n",
+        "> Built for minimal memory footprint and **zero idle redraws**.\n\n",
+        "## Preview Support\n\n",
+        "| Format | Renderer | Idle Cost |\n",
+        "| --- | --- | ---: |\n",
+        "| `.md` | Rich Markdown + Source toggle | `0 fps` |\n",
+        "| `.zip` | Central Directory index | `0 fps` |\n",
+        "| `.rs` | Syntax-highlighted virtual rows | `0 fps` |\n\n",
+        "- [x] GFM tables & syntax-highlighted fences\n",
+        "- [x] Local embedded images & clickable links\n",
+        "- [ ] Keep binary lean\n\n",
+        "```rust\n",
+        "pub fn hello(name: &str) {\n",
+        "    println!(\"Hello, {name}!\");\n",
+        "}\n",
+        "```\n\n",
+        "![Banner preview](assets/banner.png)\n",
+    );
+
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &entry,
+        "Markdown document",
+        PreviewContent::Markdown(MarkdownPreview::rendered(
+            sample_md,
+            sample_md.len() as u64,
+            false,
+            vec![("assets/banner.png".to_owned(), image)],
+        )),
     ));
 }
 
@@ -625,6 +691,7 @@ fn main() {
             ("right-active", scene_right_active),
             ("error", scene_error),
             ("preview-code", scene_preview_code),
+            ("preview-markdown", scene_preview_markdown),
             ("preview-image", scene_preview_image),
             ("preview-archive", scene_preview_archive),
             ("preview-metadata", scene_preview_metadata),

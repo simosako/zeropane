@@ -2,14 +2,17 @@
 //! text loading, and off-thread metadata extraction.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use rune::{Image, Span};
 use rune_highlights::{Highlighter, Lang};
+use rune_kit_core::markdown::{self, Block};
 
 use crate::fs::{self as zfs, DirEntry, EntryKind};
 use crate::pane::PaneSide;
@@ -36,11 +39,17 @@ pub const ARCHIVE_PREVIEW_MAX_ENTRIES: usize = 2_000;
 /// Maximum ZIP Central Directory bytes read into memory (4 MiB).
 pub const ARCHIVE_CD_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum distinct local images decoded per Markdown preview.
+pub const MARKDOWN_MAX_LOCAL_IMAGES: usize = 16;
+
 /// High-level preview rendering classification for a filesystem entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewKind {
     Code {
         lang: Lang,
+        kind_label: &'static str,
+    },
+    Markdown {
         kind_label: &'static str,
     },
     PlainText {
@@ -63,6 +72,7 @@ impl PreviewKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Code { kind_label, .. }
+            | Self::Markdown { kind_label }
             | Self::PlainText { kind_label }
             | Self::Image { kind_label }
             | Self::Archive { kind_label }
@@ -136,11 +146,85 @@ pub struct ArchivePreview {
     pub truncated: bool,
 }
 
+/// Active presentation mode for a Quick Look Markdown preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkdownViewMode {
+    Rendered,
+    Source,
+}
+
+/// Resolved local image reference discovered inside a Markdown document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownImageRef {
+    pub raw_src: String,
+    pub resolved_path: PathBuf,
+}
+
+/// Off-thread loaded Markdown payload handed to the UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownLoaded {
+    pub source: Arc<str>,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+    pub local_images: Vec<MarkdownImageRef>,
+}
+
+/// Active Markdown preview state holding shared source, lazy raw highlight cache, and local images.
+#[derive(Clone, Debug)]
+pub struct MarkdownPreview {
+    pub source: Arc<str>,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+    pub mode: MarkdownViewMode,
+    pub source_cache: Option<TextPreview>,
+    pub images: Vec<(String, Image)>,
+    pub pending_images: usize,
+}
+
+impl MarkdownPreview {
+    /// Builds a rendered Markdown preview with pre-resolved image handles (useful for scenes/tests).
+    #[must_use]
+    pub fn rendered(
+        source: impl Into<Arc<str>>,
+        total_bytes: u64,
+        truncated: bool,
+        images: Vec<(String, Image)>,
+    ) -> Self {
+        let source = source.into();
+        let shown_bytes = source.len();
+        let pending_images = images
+            .iter()
+            .filter(|(_, img)| !img.is_ready() && img.error().is_none())
+            .count();
+        Self {
+            source,
+            total_bytes,
+            shown_bytes,
+            truncated,
+            mode: MarkdownViewMode::Rendered,
+            source_cache: None,
+            images,
+            pending_images,
+        }
+    }
+
+    /// Lazily builds and caches syntax-highlighted raw Markdown source on first switch to `Source`.
+    pub fn ensure_source_cache(&mut self) -> &TextPreview {
+        self.source_cache.get_or_insert_with(|| {
+            let lang = Lang::from_name("markdown").unwrap_or(Lang::PLAIN);
+            highlight_text_source(&self.source, lang, self.total_bytes, self.truncated)
+        })
+    }
+}
+
 /// Body content currently rendered inside the Quick Look pane.
 #[derive(Clone, Debug)]
 pub enum PreviewContent {
     Loading,
     Text(TextPreview),
+    Markdown(MarkdownPreview),
     Image(ImagePreview),
     Archive(ArchivePreview),
     Metadata(MetadataPreview),
@@ -268,6 +352,7 @@ pub struct PreviewOutcome {
 #[derive(Clone, Debug)]
 pub enum PreviewPayload {
     Text(TextPreview),
+    Markdown(MarkdownLoaded),
     /// Signals the UI thread to kick off scaled decoding on `ImageCache` after debounce settles.
     StartImage {
         fallback_meta: MetadataPreview,
@@ -330,6 +415,12 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {
 
     if let Some(kind_label) = classify_unsupported_binary_extension(&ext) {
         return PreviewKind::Metadata { kind_label };
+    }
+
+    if matches!(ext.as_str(), "md" | "markdown") {
+        return PreviewKind::Markdown {
+            kind_label: "Markdown document",
+        };
     }
 
     if let Some((lang, kind_label)) = classify_code_extension(&ext) {
@@ -436,7 +527,6 @@ fn classify_code_extension(ext: &str) -> Option<(Lang, &'static str)> {
     let (alias, label) = match ext {
         "rs" => ("rust", "Rust source file"),
         "toml" => ("toml", "TOML configuration"),
-        "md" | "markdown" => ("markdown", "Markdown document"),
         "json" | "jsonc" => ("json", "JSON document"),
         "json5" => ("json5", "JSON5 document"),
         "jsonl" => ("jsonl", "JSON Lines file"),
@@ -486,6 +576,9 @@ pub fn load_preview(
     match classified {
         PreviewKind::Code { lang, kind_label } => {
             load_text_or_binary_preview(path, lang, kind_label, home_dir, now)
+        }
+        PreviewKind::Markdown { kind_label } => {
+            load_markdown_preview(path, kind_label, home_dir, now)
         }
         PreviewKind::PlainText { kind_label } => {
             load_text_or_binary_preview(path, Lang::PLAIN, kind_label, home_dir, now)
@@ -1046,24 +1139,30 @@ fn load_image_handoff(
     }
 }
 
-/// Reads up to `TEXT_PREVIEW_MAX_BYTES` from `path`, falling back to binary metadata if needed.
-#[must_use]
-pub fn load_text_or_binary_preview(
+enum BoundedUtf8Outcome {
+    Text {
+        source: String,
+        total_bytes: u64,
+        truncated: bool,
+    },
+    Fallback(Box<PreviewOutcome>),
+}
+
+fn read_bounded_utf8_text(
     path: &Path,
-    lang: Lang,
     kind_label: &'static str,
     home_dir: Option<&Path>,
     now: SystemTime,
-) -> PreviewOutcome {
+) -> BoundedUtf8Outcome {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) => {
-            return PreviewOutcome {
+            return BoundedUtf8Outcome::Fallback(Box::new(PreviewOutcome {
                 path: path.to_path_buf(),
                 kind_label: kind_label.to_owned(),
                 file_size: None,
                 payload: PreviewPayload::Error(format_read_error(path, &err)),
-            };
+            }));
         }
     };
 
@@ -1079,12 +1178,12 @@ pub fn load_text_or_binary_preview(
         .take((TEXT_PREVIEW_MAX_BYTES + 1) as u64)
         .read_to_end(&mut buf)
     {
-        return PreviewOutcome {
+        return BoundedUtf8Outcome::Fallback(Box::new(PreviewOutcome {
             path: path.to_path_buf(),
             kind_label: kind_label.to_owned(),
             file_size: meta_len,
             payload: PreviewPayload::Error(format_read_error(path, &err)),
-        };
+        }));
     }
 
     let truncated = buf.len() > TEXT_PREVIEW_MAX_BYTES;
@@ -1097,7 +1196,7 @@ pub fn load_text_or_binary_preview(
     // Reject obvious binary payloads containing NUL bytes in the sniff window.
     let sniff_len = buf.len().min(BINARY_SNIFF_BYTES);
     if buf[..sniff_len].contains(&0) {
-        return load_metadata_outcome(
+        return BoundedUtf8Outcome::Fallback(Box::new(load_metadata_outcome(
             path,
             EntryKind::File,
             "Binary file",
@@ -1107,42 +1206,258 @@ pub fn load_text_or_binary_preview(
                 "Binary content cannot be displayed as text — press Return to open with the default macOS app."
                     .to_owned(),
             ),
-        );
+        )));
     }
 
-    let source = match decode_bounded_utf8(&buf, truncated) {
-        Some(text) => text,
-        None => {
-            return load_metadata_outcome(
-                path,
-                EntryKind::File,
-                "Binary file",
-                home_dir,
-                now,
-                Some(
-                    "Non-UTF-8 content cannot be displayed as text — press Return to open with the default macOS app."
-                        .to_owned(),
-                ),
-            );
-        }
+    let Some(valid_len) = bounded_utf8_valid_len(&buf, truncated) else {
+        return BoundedUtf8Outcome::Fallback(Box::new(load_metadata_outcome(
+            path,
+            EntryKind::File,
+            "Binary file",
+            home_dir,
+            now,
+            Some(
+                "Non-UTF-8 content cannot be displayed as text — press Return to open with the default macOS app."
+                    .to_owned(),
+            ),
+        )));
+    };
+    buf.truncate(valid_len);
+
+    // `valid_len` is verified UTF-8 above, so conversion succeeds without scanning again.
+    let Ok(source) = String::from_utf8(buf) else {
+        return BoundedUtf8Outcome::Fallback(Box::new(load_metadata_outcome(
+            path,
+            EntryKind::File,
+            "Binary file",
+            home_dir,
+            now,
+            Some(
+                "Non-UTF-8 content cannot be displayed as text — press Return to open with the default macOS app."
+                    .to_owned(),
+            ),
+        )));
     };
 
-    let preview = highlight_text_source(source, lang, total_bytes, truncated);
-    PreviewOutcome {
-        path: path.to_path_buf(),
-        kind_label: kind_label.to_owned(),
-        file_size: Some(total_bytes),
-        payload: PreviewPayload::Text(preview),
+    BoundedUtf8Outcome::Text {
+        source,
+        total_bytes,
+        truncated,
     }
 }
 
-/// Decodes `buf` as UTF-8, trimming an incomplete trailing multi-byte sequence when `truncated`.
-fn decode_bounded_utf8(buf: &[u8], truncated: bool) -> Option<&str> {
+/// Reads up to `TEXT_PREVIEW_MAX_BYTES` from a Markdown file and discovers bounded local images.
+#[must_use]
+pub fn load_markdown_preview(
+    path: &Path,
+    kind_label: &'static str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+) -> PreviewOutcome {
+    match read_bounded_utf8_text(path, kind_label, home_dir, now) {
+        BoundedUtf8Outcome::Fallback(outcome) => *outcome,
+        BoundedUtf8Outcome::Text {
+            source,
+            total_bytes,
+            truncated,
+        } => {
+            let local_images = extract_local_markdown_images(path.parent(), &source);
+            let shown_bytes = source.len();
+            PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size: Some(total_bytes),
+                payload: PreviewPayload::Markdown(MarkdownLoaded {
+                    source: Arc::from(source),
+                    total_bytes,
+                    shown_bytes,
+                    truncated,
+                    local_images,
+                }),
+            }
+        }
+    }
+}
+
+fn extract_local_markdown_images(base_dir: Option<&Path>, source: &str) -> Vec<MarkdownImageRef> {
+    let blocks = markdown::parse(source);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    collect_local_images_from_blocks(&blocks, base_dir, &mut seen, &mut out);
+    out
+}
+
+fn collect_local_images_from_blocks(
+    blocks: &[Block],
+    base_dir: Option<&Path>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<MarkdownImageRef>,
+) {
+    for block in blocks {
+        if out.len() >= MARKDOWN_MAX_LOCAL_IMAGES {
+            return;
+        }
+        match block {
+            Block::Image { src, .. } => {
+                if !seen.insert(src.clone()) {
+                    continue;
+                }
+                if let Some(resolved_path) = resolve_local_markdown_image(base_dir, src) {
+                    out.push(MarkdownImageRef {
+                        raw_src: src.clone(),
+                        resolved_path,
+                    });
+                }
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    collect_local_images_from_blocks(item, base_dir, seen, out);
+                    if out.len() >= MARKDOWN_MAX_LOCAL_IMAGES {
+                        return;
+                    }
+                }
+            }
+            Block::Quote(inner) => {
+                collect_local_images_from_blocks(inner, base_dir, seen, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_local_markdown_image(base_dir: Option<&Path>, raw_src: &str) -> Option<PathBuf> {
+    let trimmed = raw_src.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Reject remote or non-file URI schemes so previewing Markdown never performs network I/O.
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("ftp://")
+    {
+        return None;
+    }
+
+    let (candidate, prefer_decoded) = if lower.starts_with("file://") {
+        let rest = &trimmed[7..];
+        let path_part = if rest
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+        {
+            &rest[9..]
+        } else {
+            rest
+        };
+        (path_part, true)
+    } else {
+        (trimmed, false)
+    };
+
+    let candidate_no_frag = candidate.split(['#', '?']).next().unwrap_or(candidate);
+    if candidate_no_frag.is_empty() {
+        return None;
+    }
+
+    let check_path = |raw: &str| -> Option<PathBuf> {
+        let path = Path::new(raw);
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base_dir?.join(path)
+        };
+        let ext = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)?;
+        classify_image_extension(&ext)?;
+        resolved.is_file().then_some(resolved)
+    };
+
+    if prefer_decoded {
+        if let Some(decoded) = percent_decode_utf8(candidate_no_frag)
+            && let Some(found) = check_path(&decoded)
+        {
+            return Some(found);
+        }
+        return check_path(candidate_no_frag);
+    }
+
+    if let Some(found) = check_path(candidate_no_frag) {
+        return Some(found);
+    }
+    percent_decode_utf8(candidate_no_frag).and_then(|decoded| check_path(&decoded))
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    if !input.as_bytes().contains(&b'%') {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Reads up to `TEXT_PREVIEW_MAX_BYTES` from `path`, falling back to binary metadata if needed.
+#[must_use]
+pub fn load_text_or_binary_preview(
+    path: &Path,
+    lang: Lang,
+    kind_label: &'static str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+) -> PreviewOutcome {
+    match read_bounded_utf8_text(path, kind_label, home_dir, now) {
+        BoundedUtf8Outcome::Fallback(outcome) => *outcome,
+        BoundedUtf8Outcome::Text {
+            source,
+            total_bytes,
+            truncated,
+        } => {
+            let preview = highlight_text_source(&source, lang, total_bytes, truncated);
+            PreviewOutcome {
+                path: path.to_path_buf(),
+                kind_label: kind_label.to_owned(),
+                file_size: Some(total_bytes),
+                payload: PreviewPayload::Text(preview),
+            }
+        }
+    }
+}
+
+/// Returns the valid UTF-8 prefix length of `buf`, trimming an incomplete trailing multi-byte sequence when `truncated`.
+fn bounded_utf8_valid_len(buf: &[u8], truncated: bool) -> Option<usize> {
     match std::str::from_utf8(buf) {
-        Ok(s) => Some(s),
+        Ok(_) => Some(buf.len()),
         Err(err) if truncated && err.error_len().is_none() => {
             // Cut fell mid-character at the read cap; keep the valid UTF-8 prefix.
-            std::str::from_utf8(&buf[..err.valid_up_to()]).ok()
+            Some(err.valid_up_to())
         }
         Err(_) => None,
     }
@@ -1431,6 +1746,18 @@ mod tests {
             classify_path(Path::new("/work/README.txt"), EntryKind::File),
             PreviewKind::PlainText {
                 kind_label: "Plain text"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/work/README.MD"), EntryKind::File),
+            PreviewKind::Markdown {
+                kind_label: "Markdown document"
+            }
+        ));
+        assert!(matches!(
+            classify_path(Path::new("/work/guide.markdown"), EntryKind::File),
+            PreviewKind::Markdown {
+                kind_label: "Markdown document"
             }
         ));
         assert!(matches!(
@@ -1948,6 +2275,92 @@ mod tests {
                 );
             }
             other => panic!("expected Metadata fallback for multi-disk zip, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_markdown_preview_handles_256k_cap_binary_fallback_and_bounded_local_images() {
+        let dir = temp_test_dir("markdown");
+        let img_dir = dir.join("assets");
+        fs::create_dir_all(&img_dir).expect("create assets");
+
+        // Create 18 distinct local PNG files + 1 spaced filename for percent-decoding + 1 file:// URL target
+        for idx in 0..18 {
+            fs::write(img_dir.join(format!("pic-{idx:02}.png")), b"stub").expect("write png");
+        }
+        let spaced = img_dir.join("my photo.png");
+        fs::write(&spaced, b"stub").expect("write spaced png");
+        let abs_img = img_dir.join("abs.jpg");
+        fs::write(&abs_img, b"stub").expect("write abs jpg");
+
+        // 1. Local relative, percent-encoded, absolute, file://, duplicate, remote, missing, and >16 cap
+        let mut md = String::from("# Title\n\n");
+        md.push_str("![remote](https://example.com/banner.png)\n\n");
+        md.push_str("![missing](./assets/does-not-exist.png)\n\n");
+        md.push_str("![non-image](./assets/notes.txt)\n\n");
+        md.push_str("![spaced](assets/my%20photo.png)\n\n");
+        md.push_str("![dup](assets/my%20photo.png)\n\n");
+        md.push_str(&format!("![abs]({})\n\n", abs_img.display()));
+        md.push_str(&format!(
+            "![file-url](file://{})\n\n",
+            spaced.display().to_string().replace(' ', "%20")
+        ));
+        for idx in 0..18 {
+            md.push_str(&format!("![p{idx}](./assets/pic-{idx:02}.png)\n\n"));
+        }
+
+        let md_path = dir.join("README.md");
+        fs::write(&md_path, &md).expect("write markdown");
+
+        let outcome = load_preview(&md_path, EntryKind::File, None, SystemTime::now());
+        assert_eq!(outcome.kind_label, "Markdown document");
+        match outcome.payload {
+            PreviewPayload::Markdown(loaded) => {
+                assert!(!loaded.truncated);
+                assert_eq!(loaded.local_images.len(), MARKDOWN_MAX_LOCAL_IMAGES);
+                assert_eq!(loaded.local_images[0].raw_src, "assets/my%20photo.png");
+                assert_eq!(loaded.local_images[0].resolved_path, spaced);
+                assert_eq!(loaded.local_images[1].resolved_path, abs_img);
+                assert!(
+                    loaded
+                        .local_images
+                        .iter()
+                        .all(|img| !img.raw_src.starts_with("https://")),
+                    "remote URLs must never be resolved as local images"
+                );
+            }
+            other => panic!("expected Markdown preview, got {other:?}"),
+        }
+
+        // 2. Large Markdown >256 KiB is cleanly capped on UTF-8 boundary
+        let mut huge = String::with_capacity(TEXT_PREVIEW_MAX_BYTES + 64);
+        huge.push_str("# ");
+        while huge.len() < TEXT_PREVIEW_MAX_BYTES + 30 {
+            huge.push('あ');
+        }
+        let huge_path = dir.join("large.md");
+        fs::write(&huge_path, huge.as_bytes()).expect("write large md");
+        let huge_outcome = load_preview(&huge_path, EntryKind::File, None, SystemTime::now());
+        match huge_outcome.payload {
+            PreviewPayload::Markdown(loaded) => {
+                assert!(loaded.truncated);
+                assert!(loaded.shown_bytes <= TEXT_PREVIEW_MAX_BYTES);
+                assert_eq!(loaded.total_bytes, huge.len() as u64);
+            }
+            other => panic!("expected truncated Markdown preview, got {other:?}"),
+        }
+
+        // 3. Binary file disguised with .md extension falls back to Metadata("Binary file")
+        let bin_md = dir.join("corrupt.md");
+        fs::write(&bin_md, b"\x00\x01\x02not markdown").expect("write binary md");
+        let bin_outcome = load_preview(&bin_md, EntryKind::File, None, SystemTime::now());
+        match bin_outcome.payload {
+            PreviewPayload::Metadata(meta) => {
+                assert_eq!(meta.kind_label, "Binary file");
+            }
+            other => panic!("expected Metadata fallback for binary .md, got {other:?}"),
         }
 
         let _ = fs::remove_dir_all(&dir);

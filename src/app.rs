@@ -14,8 +14,8 @@ use crate::fs::{self, DirEntry, EntryKind, JumpTarget, SortColumn, SortDirection
 use crate::ops::{self, ConflictInfo, ConflictResolution, OpOutcome, TransferItem, TransferKind};
 use crate::pane::{PaneLoadState, PaneSide, PaneState};
 use crate::preview::{
-    self, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus, PreviewContent, PreviewOutcome,
-    PreviewPayload, PreviewState,
+    self, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus, MarkdownPreview, MarkdownViewMode,
+    PreviewContent, PreviewOutcome, PreviewPayload, PreviewState,
 };
 use crate::state_store::{self, MAX_BOOKMARKS, PersistedState};
 use crate::watcher::DirWatcher;
@@ -647,7 +647,12 @@ impl AppState {
     pub fn close_preview(&mut self, tx: &mut Tx) {
         self.preview_loader.cancel();
         if let Some(prev) = self.preview.take() {
+            let was_markdown = matches!(prev.content, PreviewContent::Markdown(_));
             let target = prev.target_pane;
+            drop(prev);
+            if was_markdown {
+                rune_kit_core::markdown::trim_unused();
+            }
             let saved_y = self.pane(target).current_scroll_y();
             self.pane_mut(target).revision = self.pane(target).revision.wrapping_add(1);
             tx.scroll_to_instant(target.scroll_key(), 0.0, saved_y);
@@ -676,6 +681,52 @@ impl AppState {
         tx.instant();
     }
 
+    /// Switches an active Markdown Quick Look preview between `Rendered` and raw `Source` views.
+    pub fn toggle_markdown_view_mode(&mut self, tx: &mut Tx) {
+        if self.pending_conflict.is_some() {
+            return;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return;
+        };
+        let scroll_key = preview.scroll_key();
+        let PreviewContent::Markdown(md) = &mut preview.content else {
+            return;
+        };
+        match md.mode {
+            MarkdownViewMode::Rendered => {
+                md.ensure_source_cache();
+                md.mode = MarkdownViewMode::Source;
+            }
+            MarkdownViewMode::Source => {
+                md.mode = MarkdownViewMode::Rendered;
+            }
+        }
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+        tx.instant();
+    }
+
+    /// Opens a clicked external Markdown link (`http://`, `https://`, `mailto:`) via macOS defaults.
+    pub fn open_markdown_link(&mut self, url: &str, tx: &mut Tx) -> bool {
+        let trimmed = url.trim();
+        if !is_allowed_external_url(trimmed) {
+            return false;
+        }
+        match tx.open_url(trimmed) {
+            Ok(()) => {
+                self.status_notice = Some(format!("Opened {trimmed}"));
+                tx.instant();
+                true
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Could not open link: {err}"));
+                tx.instant();
+                false
+            }
+        }
+    }
+
     /// Refreshes the open Quick Look preview to track the active pane's current selection.
     pub fn refresh_preview_for_active(&mut self, tx: &mut Tx) {
         if self.preview.is_none() {
@@ -683,16 +734,26 @@ impl AppState {
         }
         let target = self.active.opposite();
         self.preview_loader.cancel();
+        let was_markdown = self
+            .preview
+            .as_ref()
+            .is_some_and(|p| matches!(p.content, PreviewContent::Markdown(_)));
         let rev = self.next_preview_rev();
 
         let Some(entry) = self.active_pane().selected_entry().cloned() else {
             self.preview = Some(PreviewState::empty(target, rev));
+            if was_markdown {
+                rune_kit_core::markdown::trim_unused();
+            }
             return;
         };
 
         let preview_state = PreviewState::loading_for_entry(target, &entry, rev);
         let scroll_key = preview_state.scroll_key();
         self.preview = Some(preview_state);
+        if was_markdown {
+            rune_kit_core::markdown::trim_unused();
+        }
         tx.scroll_to_instant(scroll_key, 0.0, 0.0);
 
         let home_dir = self.home_dir.clone();
@@ -716,6 +777,35 @@ impl AppState {
         let scroll_key = preview.scroll_key();
         let content = match outcome.payload {
             PreviewPayload::Text(text) => PreviewContent::Text(text),
+            PreviewPayload::Markdown(loaded) => {
+                let images = if loaded.local_images.is_empty() {
+                    Vec::new()
+                } else {
+                    let cache = self
+                        .image_cache
+                        .get_or_insert_with(|| ImageCache::new(std::sync::Arc::new(|| {})));
+                    let limits = ImageLimits::new().with_first_frame_only(true);
+                    loaded
+                        .local_images
+                        .into_iter()
+                        .map(|img_ref| {
+                            let image = cache.file_scaled_with_limits(
+                                &img_ref.resolved_path,
+                                IMAGE_PREVIEW_MAX_PT,
+                                IMAGE_DECODE_SCALE,
+                                limits,
+                            );
+                            (img_ref.raw_src, image)
+                        })
+                        .collect()
+                };
+                PreviewContent::Markdown(MarkdownPreview::rendered(
+                    loaded.source,
+                    loaded.total_bytes,
+                    loaded.truncated,
+                    images,
+                ))
+            }
             PreviewPayload::Archive(archive) => PreviewContent::Archive(archive),
             PreviewPayload::Metadata(meta) => PreviewContent::Metadata(meta),
             PreviewPayload::Error(msg) => PreviewContent::Error(msg),
@@ -762,25 +852,43 @@ impl AppState {
         let Some(preview) = self.preview.as_mut() else {
             return false;
         };
-        let PreviewContent::Image(img) = &mut preview.content else {
-            return false;
-        };
-        if img.status != ImageStatus::Pending {
-            return false;
-        }
+        match &mut preview.content {
+            PreviewContent::Image(img) => {
+                if img.status != ImageStatus::Pending {
+                    return false;
+                }
 
-        if let Some(err) = img.image.error() {
-            img.status = ImageStatus::Error(err.to_string());
-            preview.revision = preview.revision.wrapping_add(1);
-            return true;
+                if let Some(err) = img.image.error() {
+                    img.status = ImageStatus::Error(err.to_string());
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                if img.image.is_ready() {
+                    let dims = img.image.size().unwrap_or([0, 0]);
+                    img.status = ImageStatus::Ready(dims);
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                false
+            }
+            PreviewContent::Markdown(md) => {
+                if md.pending_images == 0 {
+                    return false;
+                }
+                let still_pending = md
+                    .images
+                    .iter()
+                    .filter(|(_, img)| !img.is_ready() && img.error().is_none())
+                    .count();
+                if still_pending < md.pending_images {
+                    md.pending_images = still_pending;
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                false
+            }
+            _ => false,
         }
-        if img.image.is_ready() {
-            let dims = img.image.size().unwrap_or([0, 0]);
-            img.status = ImageStatus::Ready(dims);
-            preview.revision = preview.revision.wrapping_add(1);
-            return true;
-        }
-        false
     }
 
     fn next_preview_rev(&mut self) -> u64 {
@@ -3741,6 +3849,20 @@ fn rewrite_path_prefix(cwd: &Path, old_prefix: &Path, new_prefix: &Path) -> Opti
     })
 }
 
+/// Returns `true` only for safe external link schemes (`http://`, `https://`, `mailto:`).
+fn is_allowed_external_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        rest.starts_with("//") && rest.len() > 2
+    } else if scheme.eq_ignore_ascii_case("mailto") {
+        !rest.is_empty()
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4122,6 +4244,126 @@ mod tests {
         // Closing Quick Look drops preview state completely
         send_key(&mut rt, Key::Escape, Mods::default());
         assert!(rt.state.preview.is_none());
+    }
+
+    #[test]
+    fn markdown_preview_mode_toggle_lazy_source_wrap_and_link_scheme_filtering() {
+        use crate::preview::{MarkdownImageRef, MarkdownLoaded};
+        use std::sync::Arc;
+
+        let (root, left, right) = temp_workspace("md-preview");
+        let img_path = left.join("dot.png");
+        // Write embedded valid PNG icon bytes so ImageCache decodes a real local image.
+        std::fs::write(&img_path, crate::branding::APP_ICON_PNG).expect("write png");
+        let md_path = left.join("README.md");
+        std::fs::write(&md_path, "# Hello\n\n![dot](dot.png)\n").expect("write md");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        // Select README.md in left pane and open Quick Look
+        let md_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "README.md")
+            .expect("README.md index");
+        rt.state.left.select_index(md_idx);
+        send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+
+        let outcome = PreviewOutcome {
+            path: md_path,
+            kind_label: "Markdown document".to_owned(),
+            file_size: Some(26),
+            payload: PreviewPayload::Markdown(MarkdownLoaded {
+                source: Arc::from("# Hello\n\n![dot](dot.png)\n"),
+                total_bytes: 26,
+                shown_bytes: 26,
+                truncated: false,
+                local_images: vec![MarkdownImageRef {
+                    raw_src: "dot.png".to_owned(),
+                    resolved_path: img_path,
+                }],
+            }),
+        };
+
+        let mut applied = false;
+        rt.update(|s, tx| {
+            applied = s.apply_preview_outcome(outcome, tx);
+        });
+        assert!(applied);
+
+        // Wait for local image decode and confirm poll_image_readiness settles pending_images to 0.
+        if let Some(PreviewContent::Markdown(md)) = rt.state.preview.as_ref().map(|p| &p.content) {
+            assert_eq!(md.mode, MarkdownViewMode::Rendered);
+            assert!(md.source_cache.is_none());
+            assert_eq!(md.images.len(), 1);
+            let _ = md.images[0].1.wait();
+        } else {
+            panic!("expected Markdown preview content");
+        }
+        let _ = rt.state.poll_image_readiness();
+        if let Some(PreviewContent::Markdown(md)) = rt.state.preview.as_ref().map(|p| &p.content) {
+            assert_eq!(md.pending_images, 0);
+        }
+        assert!(!rt.state.poll_image_readiness());
+
+        // Toggle to Source mode lazily builds syntax-highlighted cache
+        let rev_before = rt.state.preview.as_ref().expect("preview").revision;
+        rt.update(|s, tx| s.toggle_markdown_view_mode(tx));
+        if let Some(p) = rt.state.preview.as_ref() {
+            assert!(p.revision > rev_before);
+            match &p.content {
+                PreviewContent::Markdown(md) => {
+                    assert_eq!(md.mode, MarkdownViewMode::Source);
+                    assert!(md.source_cache.is_some());
+                }
+                other => panic!("expected Markdown content, got {other:?}"),
+            }
+        }
+
+        // Option+Z toggles wrap cleanly while in Source mode
+        let wrap_before = rt.state.preview_wrap;
+        send_key(
+            &mut rt,
+            Key::Text("z".to_owned()),
+            Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        );
+        assert_eq!(rt.state.preview_wrap, !wrap_before);
+
+        // Toggle back to Rendered mode
+        rt.update(|s, tx| s.toggle_markdown_view_mode(tx));
+        if let Some(PreviewContent::Markdown(md)) = rt.state.preview.as_ref().map(|p| &p.content) {
+            assert_eq!(md.mode, MarkdownViewMode::Rendered);
+        }
+
+        // External link scheme filtering
+        assert!(is_allowed_external_url(
+            "https://github.com/simosako/zeropane"
+        ));
+        assert!(is_allowed_external_url("HTTP://example.com/docs"));
+        assert!(is_allowed_external_url("mailto:dev@example.com"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+        assert!(!is_allowed_external_url("file:///etc/passwd"));
+        assert!(!is_allowed_external_url("#section"));
+        assert!(!is_allowed_external_url("./local.md"));
+        assert!(!is_allowed_external_url("https://"));
+
+        let mut blocked = true;
+        rt.update(|s, tx| {
+            s.status_notice = None;
+            blocked = s.open_markdown_link("javascript:alert(1)", tx);
+        });
+        assert!(!blocked);
+        assert!(rt.state.status_notice.is_none());
+
+        // Close releases preview cleanly
+        send_key(&mut rt, Key::Escape, Mods::default());
+        assert!(rt.state.preview.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn temp_workspace(tag: &str) -> (PathBuf, PathBuf, PathBuf) {

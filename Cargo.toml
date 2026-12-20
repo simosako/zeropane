@@ -13,6 +13,7 @@ categories = ["os::macos-apis", "gui", "filesystem"]
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
 rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81", default-features = false, features = ["markdown", "syntax"] }
 trash = "5"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 # Route ICU4X debug-build DataError diagnostics through the `log` crate instead of raw `eprintln!`.

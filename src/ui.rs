@@ -1,6 +1,7 @@
 //! Dark dual-pane workspace UI aligned with `design/mock.jpg`.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -8,6 +9,7 @@ use rune::{
     Align, Color, Cx, El, GrowthSpec, Key, Mods, PointerPress, ScrollPos, ScrollSpec, Side,
     SurfaceFit, col, el, rich, row, text, text_input,
 };
+use rune_kit_core::{Markdown, MarkdownStyle, MissingImage};
 
 use crate::app::{
     AppState, BookmarksPopoverState, ConflictPrompt, NEW_FOLDER_INPUT_KEY, NewFolderMeta,
@@ -17,8 +19,8 @@ use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
 use crate::ops::ConflictResolution;
 use crate::pane::{PaneLoadState, PaneSide, ROW_HEIGHT};
 use crate::preview::{
-    self, ArchivePreview, ImagePreview, ImageStatus, MetadataPreview, PreviewContent, PreviewState,
-    TextPreview,
+    self, ArchivePreview, ImagePreview, ImageStatus, MarkdownPreview, MarkdownViewMode,
+    MetadataPreview, PreviewContent, PreviewState, TextPreview,
 };
 use crate::theme::{self, Palette};
 
@@ -778,10 +780,60 @@ fn preview_header(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: 
     };
     let title = format!("Quick Look: {}", preview.entry_name);
     let subtitle = preview.subtitle();
-    let is_text_preview = matches!(preview.content, PreviewContent::Text(_));
+    let md_mode = match &preview.content {
+        PreviewContent::Markdown(md) => Some(md.mode),
+        _ => None,
+    };
+    let show_wrap = matches!(preview.content, PreviewContent::Text(_))
+        || md_mode == Some(MarkdownViewMode::Source);
 
     let mut actions = row().key("quick-look-actions").center_y().gap(8.0);
-    if is_text_preview {
+    if let Some(mode) = md_mode {
+        let is_source = mode == MarkdownViewMode::Source;
+        let mode_border = if is_source { p.active_accent } else { p.border };
+        let mode_fill = if is_source {
+            p.preview_badge_hover
+        } else {
+            p.preview_badge_bg
+        };
+        let mode_text_color = if is_source {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        let mode_caption = if is_source { "Rendered" } else { "Source" };
+        let mode_label = if is_source {
+            "Switch to Rendered Markdown"
+        } else {
+            "Switch to Raw Markdown Source"
+        };
+        actions = actions.child(
+            el().key("quick-look-md-mode")
+                .role("button")
+                .label(mode_label)
+                .checked(is_source)
+                .focusable(true)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(mode_fill)
+                .hover(p.preview_badge_hover)
+                .press(p.preview_badge_press)
+                .border_sides([hair, hair, hair, hair], mode_border)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.toggle_markdown_view_mode(tx);
+                })
+                .child(
+                    text(mode_caption)
+                        .font(theme::FONT_META)
+                        .color(mode_text_color)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    if show_wrap {
         let wrap_border = if preview_wrap {
             p.active_accent
         } else {
@@ -911,6 +963,9 @@ fn preview_body(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: f3
         PreviewContent::Text(text_preview) => {
             preview_text_body(p, preview, text_preview, preview_wrap, hair)
         }
+        PreviewContent::Markdown(md_preview) => {
+            preview_markdown_body(p, preview, md_preview, preview_wrap, hair)
+        }
         PreviewContent::Image(img_preview) => preview_image_body(p, preview, img_preview, hair),
         PreviewContent::Archive(archive) => preview_archive_body(p, preview, archive, hair),
         PreviewContent::Metadata(meta) => preview_metadata_body(p, preview, meta, None, hair),
@@ -1020,8 +1075,13 @@ fn preview_text_body(
             emit(buf.as_str());
         },
         move |s: &AppState, index: usize| {
-            let Some(PreviewContent::Text(tp)) = s.preview.as_ref().map(|pr| &pr.content) else {
-                return el().h(theme::CODE_LINE_HEIGHT);
+            let tp = match s.preview.as_ref().map(|pr| &pr.content) {
+                Some(PreviewContent::Text(tp)) => tp,
+                Some(PreviewContent::Markdown(md)) => match md.source_cache.as_ref() {
+                    Some(tp) => tp,
+                    None => return el().h(theme::CODE_LINE_HEIGHT),
+                },
+                _ => return el().h(theme::CODE_LINE_HEIGHT),
             };
             let Some(line) = tp.lines.get(index) else {
                 return el().h(theme::CODE_LINE_HEIGHT);
@@ -1068,6 +1128,102 @@ fn preview_text_body(
     };
 
     container.child(viewport.child(list))
+}
+
+fn zeropane_markdown_style(p: Palette) -> MarkdownStyle {
+    MarkdownStyle::neutral(true)
+        .text(p.text_primary)
+        .muted(p.text_secondary)
+        .link(p.active_accent)
+        .link_hover(p.icon_folder)
+        .inline_code_bg(p.preview_badge_bg)
+        .inline_code_text(p.code_text)
+        .code_block(p.preview_card_bg, p.border)
+        .code_block_text(p.code_text)
+        .code_block_font(theme::FONT_CODE)
+        .body_font(theme::FONT_BODY)
+        .quote(p.active_accent.alpha(0.65), 2.5, 12.0, p.text_secondary)
+        .rule(p.border)
+        .strong_weight(650.0)
+        .paragraph_margin(0.0, 10.0)
+        .image_margin(12.0, 12.0)
+        .code_margin(10.0, 14.0)
+}
+
+fn preview_markdown_body(
+    p: Palette,
+    preview: &PreviewState,
+    md: &MarkdownPreview,
+    preview_wrap: bool,
+    hair: f32,
+) -> El {
+    if md.mode == MarkdownViewMode::Source
+        && let Some(source_tp) = md.source_cache.as_ref()
+    {
+        return preview_text_body(p, preview, source_tp, preview_wrap, hair);
+    }
+
+    let mut container = col()
+        .key("quick-look-markdown-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0);
+
+    if md.truncated {
+        let shown = fs::format_bytes(md.shown_bytes as u64);
+        let total = fs::format_bytes(md.total_bytes);
+        container = container.child(
+            row()
+                .key("quick-look-truncated")
+                .role("status")
+                .w_full()
+                .px(16.0)
+                .py(6.0)
+                .fill(p.preview_banner_bg)
+                .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+                .child(
+                    text(format!(
+                        "Showing first {shown} of {total} (truncated for fast preview)"
+                    ))
+                    .font(theme::FONT_META)
+                    .color(p.preview_banner_text)
+                    .truncate(),
+                ),
+        );
+    }
+
+    let images = md.images.clone();
+    let style = zeropane_markdown_style(p);
+    let doc = Markdown::from_shared(Arc::clone(&md.source))
+        .key("quick-look-markdown-doc")
+        .scroll_wide(true)
+        .wrap_anywhere(true)
+        .tasks_read_only()
+        .missing_image(MissingImage::AltText)
+        .images(move |src| {
+            images
+                .iter()
+                .find(|(raw, _)| raw == src)
+                .map(|(_, img)| img.clone())
+        })
+        .on_link_tx(|s: &mut AppState, url: &str, tx: &mut rune::Tx| {
+            let _ = s.open_markdown_link(url, tx);
+        })
+        .render(&style);
+
+    let viewport = col()
+        .key(preview.scroll_key())
+        .role("document")
+        .label(format!("Markdown preview of {}", preview.entry_name))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(20.0)
+        .py(16.0)
+        .scroll(ScrollSpec::default())
+        .child(doc);
+
+    container.child(viewport)
 }
 
 fn preview_image_body(
@@ -3067,6 +3223,66 @@ mod tests {
                 .is_none()
         );
         assert!(rt_trunc.find("qa-0").is_some());
+    }
+
+    #[test]
+    fn quick_look_renders_markdown_rich_images_truncation_and_source_toggle() {
+        use crate::preview::{MarkdownPreview, PreviewState};
+        use rune::ImageCache;
+
+        let md_entry = DirEntry::from_parts(
+            "README.md".to_owned(),
+            PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+            EntryKind::File,
+            Some(512_000),
+            "1m ago".to_owned(),
+        );
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let image = cache.rgba(24, 24, vec![140u8; 24 * 24 * 4]);
+        let _ = image.wait();
+
+        let source = concat!(
+            "# Heading\n\n",
+            "A **bold** and *italic* note with [link](https://example.com).\n\n",
+            "| Key | Value |\n| --- | --- |\n| Speed | Fast |\n\n",
+            "![Local](local.png)\n\n",
+            "![Remote](https://example.com/missing.png)\n",
+        );
+
+        let mut state = sample_state();
+        state.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &md_entry,
+            "Markdown document",
+            PreviewContent::Markdown(MarkdownPreview::rendered(
+                source,
+                512_000,
+                true,
+                vec![("local.png".to_owned(), image)],
+            )),
+        ));
+
+        let mut rt = runtime(state);
+        assert!(rt.find("quick-look-markdown-body").is_some());
+        assert!(rt.find("quick-look-markdown-doc").is_some());
+        assert!(rt.find("quick-look-truncated").is_some());
+        assert!(rt.find("quick-look-md-mode").is_some());
+        assert!(rt.find("quick-look-wrap").is_none());
+
+        // Switch to Source mode via header toggle button
+        rt.click("quick-look-md-mode");
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-text-body").is_some());
+        assert!(rt.find("quick-look-truncated").is_some());
+        assert!(rt.find("quick-look-wrap").is_some());
+        assert!(rt.find("quick-look-md-mode").is_some());
+        assert!(rt.find("ql-0").is_some());
+
+        // Switch back to Rendered mode
+        rt.click("quick-look-md-mode");
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-markdown-body").is_some());
+        assert!(rt.find("quick-look-wrap").is_none());
     }
 
     #[test]
