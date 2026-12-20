@@ -713,7 +713,7 @@ fn dual_panes(p: Palette, state: &AppState, hair: f32) -> El {
 
 fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
     if let Some(preview) = state.preview_for(side) {
-        return preview_pane_shell(p, preview, side, hair);
+        return preview_pane_shell(p, preview, state.preview_wrap, side, hair);
     }
 
     let is_active = state.active == side;
@@ -749,7 +749,13 @@ fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
         .child(pane_body(p, state, side, is_active, hair))
 }
 
-fn preview_pane_shell(p: Palette, preview: &PreviewState, side: PaneSide, hair: f32) -> El {
+fn preview_pane_shell(
+    p: Palette,
+    preview: &PreviewState,
+    preview_wrap: bool,
+    side: PaneSide,
+    hair: f32,
+) -> El {
     col()
         .key(side.key_prefix())
         .role("region")
@@ -759,11 +765,11 @@ fn preview_pane_shell(p: Palette, preview: &PreviewState, side: PaneSide, hair: 
         .min_h(0.0)
         .h_full()
         .fill(p.preview_bg)
-        .child(preview_header(p, preview, hair))
-        .child(preview_body(p, preview, hair))
+        .child(preview_header(p, preview, preview_wrap, hair))
+        .child(preview_body(p, preview, preview_wrap, hair))
 }
 
-fn preview_header(p: Palette, preview: &PreviewState, hair: f32) -> El {
+fn preview_header(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: f32) -> El {
     let icon = match preview.entry_kind {
         EntryKind::Parent | EntryKind::Directory => theme::folder_icon(p.icon_folder),
         EntryKind::AppBundle => theme::app_icon(p.icon_app),
@@ -771,6 +777,84 @@ fn preview_header(p: Palette, preview: &PreviewState, hair: f32) -> El {
     };
     let title = format!("Quick Look: {}", preview.entry_name);
     let subtitle = preview.subtitle();
+    let is_text_preview = matches!(preview.content, PreviewContent::Text(_));
+
+    let mut actions = row().key("quick-look-actions").center_y().gap(8.0);
+    if is_text_preview {
+        let wrap_border = if preview_wrap {
+            p.active_accent
+        } else {
+            p.border
+        };
+        let wrap_fill = if preview_wrap {
+            p.preview_badge_hover
+        } else {
+            p.preview_badge_bg
+        };
+        let wrap_text_color = if preview_wrap {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        let wrap_caption = if preview_wrap {
+            "Wrap: On"
+        } else {
+            "Wrap: Off"
+        };
+        let wrap_label = if preview_wrap {
+            "Line Wrap: On (Option+Z)"
+        } else {
+            "Line Wrap: Off (Option+Z)"
+        };
+        actions = actions.child(
+            el().key("quick-look-wrap")
+                .role("button")
+                .label(wrap_label)
+                .checked(preview_wrap)
+                .focusable(true)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(wrap_fill)
+                .hover(p.preview_badge_hover)
+                .press(p.preview_badge_press)
+                .border_sides([hair, hair, hair, hair], wrap_border)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.toggle_preview_wrap(tx);
+                })
+                .child(
+                    text(wrap_caption)
+                        .font(theme::FONT_META)
+                        .color(wrap_text_color)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    actions = actions.child(
+        el().key("quick-look-close")
+            .role("button")
+            .label("Close Preview")
+            .focusable(true)
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(5.0)
+            .fill(p.preview_badge_bg)
+            .hover(p.preview_badge_hover)
+            .press(p.preview_badge_press)
+            .border_sides([hair, hair, hair, hair], p.border)
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                s.close_preview(tx);
+            })
+            .child(
+                text("[Space] Close Preview")
+                    .font(theme::FONT_META)
+                    .color(p.text_secondary)
+                    .a11y_hidden(),
+            ),
+    );
 
     row()
         .key("quick-look-header")
@@ -811,32 +895,10 @@ fn preview_header(p: Palette, preview: &PreviewState, hair: f32) -> El {
                         ),
                 ),
         )
-        .child(
-            el().key("quick-look-close")
-                .role("button")
-                .label("Close Preview")
-                .focusable(true)
-                .h(26.0)
-                .px(10.0)
-                .center()
-                .radius(5.0)
-                .fill(p.preview_badge_bg)
-                .hover(p.preview_badge_hover)
-                .press(p.preview_badge_press)
-                .border_sides([hair, hair, hair, hair], p.border)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    s.close_preview(tx);
-                })
-                .child(
-                    text("[Space] Close Preview")
-                        .font(theme::FONT_META)
-                        .color(p.text_secondary)
-                        .a11y_hidden(),
-                ),
-        )
+        .child(actions)
 }
 
-fn preview_body(p: Palette, preview: &PreviewState, hair: f32) -> El {
+fn preview_body(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: f32) -> El {
     match &preview.content {
         PreviewContent::Loading => {
             preview_status_placeholder(p, "quick-look-loading", "Loading preview…")
@@ -845,7 +907,9 @@ fn preview_body(p: Palette, preview: &PreviewState, hair: f32) -> El {
             preview_status_placeholder(p, "quick-look-empty", "No item selected to preview")
         }
         PreviewContent::Error(message) => preview_error_body(p, message),
-        PreviewContent::Text(text_preview) => preview_text_body(p, preview, text_preview, hair),
+        PreviewContent::Text(text_preview) => {
+            preview_text_body(p, preview, text_preview, preview_wrap, hair)
+        }
         PreviewContent::Image(img_preview) => preview_image_body(p, preview, img_preview, hair),
         PreviewContent::Metadata(meta) => preview_metadata_body(p, preview, meta, None, hair),
     }
@@ -906,6 +970,7 @@ fn preview_text_body(
     p: Palette,
     preview: &PreviewState,
     text_preview: &TextPreview,
+    preview_wrap: bool,
     hair: f32,
 ) -> El {
     let line_count = text_preview.lines.len();
@@ -940,62 +1005,67 @@ fn preview_text_body(
         );
     }
 
-    container.child(
-        col()
-            .key(preview.scroll_key())
-            .role("document")
-            .label(format!("Code preview of {}", preview.entry_name))
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .px(16.0)
-            .py(12.0)
-            .scroll(ScrollSpec::default())
-            .child(
-                col()
+    let mut list = col().growth(GrowthSpec::default());
+    if preview_wrap {
+        list = list.w_full();
+    }
+    let list = list.virtual_rows_version(revision).virtual_rows_key_with(
+        line_count,
+        theme::CODE_LINE_HEIGHT,
+        move |_: &AppState, index: usize, emit: &mut dyn FnMut(&str)| {
+            let mut buf = StackKey::new();
+            let _ = write!(&mut buf, "ql-{index}");
+            emit(buf.as_str());
+        },
+        move |s: &AppState, index: usize| {
+            let Some(PreviewContent::Text(tp)) = s.preview.as_ref().map(|pr| &pr.content) else {
+                return el().h(theme::CODE_LINE_HEIGHT);
+            };
+            let Some(line) = tp.lines.get(index) else {
+                return el().h(theme::CODE_LINE_HEIGHT);
+            };
+            if line.text.is_empty() {
+                return el().w_full().h(theme::CODE_LINE_HEIGHT);
+            }
+            let base_el = if line.spans.is_empty() {
+                text(line.text.as_str())
+                    .font(theme::FONT_CODE)
+                    .color(p.code_text)
+            } else {
+                rich(line.text.as_str(), line.spans.clone())
+                    .font(theme::FONT_CODE)
+                    .color(p.code_text)
+            };
+            if s.preview_wrap {
+                row()
                     .w_full()
-                    .growth(GrowthSpec::default())
-                    .virtual_rows_version(revision)
-                    .virtual_rows_key_with(
-                        line_count,
-                        theme::CODE_LINE_HEIGHT,
-                        move |_: &AppState, index: usize, emit: &mut dyn FnMut(&str)| {
-                            let mut buf = StackKey::new();
-                            let _ = write!(&mut buf, "ql-{index}");
-                            emit(buf.as_str());
-                        },
-                        move |s: &AppState, index: usize| {
-                            let Some(PreviewContent::Text(tp)) =
-                                s.preview.as_ref().map(|pr| &pr.content)
-                            else {
-                                return el().h(theme::CODE_LINE_HEIGHT);
-                            };
-                            let Some(line) = tp.lines.get(index) else {
-                                return el().h(theme::CODE_LINE_HEIGHT);
-                            };
-                            if line.text.is_empty() {
-                                return el().w_full().h(theme::CODE_LINE_HEIGHT);
-                            }
-                            let line_el = if line.spans.is_empty() {
-                                text(line.text.as_str())
-                                    .font(theme::FONT_CODE)
-                                    .color(p.code_text)
-                                    .truncate()
-                            } else {
-                                rich(line.text.as_str(), line.spans.clone())
-                                    .font(theme::FONT_CODE)
-                                    .color(p.code_text)
-                                    .truncate()
-                            };
-                            row()
-                                .w_full()
-                                .h(theme::CODE_LINE_HEIGHT)
-                                .center_y()
-                                .child(line_el)
-                        },
-                    ),
-            ),
-    )
+                    .min_h(theme::CODE_LINE_HEIGHT)
+                    .child(base_el.w_full().min_w(0.0).wrap_anywhere())
+            } else {
+                row()
+                    .h(theme::CODE_LINE_HEIGHT)
+                    .center_y()
+                    .child(base_el.nowrap())
+            }
+        },
+    );
+
+    let mut viewport = col()
+        .key(preview.scroll_key())
+        .role("document")
+        .label(format!("Code preview of {}", preview.entry_name))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(16.0)
+        .py(12.0);
+    viewport = if preview_wrap {
+        viewport.scroll(ScrollSpec::default())
+    } else {
+        viewport.scroll_xy()
+    };
+
+    container.child(viewport.child(list))
 }
 
 fn preview_image_body(
@@ -3448,5 +3518,103 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.bookmarks.is_empty());
         assert!(rt.find("bookmarks-empty").is_some());
+    }
+
+    #[test]
+    fn quick_look_text_wrap_expands_rows_toggles_header_button_and_hides_for_metadata() {
+        let mut rt = runtime(sample_state());
+        let entry = DirEntry::from_parts(
+            "README.md".to_owned(),
+            PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+            EntryKind::File,
+            Some(512),
+            "just now".to_owned(),
+        );
+        let long_line = "This is a deliberately very long Markdown paragraph intended to exceed the opposite Quick Look preview pane width multiple times so soft wrapping expands row height cleanly in Rune.".repeat(2);
+        let text_preview = crate::preview::highlight_text_source(
+            &format!("{long_line}\nshort line"),
+            rune_highlights::Lang::PLAIN,
+            512,
+            false,
+        );
+        rt.state.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &entry,
+            "Markdown document",
+            PreviewContent::Text(text_preview),
+        ));
+        rt.frame(0.0);
+
+        let rect_of = |rt: &Runtime<AppState>, key: &str| -> [f32; 4] {
+            rt.elements()
+                .into_iter()
+                .find(|el| el.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"))
+                .rect
+        };
+
+        // Wrap defaults to On; header toggle is visible, long row wraps taller than one line,
+        // and horizontal scroll max stays 0.
+        assert!(rt.state.preview_wrap);
+        assert!(rt.find("quick-look-wrap").is_some());
+        let wrapped_rect = rect_of(&rt, "ql-0");
+        let short_rect = rect_of(&rt, "ql-1");
+        assert!(
+            wrapped_rect[3] > theme::CODE_LINE_HEIGHT * 1.5,
+            "expected wrapped row 0 to span multiple lines, got height {}",
+            wrapped_rect[3]
+        );
+        assert!(
+            (short_rect[3] - theme::CODE_LINE_HEIGHT).abs() < 1.0,
+            "expected short row 1 height ~{}, got {}",
+            theme::CODE_LINE_HEIGHT,
+            short_rect[3]
+        );
+        let (wrapped_max_x, _) = rt
+            .scroll_max_f64("preview-right-scroll")
+            .expect("wrapped scroll max");
+        assert!(
+            wrapped_max_x <= 1.0,
+            "expected no horizontal overflow when wrap is on, got max_x={wrapped_max_x}"
+        );
+
+        // Clicking Wrap toggles to Off; row 0 collapses back to single-line height and enables horizontal scroll.
+        rt.click("quick-look-wrap");
+        rt.frame(0.0);
+        assert!(!rt.state.preview_wrap);
+        let unwrapped_rect = rect_of(&rt, "ql-0");
+        assert!(
+            (unwrapped_rect[3] - theme::CODE_LINE_HEIGHT).abs() < 1.0,
+            "expected unwrapped row 0 height ~{}, got {}",
+            theme::CODE_LINE_HEIGHT,
+            unwrapped_rect[3]
+        );
+        let (unwrapped_max_x, _) = rt
+            .scroll_max_f64("preview-right-scroll")
+            .expect("unwrapped scroll max");
+        assert!(
+            unwrapped_max_x > 100.0,
+            "expected unwrapped long line to enable horizontal scrolling, got max_x={unwrapped_max_x}"
+        );
+
+        // Switching to a metadata preview hides the Wrap header toggle cleanly.
+        rt.update(|s, _| {
+            s.preview = Some(PreviewState::ready(
+                PaneSide::Right,
+                &entry,
+                "Binary file",
+                PreviewContent::Metadata(MetadataPreview {
+                    kind_label: "Binary file".to_owned(),
+                    size_label: "512 B".to_owned(),
+                    modified_label: "just now".to_owned(),
+                    permissions_label: "rw-r--r-- (0644)".to_owned(),
+                    item_count_label: None,
+                    display_path: "~/Projects/zeropane/README.md".to_owned(),
+                    note: None,
+                }),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("quick-look-wrap").is_none());
     }
 }

@@ -189,7 +189,10 @@ pub const FONT_BODY: TextStyle = TextStyle::new(13.0, 400.0);
 pub const FONT_META: TextStyle = TextStyle::new(11.5, 400.0);
 pub const FONT_HEADER: TextStyle = TextStyle::new(11.5, 500.0);
 pub const FONT_PREVIEW_TITLE: TextStyle = TextStyle::new(13.5, 600.0);
-pub const FONT_CODE: TextStyle = TextStyle::new(12.5, 400.0).mono();
+pub const FONT_CODE: TextStyle = TextStyle {
+    line_height: CODE_LINE_HEIGHT,
+    ..TextStyle::new(12.5, 400.0).mono()
+};
 
 // Layout dimensions
 pub const TITLEBAR_HEIGHT: f32 = 34.0;

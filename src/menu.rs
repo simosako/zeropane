@@ -91,6 +91,15 @@ pub fn build_native_menu_items_with_quick_access(
             tx.instant();
         },
     ));
+    items.push(menu_item_with_shortcut(
+        "Wrap Preview Lines",
+        "view-toggle-preview-wrap",
+        "View",
+        "alt+z",
+        |state, tx| {
+            state.toggle_preview_wrap(tx);
+        },
+    ));
 
     // Go menu.
     items.push(menu_item_with_shortcut(
@@ -288,6 +297,7 @@ mod tests {
             ("file-new-folder", "File", "shift+super+n"),
             ("view-quick-filter", "View", "super+f"),
             ("view-toggle-hidden", "View", "shift+super+period"),
+            ("view-toggle-preview-wrap", "View", "alt+z"),
             ("go-back", "Go", "super+bracketleft"),
             ("go-forward", "Go", "super+bracketright"),
             ("go-bookmarks", "Go", "super+b"),

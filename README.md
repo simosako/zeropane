@@ -58,7 +58,7 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 ## Features
 
 - **Dual-Pane Browsing** — Browse two independent directories side by side and copy or move files directly across panes.
-- **Opposite-Pane Quick Look** — Preview syntax-highlighted source code, scaled images, or file metadata in the opposite pane without losing its directory state.
+- **Opposite-Pane Quick Look** — Preview syntax-highlighted source code and plain text (with toggleable line wrapping), scaled images, or file metadata in the opposite pane without losing its directory state.
 - **Native File Operations** — Copy, move, inline rename (including APFS case-only renames), create folders, resolve destination conflicts inline, use Finder-compatible clipboard copy/paste/move, and delete safely to the macOS Trash.
 - **Multi-Selection & Context Menus** — Select multiple items per pane for batch operations and use native macOS right-click context menus.
 - **Fast Navigation & Organization** — Navigate with per-pane Back/Forward history, an in-memory quick filter, type-ahead filename jump, Go to Folder path entry, independent per-pane sorting, dotfiles toggle, a Bookmarks & Quick Access popover, and a macOS Dock right-click bookmarks menu that opens folders directly in the left pane.
@@ -88,6 +88,7 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 | Shortcut | Action |
 | --- | --- |
 | `Space` | Toggle opposite-pane Quick Look preview |
+| `⌥Z` | Toggle line wrapping in Quick Look text/code previews (persisted, on by default) |
 | `⌘F` | Open inline in-memory quick filter (`↑`/`↓` browse, `Return` open, `⇧Return` focus list, `Esc` clear) |
 | `⌘B` | Toggle Bookmarks & Quick Access popover (`↑`/`↓` select, `Return` or `1`–`9` jump, `Backspace` remove, `Esc` close) |
 | `⌘D` | Toggle bookmark for the active pane's current directory |

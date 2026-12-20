@@ -323,6 +323,8 @@ pub struct AppState {
     pub active: PaneSide,
     /// Whether Unix dotfiles (entries starting with `.`, excluding `..`) are displayed. Defaults to `true`.
     pub show_hidden: bool,
+    /// Whether Quick Look text and source previews wrap long lines by default. Defaults to `true`.
+    pub preview_wrap: bool,
     pub home_dir: Option<PathBuf>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub status_notice: Option<String>,
@@ -420,6 +422,7 @@ impl AppState {
             right,
             active: PaneSide::Left,
             show_hidden: persisted.show_hidden,
+            preview_wrap: persisted.preview_wrap,
             home_dir,
             app_handle,
             status_notice: None,
@@ -464,6 +467,7 @@ impl AppState {
             right,
             active,
             show_hidden: true,
+            preview_wrap: true,
             home_dir,
             app_handle: None,
             status_notice: None,
@@ -649,6 +653,27 @@ impl AppState {
             tx.scroll_to_instant(target.scroll_key(), 0.0, saved_y);
             tx.instant();
         }
+    }
+
+    /// Toggles soft line wrapping for Quick Look text and source code previews (`⌥Z`).
+    pub fn toggle_preview_wrap(&mut self, tx: &mut Tx) {
+        if self.pending_conflict.is_some() {
+            return;
+        }
+        self.preview_wrap = !self.preview_wrap;
+        if let Some(preview) = self.preview.as_mut() {
+            preview.revision = preview.revision.wrapping_add(1);
+            if self.preview_wrap {
+                tx.scroll_to_instant(preview.scroll_key(), 0.0, 0.0);
+            }
+        }
+        self.status_notice = Some(if self.preview_wrap {
+            "Preview line wrap: On".to_owned()
+        } else {
+            "Preview line wrap: Off".to_owned()
+        });
+        self.flush_persisted_state();
+        tx.instant();
     }
 
     /// Refreshes the open Quick Look preview to track the active pane's current selection.
@@ -1693,6 +1718,7 @@ impl AppState {
     pub fn persisted_snapshot(&self) -> PersistedState {
         PersistedState {
             show_hidden: self.show_hidden,
+            preview_wrap: self.preview_wrap,
             left_dir: Some(self.left.cwd.clone()),
             right_dir: Some(self.right.cwd.clone()),
             left_sort: self.left.sort,
@@ -3098,6 +3124,7 @@ impl AppState {
 
         let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
         let shift_only = ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
+        let alt_only = ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift;
         let type_ahead_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
         let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
         let cmd_shift_only = ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt;
@@ -3255,6 +3282,10 @@ impl AppState {
         }
         if cmd_shift_only && is_period_key(&ev.key, tx.key_base()) {
             self.toggle_show_hidden(tx);
+            return true;
+        }
+        if alt_only && is_letter_key(&ev.key, tx.key_base(), 'z') {
+            self.toggle_preview_wrap(tx);
             return true;
         }
         if cmd_ctrl_only && is_digit_key(&ev.key, tx.key_base(), '1') {
@@ -3585,6 +3616,7 @@ fn is_letter_key(key: &Key, key_base: Option<char>, target: char) -> bool {
         return true;
     }
     matches!(key, Key::Command(c) if c.eq_ignore_ascii_case(&target))
+        || matches!(key, Key::Text(s) if s.len() == 1 && s.as_bytes()[0].eq_ignore_ascii_case(&(target as u8)))
 }
 
 fn is_period_key(key: &Key, key_base: Option<char>) -> bool {
@@ -6217,6 +6249,7 @@ mod tests {
 
         let seeded = PersistedState {
             show_hidden: false,
+            preview_wrap: false,
             left_dir: Some(left.clone()),
             right_dir: Some(missing),
             left_sort: SortSpec::new(SortColumn::Size, SortDirection::Descending),
@@ -6515,6 +6548,70 @@ mod tests {
         rt.update(|s, tx| s.reopen_window(tx));
         assert!(!rt.state.window_closed);
         assert_eq!(rt.state.right.item_count(), 4);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_wrap_toggle_persists_bumps_revision_and_respects_inline_edit_and_conflict() {
+        let (root, left, right) = temp_workspace("preview-wrap-toggle");
+        std::fs::write(left.join("notes.md"), "long line\n").expect("write notes");
+        let state_file = root.join("state.conf");
+
+        let mut state = real_dir_state(&left, &right);
+        state.persistence_path = Some(state_file.clone());
+        let spec = AppSpec::new("test", (1200.0, 760.0), fixture_state, crate::ui::view);
+        let mut rt = App::new(spec)
+            .init(move || state)
+            .on_key_capture(AppState::on_key_capture)
+            .headless_runtime((1200.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.state.preview_wrap, "preview wrap must default to true");
+
+        // Open Quick Look on notes.md.
+        let _ = rt.state.left.select_index(1);
+        rt.update(|s, tx| s.toggle_preview(tx));
+        rt.frame(0.0);
+        let rev_before = rt.state.preview.as_ref().expect("preview open").revision;
+
+        // Option+Z toggles wrap off, bumps preview revision, and persists to state.conf.
+        let alt_mods = Mods {
+            alt: true,
+            ..Default::default()
+        };
+        send_key(&mut rt, Key::Text("z".into()), alt_mods);
+        assert!(!rt.state.preview_wrap);
+        assert_eq!(
+            rt.state.preview.as_ref().expect("preview open").revision,
+            rev_before + 1
+        );
+        assert!(!state_store::load_from_path(&state_file).preview_wrap);
+
+        // Option+Z again toggles wrap back on and persists true.
+        send_key(&mut rt, Key::Text("z".into()), alt_mods);
+        assert!(rt.state.preview_wrap);
+        assert!(state_store::load_from_path(&state_file).preview_wrap);
+
+        // Pending conflict banner suppresses toggle cleanly.
+        rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
+            kind: TransferKind::Copy,
+            src: left.join("notes.md"),
+            dst_dir: right.clone(),
+            target_name: "notes.md".to_owned(),
+            allow_overwrite: true,
+        }));
+        send_key(&mut rt, Key::Text("z".into()), alt_mods);
+        assert!(rt.state.preview_wrap);
+        rt.state.pending_conflict = None;
+
+        // Inline path-jump focus lets text editing retain priority over Option+Z.
+        rt.update(|s, tx| s.open_path_jump(tx));
+        rt.frame(0.0);
+        send_key(&mut rt, Key::Text("z".into()), alt_mods);
+        assert!(
+            rt.state.preview_wrap,
+            "Option+Z must not toggle preview wrap while an inline text field has focus"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

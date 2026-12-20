@@ -28,6 +28,7 @@ static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistedState {
     pub show_hidden: bool,
+    pub preview_wrap: bool,
     pub left_dir: Option<PathBuf>,
     pub right_dir: Option<PathBuf>,
     pub left_sort: SortSpec,
@@ -40,6 +41,7 @@ impl Default for PersistedState {
     fn default() -> Self {
         Self {
             show_hidden: true,
+            preview_wrap: true,
             left_dir: None,
             right_dir: None,
             left_sort: SortSpec::default(),
@@ -121,6 +123,7 @@ pub fn serialize_state(state: &PersistedState) -> String {
     out.push_str("# zeropane state v1\n");
     let _ = writeln!(out, "version={FORMAT_VERSION}");
     let _ = writeln!(out, "show_hidden={}", state.show_hidden);
+    let _ = writeln!(out, "preview_wrap={}", state.preview_wrap);
     if let Some((w, h)) = state.window_size {
         let (cw, ch) = clamp_window_size(w, h);
         let _ = writeln!(out, "window_size={cw}x{ch}");
@@ -178,6 +181,11 @@ pub fn parse_state(contents: &str) -> PersistedState {
             "show_hidden" => match value {
                 "true" => state.show_hidden = true,
                 "false" => state.show_hidden = false,
+                _ => {}
+            },
+            "preview_wrap" => match value {
+                "true" => state.preview_wrap = true,
+                "false" => state.preview_wrap = false,
                 _ => {}
             },
             "window_size" => {
@@ -331,6 +339,7 @@ mod tests {
     fn round_trip_preserves_unicode_special_chars_sort_and_bookmarks() {
         let original = PersistedState {
             show_hidden: false,
+            preview_wrap: false,
             left_dir: Some(PathBuf::from("/Users/sim/ドキュメント/Work Space")),
             right_dir: Some(PathBuf::from("/Users/sim/dir\\with\\slash\nline")),
             left_sort: SortSpec::new(SortColumn::Modified, SortDirection::Descending),
@@ -357,6 +366,7 @@ version=99
 unknown_key=ignore_me
 show_hidden=invalid_bool
 show_hidden=false
+preview_wrap=invalid_bool
 window_size=100x99999
 left_dir=/Users/sim/Projects
 right_dir=
@@ -373,6 +383,7 @@ bookmark=/Users/sim/B
 
         let parsed = parse_state(&raw);
         assert!(!parsed.show_hidden);
+        assert!(parsed.preview_wrap);
         assert_eq!(parsed.window_size, Some((640, 2560)));
         assert_eq!(parsed.left_dir, Some(PathBuf::from("/Users/sim/Projects")));
         assert_eq!(parsed.right_dir, None);
@@ -396,6 +407,7 @@ bookmark=/Users/sim/B
 
         let first = PersistedState {
             show_hidden: false,
+            preview_wrap: false,
             left_dir: Some(PathBuf::from("/tmp")),
             right_dir: Some(PathBuf::from("/Applications")),
             left_sort: SortSpec::new(SortColumn::Name, SortDirection::Descending),
