@@ -27,8 +27,11 @@ use crate::preview::{
 };
 use crate::theme::{self, Palette};
 
-/// Bottom status bar shortcut hint text.
+/// Bottom status bar shortcut hint text in normal browsing mode.
 pub const STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane  [Space] Quick Look  [F2] Rename  [F5] Copy  [F6] Move  [F7] New Folder  [F8 / ⌘⌫] Trash";
+
+/// Bottom status bar shortcut hint text while inline direct path editing is active.
+pub const PATH_JUMP_STATUS_HINTS: &str = "[Return] Go   [Esc] Cancel";
 
 /// Root view for the zeropane window.
 #[must_use]
@@ -43,8 +46,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .w_full()
         .h_full()
         .fill(p.pane_bg)
-        .child(titlebar(p, insets, hair))
-        .child(top_bar(p, state, hair))
+        .child(titlebar(p, state, insets, hair))
         .child(dual_panes(p, state, hair));
 
     if let Some(conflict) = &state.pending_conflict {
@@ -62,7 +64,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     root
 }
 
-fn titlebar(p: Palette, insets: rune::ChromeInsets, hair: f32) -> El {
+fn titlebar(p: Palette, state: &AppState, insets: rune::ChromeInsets, hair: f32) -> El {
     let leading = if insets.leading > 0.0 {
         insets.leading + 16.0
     } else {
@@ -70,60 +72,34 @@ fn titlebar(p: Palette, insets: rune::ChromeInsets, hair: f32) -> El {
     };
     let trailing = insets.trailing.max(14.0);
 
-    row()
-        .key("titlebar")
-        .w_full()
-        .h(theme::TITLEBAR_HEIGHT)
-        .pl(leading)
-        .pr(trailing)
-        .center_y()
-        .fill(p.titlebar_bg)
-        .border_sides([0.0, 0.0, hair, 0.0], p.border)
-        .window_drag()
-        .child(
-            text("zeropane")
-                .key("window-title")
-                .font(theme::FONT_TITLE)
-                .color(p.text_primary),
-        )
-}
+    let mut controls = row().key("titlebar-trailing").center_y().gap(8.0);
+    if !state.show_hidden {
+        controls = controls.child(
+            el().key("hidden-files-indicator")
+                .role("button")
+                .label("Hidden files off — click or press Shift+Command+Period to show")
+                .focusable(true)
+                .h(22.0)
+                .px(8.0)
+                .center()
+                .radius(5.0)
+                .fill(p.row_selected_inactive)
+                .hover(p.row_hover)
+                .press(p.row_press)
+                .border_sides([hair, hair, hair, hair], p.border)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.toggle_show_hidden(tx);
+                })
+                .child(
+                    text("Hidden Off")
+                        .key("hidden-files-indicator-text")
+                        .font(theme::FONT_META)
+                        .color(p.text_secondary)
+                        .a11y_hidden(),
+                ),
+        );
+    }
 
-fn top_bar(p: Palette, state: &AppState, hair: f32) -> El {
-    let pane_badge = match state.active {
-        PaneSide::Left => "Left Pane",
-        PaneSide::Right => "Right Pane",
-    };
-
-    let left_content = if let Some(jump) = &state.path_jump {
-        top_bar_path_jump(p, state, jump)
-    } else {
-        let active_pane = state.active_pane();
-        let title = fs::dir_title(&active_pane.cwd);
-        let display_path = state.display_path(state.active);
-        let breadcrumb = format!("{title}  —  {display_path}");
-
-        row()
-            .key("top-bar-path")
-            .grow(1.0)
-            .min_w(0.0)
-            .h(26.0)
-            .px(6.0)
-            .radius(5.0)
-            .center_y()
-            .gap(8.0)
-            .hover_fill(p.row_hover)
-            .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.open_path_jump(tx))
-            .child(theme::folder_icon(p.icon_folder))
-            .child(
-                text(breadcrumb)
-                    .key("active-path-label")
-                    .font(theme::FONT_LABEL)
-                    .color(p.text_primary)
-                    .truncate(),
-            )
-    };
-
-    let mut trailing = row().key("top-bar-trailing").center_y().gap(8.0);
     let popover_open = state.bookmarks_popover.is_some();
     let active_bookmarked = state.is_active_dir_bookmarked();
     let trigger_border = if popover_open {
@@ -141,7 +117,7 @@ fn top_bar(p: Palette, state: &AppState, hair: f32) -> El {
     } else {
         p.text_secondary
     };
-    trailing = trailing.child(
+    controls = controls.child(
         row()
             .key("bookmarks-trigger")
             .role("button")
@@ -172,62 +148,34 @@ fn top_bar(p: Palette, state: &AppState, hair: f32) -> El {
                     .a11y_hidden(),
             ),
     );
-    if !state.show_hidden {
-        trailing = trailing.child(
-            el().key("hidden-files-indicator")
-                .role("button")
-                .label("Hidden files off — click or press Shift+Command+Period to show")
-                .focusable(true)
-                .h(22.0)
-                .px(8.0)
-                .center()
-                .radius(5.0)
-                .fill(p.row_selected_inactive)
-                .hover(p.row_hover)
-                .press(p.row_press)
-                .border_sides([hair, hair, hair, hair], p.border)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    s.toggle_show_hidden(tx);
-                })
-                .child(
-                    text("Hidden Off")
-                        .key("hidden-files-indicator-text")
-                        .font(theme::FONT_META)
-                        .color(p.text_secondary)
-                        .a11y_hidden(),
-                ),
-        );
-    }
-    trailing = trailing.child(
-        el().key("active-pane-badge")
-            .role("status")
-            .label(format!("Active: {pane_badge}"))
-            .h(22.0)
-            .px(8.0)
-            .center()
-            .radius(5.0)
-            .fill(p.row_selected_inactive)
-            .child(
-                text(pane_badge)
-                    .key("active-pane-badge-text")
-                    .font(theme::FONT_META)
-                    .color(p.text_secondary)
-                    .a11y_hidden(),
-            ),
-    );
 
     row()
-        .key("top-bar")
+        .key("titlebar")
         .w_full()
-        .h(theme::TOOLBAR_HEIGHT)
-        .px(14.0)
+        .h(theme::TITLEBAR_HEIGHT)
+        .pl(leading)
+        .pr(trailing)
         .gap(10.0)
         .center_y()
-        .justify_between()
-        .fill(p.toolbar_bg)
+        .fill(p.titlebar_bg)
         .border_sides([0.0, 0.0, hair, 0.0], p.border)
-        .child(left_content)
-        .child(trailing)
+        .child(
+            row()
+                .key("titlebar-drag")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .center_y()
+                .window_drag()
+                .child(
+                    text("zeropane")
+                        .key("window-title")
+                        .font(theme::FONT_TITLE)
+                        .color(p.text_primary)
+                        .truncate(),
+                ),
+        )
+        .child(controls)
 }
 
 fn bookmarks_backdrop() -> El {
@@ -635,22 +583,22 @@ fn popover_digit_badge(p: Palette, digit: &str, is_selected: bool) -> El {
         )
 }
 
-fn top_bar_path_jump(p: Palette, state: &AppState, jump: &PathJumpMeta) -> El {
+fn pane_path_jump(p: Palette, state: &AppState, jump: &PathJumpMeta) -> El {
     let border_color = if jump.error.is_some() {
         p.error_border
     } else {
         p.active_accent
     };
 
-    let mut box_row = row()
+    row()
         .key("path-jump-bar")
         .grow(1.0)
         .min_w(0.0)
         .h(26.0)
-        .px(8.0)
+        .px(6.0)
         .gap(8.0)
         .center_y()
-        .radius(6.0)
+        .radius(5.0)
         .fill(p.pane_bg)
         .border(1.0, border_color)
         .child(theme::folder_icon(p.icon_folder))
@@ -678,26 +626,7 @@ fn top_bar_path_jump(p: Palette, state: &AppState, jump: &PathJumpMeta) -> El {
                         false
                     }
                 }),
-        );
-
-    if let Some(err) = &jump.error {
-        box_row = box_row.child(
-            text(err)
-                .key("path-jump-error")
-                .font(theme::FONT_META)
-                .color(p.error_text)
-                .truncate(),
-        );
-    } else {
-        box_row = box_row.child(
-            text("[Return] Go   [Esc] Cancel")
-                .key("path-jump-hints")
-                .font(theme::FONT_META)
-                .color(p.text_muted),
-        );
-    }
-
-    box_row
+        )
 }
 
 fn dual_panes(p: Palette, state: &AppState, hair: f32) -> El {
@@ -723,11 +652,6 @@ fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
     }
 
     let is_active = state.active == side;
-    let path_label = state.display_path(side);
-    let header_key = match side {
-        PaneSide::Left => "pane-left-header",
-        PaneSide::Right => "pane-right-header",
-    };
 
     col()
         .key(side.key_prefix())
@@ -742,16 +666,7 @@ fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
         .h_full()
         .fill(p.pane_bg)
         .on_press(move |s: &mut AppState| s.set_active_pane(side))
-        .child(pane_header(
-            p,
-            side,
-            header_key,
-            &path_label,
-            is_active,
-            state.pane(side).can_go_back(),
-            state.pane(side).can_go_forward(),
-            hair,
-        ))
+        .child(pane_header(p, state, side, hair))
         .child(pane_body(p, state, side, is_active, hair))
 }
 
@@ -2462,17 +2377,12 @@ fn metadata_row(p: Palette, label: &'static str, value: &str) -> El {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pane_header(
-    p: Palette,
-    side: PaneSide,
-    key: &'static str,
-    path_label: &str,
-    is_active: bool,
-    can_back: bool,
-    can_forward: bool,
-    hair: f32,
-) -> El {
+fn pane_header(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
+    let is_active = state.active == side;
+    let pane = state.pane(side);
+    let can_back = pane.can_go_back();
+    let can_forward = pane.can_go_forward();
+    let path_label = state.display_path(side);
     let indicator_color = if is_active {
         p.active_accent
     } else {
@@ -2488,9 +2398,19 @@ fn pane_header(
     } else {
         p.text_secondary
     };
-    let (back_key, forward_key) = match side {
-        PaneSide::Left => ("pane-left-back", "pane-left-forward"),
-        PaneSide::Right => ("pane-right-back", "pane-right-forward"),
+    let (key, back_key, forward_key, path_key) = match side {
+        PaneSide::Left => (
+            "pane-left-header",
+            "pane-left-back",
+            "pane-left-forward",
+            "pane-left-path",
+        ),
+        PaneSide::Right => (
+            "pane-right-header",
+            "pane-right-back",
+            "pane-right-forward",
+            "pane-right-path",
+        ),
     };
 
     let nav_button = |btn_key: &'static str,
@@ -2535,6 +2455,40 @@ fn pane_header(
         )
     };
 
+    let path_area = if let Some(jump) = state
+        .path_jump
+        .as_ref()
+        .filter(|jump| jump.target_pane == side)
+    {
+        pane_path_jump(p, state, jump)
+    } else {
+        row()
+            .key(path_key)
+            .role("button")
+            .label(format!("Edit path: {path_label}"))
+            .grow(1.0)
+            .min_w(0.0)
+            .h(26.0)
+            .px(6.0)
+            .radius(5.0)
+            .center_y()
+            .gap(8.0)
+            .hover_fill(p.row_hover)
+            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                s.open_path_jump_for(side, tx);
+            })
+            .child(theme::folder_icon(folder_color))
+            .child(
+                text(path_label)
+                    .key("pane-path")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(theme::FONT_LABEL)
+                    .color(text_color)
+                    .truncate(),
+            )
+    };
+
     row()
         .key(key)
         .w_full()
@@ -2565,16 +2519,7 @@ fn pane_header(
                     false,
                 )),
         )
-        .child(theme::folder_icon(folder_color))
-        .child(
-            text(path_label)
-                .key("pane-path")
-                .grow(1.0)
-                .min_w(0.0)
-                .font(theme::FONT_LABEL)
-                .color(text_color)
-                .truncate(),
-        )
+        .child(path_area)
 }
 
 /// Renders the pane's interior body.
@@ -3545,9 +3490,19 @@ fn conflict_banner(p: Palette, state: &AppState, conflict: &ConflictPrompt, hair
         .child(actions)
 }
 
+fn status_shortcut_hints(state: &AppState) -> &'static str {
+    if state.path_jump.is_some() {
+        PATH_JUMP_STATUS_HINTS
+    } else {
+        STATUS_SHORTCUT_HINTS
+    }
+}
+
 fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
     let summary = format_status_summary(state);
-    let summary_color = if state.rename.as_ref().is_some_and(|r| r.error.is_some()) {
+    let has_error = state.rename.as_ref().is_some_and(|r| r.error.is_some())
+        || state.path_jump.as_ref().is_some_and(|j| j.error.is_some());
+    let summary_color = if has_error {
         p.error_text
     } else {
         p.text_secondary
@@ -3574,7 +3529,7 @@ fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
                 .truncate(),
         )
         .child(
-            text(STATUS_SHORTCUT_HINTS)
+            text(status_shortcut_hints(state))
                 .key("status-shortcuts")
                 .font(theme::FONT_META)
                 .color(p.text_muted),
@@ -3582,6 +3537,9 @@ fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
 }
 
 fn format_status_summary(state: &AppState) -> String {
+    if let Some(error) = state.path_jump.as_ref().and_then(|j| j.error.as_deref()) {
+        return error.to_owned();
+    }
     if let Some(notice) = &state.status_notice {
         return notice.clone();
     }
@@ -3725,7 +3683,12 @@ mod tests {
     fn renders_dual_pane_chrome_and_updates_status_on_tab_switch() {
         let mut rt = runtime(sample_state());
 
-        assert!(rt.find("top-bar").is_some());
+        assert!(rt.find("titlebar").is_some());
+        assert!(rt.find("titlebar-drag").is_some());
+        assert!(rt.find("titlebar-trailing").is_some());
+        assert!(rt.find("bookmarks-trigger").is_some());
+        assert!(rt.find("top-bar").is_none());
+        assert!(rt.find("active-pane-badge").is_none());
         assert!(rt.find("pane-left").is_some());
         assert!(rt.find("pane-right").is_some());
         assert!(rt.find("status-bar").is_some());
@@ -4232,11 +4195,13 @@ mod tests {
             Some(root.clone()),
         ));
 
-        // Closed by default: breadcrumb is visible and text_input is unmounted.
-        assert!(rt.find("active-path-label").is_some());
+        // Closed by default: both pane paths are clickable and text_input is unmounted.
+        assert!(rt.find("pane-left-path").is_some());
+        assert!(rt.find("pane-right-path").is_some());
         assert!(rt.find(PATH_JUMP_INPUT_KEY).is_none());
+        assert_eq!(status_shortcut_hints(&rt.state), STATUS_SHORTCUT_HINTS);
 
-        // Shift+Cmd+G opens the inline top-bar path editor.
+        // Shift+Cmd+G opens the inline pane-header path editor on the active left pane.
         let cmd_shift = Mods {
             cmd: true,
             shift: true,
@@ -4249,9 +4214,13 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("path-jump-bar").is_some());
         assert!(rt.find(PATH_JUMP_INPUT_KEY).is_some());
-        assert!(rt.find("path-jump-hints").is_some());
+        assert!(rt.find("pane-left-path").is_none());
+        assert!(rt.find("pane-right-path").is_some());
+        assert!(rt.find("pane-left-back").is_some());
+        assert!(rt.find("pane-left-forward").is_some());
+        assert_eq!(status_shortcut_hints(&rt.state), PATH_JUMP_STATUS_HINTS);
 
-        // Typing a non-existent path and pressing Enter shows inline error and keeps input open.
+        // Typing a non-existent path and pressing Enter surfaces error in status bar and keeps input open.
         rt.key(KeyEvent {
             key: Key::Text("~/no-such-folder".to_owned()),
             mods: Mods::default(),
@@ -4262,10 +4231,10 @@ mod tests {
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert!(rt.find("path-jump-error").is_some());
+        assert!(format_status_summary(&rt.state).contains("Path not found"));
         assert!(rt.find(PATH_JUMP_INPUT_KEY).is_some());
 
-        // Escape cancels path editing cleanly and restores the breadcrumb.
+        // Escape cancels path editing cleanly and restores the pane path and normal hints.
         rt.key(KeyEvent {
             key: Key::Escape,
             mods: Mods::default(),
@@ -4273,17 +4242,46 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.path_jump.is_none());
         assert!(rt.find(PATH_JUMP_INPUT_KEY).is_none());
-        assert!(rt.find("active-path-label").is_some());
+        assert!(rt.find("pane-left-path").is_some());
+        assert_eq!(status_shortcut_hints(&rt.state), STATUS_SHORTCUT_HINTS);
 
-        // Cmd+L opens again; typing "~/dest" and pressing Enter navigates left pane.
+        // Clicking the inactive right pane's path activates right pane and opens inline editing there.
+        rt.click("pane-right-path");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, PaneSide::Right);
+        assert_eq!(
+            rt.state.path_jump.as_ref().map(|j| j.target_pane),
+            Some(PaneSide::Right)
+        );
+        assert!(rt.find("pane-right-path").is_none());
+        assert!(rt.find("pane-left-path").is_some());
+        assert!(rt.find(PATH_JUMP_INPUT_KEY).is_some());
+        assert_eq!(status_shortcut_hints(&rt.state), PATH_JUMP_STATUS_HINTS);
+
+        // Typing "~/dest" and pressing Enter navigates right pane only and closes editor.
         rt.key(KeyEvent {
-            key: Key::Command('l'),
-            mods: Mods {
-                cmd: true,
-                ..Mods::default()
-            },
+            key: Key::Text("~/dest".to_owned()),
+            mods: Mods::default(),
         });
         rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.path_jump.is_none());
+        assert_eq!(rt.state.right.cwd, target);
+        assert_eq!(rt.state.left.cwd, root);
+        assert_eq!(status_shortcut_hints(&rt.state), STATUS_SHORTCUT_HINTS);
+
+        // Clicking left pane's path activates left pane, edits left path, and navigates left pane.
+        rt.click("pane-left-path");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert_eq!(
+            rt.state.path_jump.as_ref().map(|j| j.target_pane),
+            Some(PaneSide::Left)
+        );
         rt.key(KeyEvent {
             key: Key::Text("~/dest".to_owned()),
             mods: Mods::default(),
@@ -4296,9 +4294,34 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.path_jump.is_none());
         assert_eq!(rt.state.left.cwd, target);
-        assert_eq!(rt.state.right.cwd, root);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_bar_switches_hints_and_prioritizes_path_jump_errors() {
+        let mut state = sample_state();
+        state.status_notice = Some("Refreshed".to_owned());
+        assert_eq!(status_shortcut_hints(&state), STATUS_SHORTCUT_HINTS);
+        assert_eq!(format_status_summary(&state), "Refreshed");
+
+        state.path_jump = Some(PathJumpMeta {
+            target_pane: PaneSide::Left,
+            error: None,
+        });
+        assert_eq!(status_shortcut_hints(&state), PATH_JUMP_STATUS_HINTS);
+        assert_eq!(format_status_summary(&state), "Refreshed");
+
+        state.path_jump = Some(PathJumpMeta {
+            target_pane: PaneSide::Left,
+            error: Some("Path not found: ~/missing".to_owned()),
+        });
+        assert_eq!(status_shortcut_hints(&state), PATH_JUMP_STATUS_HINTS);
+        assert_eq!(format_status_summary(&state), "Path not found: ~/missing");
+
+        let rt = runtime(state);
+        assert!(rt.find("status-shortcuts").is_some());
+        assert!(rt.find("status-summary").is_some());
     }
 
     #[test]
@@ -4849,11 +4872,11 @@ mod tests {
         ];
         let mut rt = runtime(state);
 
-        // Popover starts closed; top-bar trigger is visible.
+        // Popover starts closed; titlebar trigger is visible.
         assert!(rt.find("bookmarks-trigger").is_some());
         assert!(rt.find("bookmarks-popover").is_none());
 
-        // Clicking top-bar trigger opens the anchored popover and backdrop.
+        // Clicking titlebar trigger opens the anchored popover and backdrop.
         rt.click("bookmarks-trigger");
         rt.frame(0.0);
         assert!(rt.state.bookmarks_popover.is_some());

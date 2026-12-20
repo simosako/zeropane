@@ -43,7 +43,7 @@ const IMAGE_DECODE_SCALE: f32 = 2.0;
 /// Idle window after which the type-ahead filename query resets lazily on the next keystroke.
 pub const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(700);
 
-/// Stable element key for the inline top-bar direct path navigation text input.
+/// Stable element key for the inline pane-header direct path navigation text input.
 pub const PATH_JUMP_INPUT_KEY: &str = "path-jump-input";
 
 /// Stable element key for the inline filename rename text input inside the active selected row.
@@ -341,7 +341,7 @@ pub struct AppState {
     pub status_notice: Option<String>,
     /// User-saved bookmarked directories (ordered, deduplicated, capped at `MAX_BOOKMARKS`).
     pub bookmarks: Vec<PathBuf>,
-    /// Active Bookmarks popover state (when open via `⌘B` or top-bar button).
+    /// Active Bookmarks popover state (when open via `⌘B` or titlebar button).
     pub bookmarks_popover: Option<BookmarksPopoverState>,
     /// Last non-maximized/non-fullscreen logical window size reported by `App::on_window_geometry`.
     pub window_size: Option<(u32, u32)>,
@@ -354,7 +354,7 @@ pub struct AppState {
     pub active_op: Option<ActiveOp>,
     /// Pending destination name conflict awaiting user resolution (if any).
     pub pending_conflict: Option<ConflictPrompt>,
-    /// Active inline top-bar direct path editor metadata (when open via `⇧⌘G` / `⌘L`).
+    /// Active inline pane-header direct path editor metadata (when open via click, `⇧⌘G`, or `⌘L`).
     pub path_jump: Option<PathJumpMeta>,
     /// Owned single-line text editor state bound to `path_jump` so `on_edit` never panics.
     pub path_jump_edit: TextEdit,
@@ -1934,17 +1934,24 @@ impl AppState {
         changed
     }
 
-    /// Opens the inline top-bar direct path editor (`⇧⌘G` / `⌘L`) prefilled with the active pane's path.
+    /// Opens the inline pane-header direct path editor (`⇧⌘G` / `⌘L`) prefilled with the active
+    /// pane's path.
     pub fn open_path_jump(&mut self, tx: &mut Tx) {
+        self.open_path_jump_for(self.active, tx);
+    }
+
+    /// Activates `side` (when inactive) and opens the inline direct path editor inside `side`'s
+    /// pane header, prefilled and selected with that pane's current directory path.
+    pub fn open_path_jump_for(&mut self, side: PaneSide, tx: &mut Tx) {
         if self.pending_conflict.is_some() {
             return;
         }
+        self.set_active_pane(side);
         self.clear_type_ahead();
         self.close_bookmarks_popover();
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
-        self.close_empty_filter_bar(self.active);
-        let side = self.active;
+        self.close_empty_filter_bar(side);
         let initial = self.display_path(side);
         let mut edit = TextEdit::new(initial);
         edit.anchor = 0;
@@ -1973,7 +1980,7 @@ impl AppState {
         }
     }
 
-    /// Validates and navigates to the path currently entered in the inline top-bar path editor.
+    /// Validates and navigates to the path currently entered in the inline pane-header path editor.
     ///
     /// Returns `true` when navigation started and the editor closed; returns `false` when the path
     /// is invalid (keeping the editor open with the user's text intact so they can fix it).
@@ -2411,7 +2418,7 @@ impl AppState {
         }
     }
 
-    /// Opens the on-demand Bookmarks popover anchored below the top-bar trigger (`⌘B`).
+    /// Opens the on-demand Bookmarks popover anchored below the titlebar trigger (`⌘B`).
     pub fn open_bookmarks_popover(&mut self, tx: &mut Tx) -> bool {
         if self.pending_conflict.is_some() {
             return false;
@@ -5636,7 +5643,7 @@ mod tests {
         assert!(rt.state.path_jump.is_none());
         assert_eq!(rt.state.left.cwd, sub);
 
-        // Conflict banner takes precedence over path jump shortcuts.
+        // Conflict banner takes precedence over path jump shortcuts and per-pane path clicks.
         let mut rt_conflict = runtime_with_keys(real_dir_state(&left, &right));
         // Select dup.txt (after "nested" dir).
         rt_conflict.state.left.select_by_prefix("dup");
@@ -5644,6 +5651,51 @@ mod tests {
         assert!(rt_conflict.state.pending_conflict.is_some());
         send_key(&mut rt_conflict, Key::Command('l'), cmd);
         assert!(rt_conflict.state.path_jump.is_none());
+        rt_conflict.update(|s, tx| s.open_path_jump_for(PaneSide::Right, tx));
+        assert!(rt_conflict.state.path_jump.is_none());
+        assert_eq!(rt_conflict.state.active, PaneSide::Left);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_path_jump_for_activates_inactive_pane_and_switches_cleanly() {
+        let (root, left, right) = temp_workspace("path-jump-per-pane");
+        let mut state = real_dir_state(&left, &right);
+        state.home_dir = Some(root.clone());
+        let mut rt = runtime_with_keys(state);
+        assert_eq!(rt.state.active, PaneSide::Left);
+
+        // Opening path jump for the inactive right pane activates it and prefills right path.
+        rt.update(|s, tx| s.open_path_jump_for(PaneSide::Right, tx));
+        assert_eq!(rt.state.active, PaneSide::Right);
+        assert_eq!(
+            rt.state.path_jump.as_ref().map(|j| j.target_pane),
+            Some(PaneSide::Right)
+        );
+        assert_eq!(rt.state.path_jump_edit.text, "~/right");
+        assert_eq!(rt.state.path_jump_edit.anchor, 0);
+        assert_eq!(rt.state.path_jump_edit.focus, "~/right".len());
+
+        // Switching active pane cancels open path jump.
+        rt.update(|s, _| s.set_active_pane(PaneSide::Left));
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert!(rt.state.path_jump.is_none());
+        assert!(rt.state.path_jump_edit.text.is_empty());
+
+        // Opening path jump directly on left pane while right was editing replaces cleanly.
+        rt.update(|s, tx| s.open_path_jump_for(PaneSide::Right, tx));
+        assert_eq!(
+            rt.state.path_jump.as_ref().map(|j| j.target_pane),
+            Some(PaneSide::Right)
+        );
+        rt.update(|s, tx| s.open_path_jump_for(PaneSide::Left, tx));
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert_eq!(
+            rt.state.path_jump.as_ref().map(|j| j.target_pane),
+            Some(PaneSide::Left)
+        );
+        assert_eq!(rt.state.path_jump_edit.text, "~/left");
 
         let _ = std::fs::remove_dir_all(&root);
     }

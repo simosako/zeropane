@@ -196,7 +196,6 @@ pub const FONT_CODE: TextStyle = TextStyle {
 
 // Layout dimensions
 pub const TITLEBAR_HEIGHT: f32 = 34.0;
-pub const TOOLBAR_HEIGHT: f32 = 36.0;
 pub const PANE_HEADER_HEIGHT: f32 = 34.0;
 pub const PREVIEW_HEADER_HEIGHT: f32 = 54.0;
 pub const COLUMN_HEADER_HEIGHT: f32 = 26.0;
