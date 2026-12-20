@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rune::{
-    Align, Color, Cx, DragPayload, El, GrowthSpec, Key, Mods, PayloadDragOutcome, PayloadHover,
-    PlayerState, PointerPress, ScrollPos, ScrollSpec, Side, SurfaceFit, col, el, rich, row, text,
-    text_input,
+    Align, Color, Cx, DragOutcome, DragPayload, El, GrowthSpec, Key, Mods, PayloadDragOutcome,
+    PayloadHover, PlayerState, PointerPress, ScrollPos, ScrollSpec, Side, SurfaceFit, col, el,
+    rich, row, text, text_input,
 };
 use rune_kit_core::ansi_log::LogView;
 use rune_kit_core::diff::{DiffMode, DiffView};
@@ -37,6 +37,9 @@ pub const PATH_JUMP_STATUS_HINTS: &str = "[Return] Go   [Esc] Cancel";
 
 /// Bottom status bar shortcut hint text while an in-app file drag is active.
 pub const DRAG_STATUS_HINTS: &str = "[⌥] Copy   [⌘] Move   [Esc] Cancel";
+
+/// Bottom status bar shortcut hint text while an external macOS file drag hovers over zeropane.
+pub const EXTERNAL_DROP_STATUS_HINTS: &str = "[Esc] Cancel";
 
 /// Root view for the zeropane window.
 #[must_use]
@@ -2923,9 +2926,7 @@ fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -
     }
 
     let pane_drop_highlighted = state
-        .active_drag
-        .as_ref()
-        .and_then(|d| d.hovered_target.as_ref())
+        .hovered_drop_target()
         .is_some_and(|h| h.target == DropTarget::Pane(side));
 
     let mut drop_container = content
@@ -2952,6 +2953,19 @@ fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -
                 let dst_dir = s.pane(side).cwd.clone();
                 let dst_dev_id = s.pane(side).dev_id;
                 s.handle_file_drop(payload, DropTarget::Pane(side), dst_dir, dst_dev_id, tx);
+            },
+        )
+        .accepts_drag(move |s: &AppState, paths: &[std::path::PathBuf]| {
+            s.accepts_external_drop_target(paths, &DropTarget::Pane(side))
+        })
+        .on_drop_hover(move |s: &mut AppState, over: bool, tx: &mut rune::Tx| {
+            let dst_dir = s.pane(side).cwd.clone();
+            s.update_external_drop_hover(DropTarget::Pane(side), dst_dir, over, tx);
+        })
+        .on_drop_files(
+            move |s: &mut AppState, paths: &[std::path::PathBuf], tx: &mut rune::Tx| {
+                let dst_dir = s.pane(side).cwd.clone();
+                s.handle_external_file_drop(paths, DropTarget::Pane(side), dst_dir, tx);
             },
         );
 
@@ -3062,9 +3076,7 @@ fn entry_row(
     let active_secondary = active_selected && !is_cursor;
     let is_renaming = renaming.is_some();
     let is_drop_highlighted = state
-        .active_drag
-        .as_ref()
-        .and_then(|d| d.hovered_target.as_ref())
+        .hovered_drop_target()
         .is_some_and(|h| match &h.target {
             DropTarget::DirectoryRow { side: hs, path, .. } => {
                 *hs == side && entry.kind == EntryKind::Directory && path == &entry.path
@@ -3179,6 +3191,15 @@ fn entry_row(
                     move |s: &mut AppState, outcome: PayloadDragOutcome, _tx: &mut rune::Tx| {
                         s.end_file_drag(outcome);
                     },
+                )
+                .drag_out(move |s: &AppState| s.build_row_drag_out_item(side, index))
+                .on_drag_start(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    s.begin_external_drag_out(side, index, tx);
+                })
+                .on_drag_end(
+                    move |s: &mut AppState, outcome: DragOutcome, tx: &mut rune::Tx| {
+                        s.end_external_drag_out(outcome, tx);
+                    },
                 );
         }
 
@@ -3203,9 +3224,14 @@ fn entry_row(
                 EntryKind::Directory => entry.dev_id.or(state.pane(side).dev_id),
                 EntryKind::File | EntryKind::AppBundle => None,
             };
-            let drop_target = row_target;
+            let drop_target = row_target.clone();
             let drop_path = entry.path.clone();
             let drop_dev_id = hover_dev_id;
+            let ext_accept_target = row_target.clone();
+            let ext_hover_target = row_target.clone();
+            let ext_hover_path = entry.path.clone();
+            let ext_drop_target = row_target;
+            let ext_drop_path = entry.path.clone();
 
             row_el = row_el
                 .accepts_payload(move |s: &AppState, payload: &DragPayload| {
@@ -3231,6 +3257,27 @@ fn entry_row(
                             drop_target.clone(),
                             drop_path.clone(),
                             drop_dev_id,
+                            tx,
+                        );
+                    },
+                )
+                .accepts_drag(move |s: &AppState, paths: &[std::path::PathBuf]| {
+                    s.accepts_external_drop_target(paths, &ext_accept_target)
+                })
+                .on_drop_hover(move |s: &mut AppState, over: bool, tx: &mut rune::Tx| {
+                    s.update_external_drop_hover(
+                        ext_hover_target.clone(),
+                        ext_hover_path.clone(),
+                        over,
+                        tx,
+                    );
+                })
+                .on_drop_files(
+                    move |s: &mut AppState, paths: &[std::path::PathBuf], tx: &mut rune::Tx| {
+                        s.handle_external_file_drop(
+                            paths,
+                            ext_drop_target.clone(),
+                            ext_drop_path.clone(),
                             tx,
                         );
                     },
@@ -3717,6 +3764,8 @@ fn conflict_banner(p: Palette, state: &AppState, conflict: &ConflictPrompt, hair
 fn status_shortcut_hints(state: &AppState) -> &'static str {
     if state.active_drag.is_some() {
         DRAG_STATUS_HINTS
+    } else if state.external_drop.is_some() {
+        EXTERNAL_DROP_STATUS_HINTS
     } else if state.path_jump.is_some() {
         PATH_JUMP_STATUS_HINTS
     } else {
@@ -3782,6 +3831,18 @@ fn format_status_summary(state: &AppState) -> String {
             return format!("{action} {item_desc} → {dst_display}");
         }
         return format!("Dragging {item_desc}…");
+    }
+    if let Some(ext) = &state.external_drop {
+        let item_desc = if ext.item_count == 1 {
+            "1 item".to_owned()
+        } else {
+            format!("{} items", ext.item_count)
+        };
+        if let Some(hovered) = &ext.hovered_target {
+            let dst_display = fs::abbreviate_home(&hovered.dst_dir, state.home_dir.as_deref());
+            return format!("Copy {item_desc} → {dst_display}");
+        }
+        return format!("Drop to copy {item_desc}…");
     }
     if let Some(error) = state.path_jump.as_ref().and_then(|j| j.error.as_deref()) {
         return error.to_owned();
@@ -6038,6 +6099,202 @@ mod tests {
         rt_ql.frame(0.0);
         assert!(left.join("ql.txt").is_file());
         assert!(!right.join("ql.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn headless_external_drop_in_covers_panes_folders_app_fallthrough_guards_and_conflicts() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "zeropane-ui-ext-drop-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let left = root.join("left");
+        let left_sub = left.join("folder");
+        let right = root.join("right");
+        let right_sub = right.join("inbox");
+        let right_app = right.join("Tool.app");
+        let external = root.join("external");
+        std::fs::create_dir_all(&left_sub).expect("create left sub");
+        std::fs::create_dir_all(&right_sub).expect("create right sub");
+        std::fs::create_dir_all(&right_app).expect("create right app bundle");
+        std::fs::create_dir_all(&external).expect("create external");
+        std::fs::write(left.join("left_file.txt"), b"l").expect("write left file");
+        std::fs::write(right.join("target.txt"), b"t").expect("write target");
+        std::fs::write(external.join("ext_a.txt"), b"ea").expect("write ext_a");
+        std::fs::write(external.join("ext_b.txt"), b"eb").expect("write ext_b");
+        std::fs::write(external.join("shot.png"), b"png-bytes").expect("write staged shot");
+
+        let make_state = || {
+            let left_listing =
+                fs::read_directory_listing(&left, SystemTime::now()).expect("read left");
+            let right_listing =
+                fs::read_directory_listing(&right, SystemTime::now()).expect("read right");
+            let mut lp = PaneState::with_entries(left.clone(), left_listing.entries, 1);
+            lp.dev_id = left_listing.dev_id;
+            lp.parent_dev_id = left_listing.parent_dev_id;
+            let mut rp = PaneState::with_entries(right.clone(), right_listing.entries, 1);
+            rp.dev_id = right_listing.dev_id;
+            rp.parent_dev_id = right_listing.parent_dev_id;
+            AppState::with_panes(lp, rp, PaneSide::Left, Some(root.clone()))
+        };
+
+        let row_key = |rt: &Runtime<AppState>, side: PaneSide, name: &str| -> String {
+            let pane = rt.state.pane(side);
+            let idx = pane
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap_or_else(|| panic!("row {name:?} in {side:?}"));
+            let prefix = match side {
+                PaneSide::Left => "l-",
+                PaneSide::Right => "r-",
+            };
+            format!("{prefix}{idx}")
+        };
+
+        let mut rt = runtime(make_state());
+        let batch = vec![external.join("ext_a.txt"), external.join("ext_b.txt")];
+
+        // 1. Hovering external files over Right pane `.app` bundle falls through to Pane(Right).
+        let (app_x, app_y) = rt
+            .find(&row_key(&rt, PaneSide::Right, "Tool.app"))
+            .expect("Tool.app row");
+        rt.drag_files(batch.clone(), Some((app_x, app_y)));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.hovered_drop_target().map(|h| &h.target),
+            Some(&DropTarget::Pane(PaneSide::Right))
+        );
+        assert!(format_status_summary(&rt.state).starts_with("Copy 2 items →"));
+        assert_eq!(status_shortcut_hints(&rt.state), EXTERNAL_DROP_STATUS_HINTS);
+
+        // Moving onto Right pane regular folder `inbox/` switches highlight exclusively to DirectoryRow.
+        let (rsub_x, rsub_y) = rt
+            .find(&row_key(&rt, PaneSide::Right, "inbox"))
+            .expect("inbox row");
+        rt.drag_files_to(Some((rsub_x, rsub_y)));
+        rt.frame(0.0);
+        assert!(matches!(
+            rt.state.hovered_drop_target().map(|h| &h.target),
+            Some(DropTarget::DirectoryRow {
+                side: PaneSide::Right,
+                ..
+            })
+        ));
+
+        // Dropping onto `inbox/` activates Right pane, copies both files, keeps originals, clears hover.
+        rt.drop_files(batch, Some((rsub_x, rsub_y)));
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, PaneSide::Right);
+        assert!(rt.state.external_drop.is_none());
+        assert!(right_sub.join("ext_a.txt").is_file());
+        assert!(right_sub.join("ext_b.txt").is_file());
+        assert!(external.join("ext_a.txt").is_file());
+        assert!(external.join("ext_b.txt").is_file());
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Copied 2 items"));
+
+        // 2. Dropping staged promise/image file onto Left pane `..` row activates Left and copies to `root`.
+        let (lp_x, lp_y) = rt.find("l-0").expect("l-0 parent row");
+        let staged = vec![external.join("shot.png")];
+        rt.drag_files(staged.clone(), Some((lp_x, lp_y)));
+        rt.frame(0.0);
+        assert!(matches!(
+            rt.state.hovered_drop_target().map(|h| &h.target),
+            Some(DropTarget::ParentRow {
+                side: PaneSide::Left,
+                ..
+            })
+        ));
+        assert!(format_status_summary(&rt.state).starts_with("Copy 1 item →"));
+        rt.drop_files(staged, Some((lp_x, lp_y)));
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert!(rt.state.external_drop.is_none());
+        assert!(root.join("shot.png").is_file());
+        assert!(external.join("shot.png").is_file());
+
+        // 3. Self-directory drop is rejected (no highlight, no mutation) and drag_files_leave clears cleanly.
+        let (lsub_x, lsub_y) = rt
+            .find(&row_key(&rt, PaneSide::Left, "folder"))
+            .expect("left folder row");
+        let self_dir = vec![left_sub.clone()];
+        rt.drag_files(self_dir.clone(), Some((lsub_x, lsub_y)));
+        rt.frame(0.0);
+        // Folder row rejects self-drop, so hover falls through to Left pane (its parent), which IS valid for Copy!
+        // Dropping `left` itself onto `left` pane or `left/folder` must be rejected at BOTH targets.
+        rt.drag_files_leave();
+        rt.frame(0.0);
+        assert!(rt.state.external_drop.is_none());
+
+        let ancestor_dir = vec![left.clone()];
+        rt.drag_files(ancestor_dir.clone(), Some((lsub_x, lsub_y)));
+        rt.frame(0.0);
+        assert!(
+            rt.state.hovered_drop_target().is_none(),
+            "dropping directory onto itself or descendant must be refused"
+        );
+        rt.drop_files(ancestor_dir, Some((lsub_x, lsub_y)));
+        rt.frame(0.0);
+        assert!(!left_sub.join("left").exists());
+
+        // 4. Drag leaving the window clears hover highlight immediately.
+        let (rx, ry) = rt
+            .find(&row_key(&rt, PaneSide::Right, "target.txt"))
+            .expect("target.txt");
+        rt.drag_files(vec![external.join("ext_a.txt")], Some((rx, ry)));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.hovered_drop_target().map(|h| &h.target),
+            Some(&DropTarget::Pane(PaneSide::Right))
+        );
+        rt.drag_files_leave();
+        rt.frame(0.0);
+        assert!(rt.state.external_drop.is_none());
+
+        // 5. Same-parent external drop opens safe conflict banner (`Keep Both` / `Cancel`, no Overwrite).
+        rt.drop_files(vec![right.join("target.txt")], Some((rx, ry)));
+        rt.frame(0.0);
+        let conflict = rt
+            .state
+            .pending_conflict
+            .as_ref()
+            .expect("same-parent conflict");
+        assert!(!conflict.info.allow_overwrite);
+
+        // While conflict banner is open, further external drops are rejected.
+        rt.drag_files(vec![external.join("ext_a.txt")], Some((rx, ry)));
+        rt.frame(0.0);
+        assert!(rt.state.hovered_drop_target().is_none());
+        rt.drag_files_leave();
+        rt.frame(0.0);
+
+        rt.update(|s, tx| s.resolve_conflict(ConflictResolution::KeepBoth, tx));
+        rt.frame(0.0);
+        assert!(right.join("target 2.txt").is_file());
+
+        // 6. Quick Look open on Right pane rejects external drops on Right pane.
+        let mut rt_ql = runtime(make_state());
+        let ql_entry = rt_ql.state.left.entries[1].clone();
+        rt_ql.state.preview = Some(PreviewState::loading_for_entry(
+            PaneSide::Right,
+            &ql_entry,
+            1,
+        ));
+        rt_ql.frame(0.0);
+        let (px, py) = rt_ql.find("pane-right").expect("preview pane");
+        rt_ql.drag_files(vec![external.join("ext_a.txt")], Some((px, py)));
+        rt_ql.frame(0.0);
+        assert!(rt_ql.state.hovered_drop_target().is_none());
+        rt_ql.drop_files(vec![external.join("ext_a.txt")], Some((px, py)));
+        rt_ql.frame(0.0);
+        assert!(!right.join("ext_a.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

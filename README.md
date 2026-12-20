@@ -59,7 +59,7 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 
 - **Dual-Pane Browsing** — Browse two independent directories side by side and copy or move files directly across panes.
 - **Opposite-Pane Quick Look** — Preview syntax-highlighted source code and plain text (with toggleable line wrapping), scaled images, or file metadata in the opposite pane without losing its directory state.
-- **Native File Operations** — Copy, move, drag-and-drop (single or multi-selected items across panes, subfolders, or `..` with macOS Finder volume and `⌥`/`⌘` rules), inline rename (including APFS case-only renames), create folders, resolve destination conflicts inline, use Finder-compatible clipboard copy/paste/move, and delete safely to the macOS Trash.
+- **Native File Operations** — Copy, move, drag-and-drop (single or multi-selected items in-app with macOS Finder volume and `⌥`/`⌘` rules, plus symmetric Copy-only drag-out and drop-in with Finder and other macOS apps), inline rename (including APFS case-only renames), create folders, resolve destination conflicts inline, use Finder-compatible clipboard copy/paste/move, and delete safely to the macOS Trash.
 - **Multi-Selection & Context Menus** — Select multiple items per pane for batch operations and use native macOS right-click context menus.
 - **Fast Navigation & Organization** — Navigate with per-pane Back/Forward history, an in-memory quick filter, type-ahead filename jump, Go to Folder path entry, independent per-pane sorting, dotfiles toggle, a Bookmarks & Quick Access popover, and a macOS Dock right-click bookmarks menu that opens folders directly in the left pane.
 - **Live Directory Updates** — Automatically refreshes panes and open Quick Look previews on external file changes via native macOS FSEvents.
@@ -104,6 +104,8 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 | `F5` | Copy selected item(s) to the opposite pane |
 | `F6` | Move selected item(s) to the opposite pane |
 | Drag / `⌥+Drag` / `⌘+Drag` | Move or copy single/multi-selected item(s) across panes, into subfolders, or onto `..` (Finder volume rules; `⌥` forces Copy, `⌘` forces Move, `Esc` cancels) |
+| Drag out of window | Copy single/multi-selected item(s) to macOS Finder, Desktop, or other apps (symmetric with external drop-in) |
+| Drop from Finder / macOS apps | Copy external files, folders, `.app` bundles, screenshots, or staged images into either pane, a folder row, or `..` (activates target pane; conflict banner on name collision) |
 | `⇧⌘N` / `F7` | Create a new folder in the active pane |
 | `F8` / `⌘⌫` | Move selected item(s) to the macOS Trash |
 | `⌘C` | Copy selected item(s) to the macOS clipboard |

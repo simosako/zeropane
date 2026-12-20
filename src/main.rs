@@ -25,8 +25,8 @@ use rune_kit_core::diff::{self, DiffMode};
 
 use crate::app::{
     ActiveDragState, AppState, BatchProgress, ConflictPrompt, DragSourceItem, DropTarget,
-    FileDragPayload, HoveredDropTarget, NewFolderMeta, PathJumpMeta, QueuedTransfer,
-    QuickAccessItem, QuickAccessKind, RenameMeta,
+    ExternalDropState, FileDragPayload, HoveredDropTarget, NewFolderMeta, PathJumpMeta,
+    QueuedTransfer, QuickAccessItem, QuickAccessKind, RenameMeta,
 };
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
 use crate::ops::{ConflictInfo, TransferItem, TransferKind};
@@ -975,6 +975,31 @@ fn scene_drag_drop(state: &mut AppState) {
     state.right.bump_revision();
 }
 
+fn scene_external_drop(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let target_dir = state
+        .right
+        .entries
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| entry.kind == EntryKind::Directory)
+        .map(|(index, entry)| (index, entry.path.clone()));
+    let hovered_target = target_dir.map(|(index, path)| HoveredDropTarget {
+        target: DropTarget::DirectoryRow {
+            side: PaneSide::Right,
+            index,
+            path: path.clone(),
+        },
+        dst_dir: path,
+        dst_dev_id: None,
+    });
+    state.external_drop = Some(ExternalDropState {
+        hovered_target,
+        item_count: 2,
+    });
+    state.right.bump_revision();
+}
+
 fn is_headless_cli_run() -> bool {
     std::env::args().skip(1).any(|arg| {
         matches!(
@@ -1048,6 +1073,7 @@ fn main() {
             ("quick-filter", scene_quick_filter),
             ("bookmarks-popover", scene_bookmarks_popover),
             ("drag-drop", scene_drag_drop),
+            ("external-drop", scene_external_drop),
         ],
         ..AppSpec::new("zeropane", initial_window_size, fallback_state, ui::view)
     };
@@ -1069,6 +1095,7 @@ fn main() {
     let app = app
         .on_key_capture(AppState::on_key_capture)
         .on_modifiers(AppState::update_modifiers)
+        .on_file_drag(AppState::handle_window_file_drag)
         .on_window_geometry(|state, geometry, _| state.record_window_geometry(geometry))
         .on_reopen(AppState::handle_window_reopen)
         .on_close(|state, _| {

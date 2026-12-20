@@ -33,6 +33,7 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
+opt-level = 1
 debug = false
 
 [profile.release]

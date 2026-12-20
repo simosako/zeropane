@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
-    AppHandle, ClipboardContent, ImageCache, ImageLimits, Key, KeyEvent, Latest, Mods,
-    PayloadDragOutcome, PayloadHoverPhase, Player, PlayerState, PointerPress, PopupItem, PopupMenu,
-    Shortcut, TextEdit, Tx, Waker, WindowGeometry,
+    AppHandle, ClipboardContent, DragItem, DragOutcome, ImageCache, ImageLimits, Key, KeyEvent,
+    Latest, Mods, PayloadDragOutcome, PayloadHoverPhase, Player, PlayerState, PointerPress,
+    PopupItem, PopupMenu, Shortcut, TextEdit, Tx, Waker, WindowGeometry,
 };
 use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{DiffMode, DiffState};
@@ -389,6 +389,21 @@ pub struct ActiveDragState {
     pub hovered_target: Option<HoveredDropTarget>,
 }
 
+/// Live UI state for an active external macOS file drag hovering over zeropane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalDropState {
+    pub hovered_target: Option<HoveredDropTarget>,
+    pub item_count: usize,
+}
+
+/// Live UI state for an active native macOS drag-out session handed off from zeropane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalDragOutState {
+    pub source_side: PaneSide,
+    pub source_paths: HashSet<PathBuf>,
+    pub item_names: Vec<String>,
+}
+
 /// Pure lexical guard validating whether `sources` may be dropped into `dst_dir`.
 ///
 /// Rejects empty source slices, same-directory drops (for both Move and Copy), self-drops,
@@ -401,6 +416,21 @@ pub fn is_valid_drop_destination(sources: &[PathBuf], dst_dir: &Path) -> bool {
     sources
         .iter()
         .all(|src| is_valid_drop_source_path(src, dst_dir))
+}
+
+/// Pure lexical guard validating whether external `sources` may be copied into `dst_dir`.
+///
+/// Rejects empty source slices, self-drops, and drops into any descendant of a dragged directory
+/// without performing UI-thread disk I/O. Same-parent drops are permitted because external drops
+/// always execute as Copy and route safely through the non-overwrite inline conflict banner.
+#[must_use]
+pub fn is_valid_external_drop_destination(sources: &[PathBuf], dst_dir: &Path) -> bool {
+    if sources.is_empty() {
+        return false;
+    }
+    sources
+        .iter()
+        .all(|src| dst_dir != src && !dst_dir.starts_with(src))
 }
 
 fn is_valid_drop_items(items: &[DragSourceItem], dst_dir: &Path) -> bool {
@@ -474,6 +504,10 @@ pub struct AppState {
     pub pending_conflict: Option<ConflictPrompt>,
     /// Active in-app file drag-and-drop session state (if any).
     pub active_drag: Option<ActiveDragState>,
+    /// Active external macOS file drag-in hover state (if any).
+    pub external_drop: Option<ExternalDropState>,
+    /// Active native macOS drag-out session handed off from zeropane (if any).
+    pub external_drag_out: Option<ExternalDragOutState>,
     /// Latest modifier key state tracked via `App::on_modifiers` and drag pointer actions.
     pub active_mods: Mods,
     /// Active inline pane-header direct path editor metadata (when open via click, `⇧⌘G`, or `⌘L`).
@@ -574,6 +608,8 @@ impl AppState {
             active_op: None,
             pending_conflict: None,
             active_drag: None,
+            external_drop: None,
+            external_drag_out: None,
             active_mods: Mods::default(),
             path_jump: None,
             path_jump_edit: TextEdit::default(),
@@ -625,6 +661,8 @@ impl AppState {
             active_op: None,
             pending_conflict: None,
             active_drag: None,
+            external_drop: None,
+            external_drag_out: None,
             active_mods: Mods::default(),
             path_jump: None,
             path_jump_edit: TextEdit::default(),
@@ -3506,18 +3544,119 @@ impl AppState {
         }
     }
 
-    /// Clears active drag dimming and hover highlights cleanly on drop, Escape, or cancel.
-    pub fn end_file_drag(&mut self, _outcome: PayloadDragOutcome) {
+    /// Builds a native macOS [`DragItem`] for row `index` in `side` when handing off to an OS
+    /// drag-out session (`El::drag_out`).
+    ///
+    /// Prefers the already-captured items from `active_drag` so a scrolled or virtualized row
+    /// hands off the exact single or multi-selected set, offers Copy only (matching external
+    /// drop-in for symmetric non-destructive transfers), and keeps `within_app` disabled.
+    #[must_use]
+    pub fn build_row_drag_out_item(&self, side: PaneSide, index: usize) -> Option<DragItem> {
+        let mut item = DragItem::new();
+        let mut count = 0usize;
+        if let Some(drag) = &self.active_drag {
+            for entry in &drag.payload.items {
+                item = item.file(entry.path.clone());
+                count += 1;
+            }
+        } else if let Some(payload) = self.build_row_drag_payload(side, index) {
+            for entry in payload.items {
+                item = item.file(entry.path);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        Some(item)
+    }
+
+    /// Clears active in-app drag dimming and hover highlights cleanly on drop, Escape, or cancel,
+    /// or promotes source dimming into `external_drag_out` on window-exit handoff.
+    pub fn end_file_drag(&mut self, outcome: PayloadDragOutcome) {
         let Some(drag) = self.active_drag.take() else {
             return;
         };
         let source_side = drag.payload.source_side;
+        if outcome == PayloadDragOutcome::HandedOff {
+            let item_names = drag.payload.items.into_iter().map(|i| i.name).collect();
+            self.external_drag_out = Some(ExternalDragOutState {
+                source_side,
+                source_paths: drag.source_paths,
+                item_names,
+            });
+            if let Some(hovered) = drag.hovered_target {
+                self.pane_mut(hovered.target.side()).bump_revision();
+            }
+            return;
+        }
         self.pane_mut(source_side).bump_revision();
         if let Some(hovered) = drag.hovered_target {
             let hover_side = hovered.target.side();
             if hover_side != source_side {
                 self.pane_mut(hover_side).bump_revision();
             }
+        }
+    }
+
+    /// Marks source rows dimmed when a native OS drag-out session starts (`El::on_drag_start`).
+    ///
+    /// When the session started via `PayloadDragOutcome::HandedOff`, `external_drag_out` is
+    /// already populated and preserved without resetting.
+    pub fn begin_external_drag_out(&mut self, side: PaneSide, index: usize, _tx: &mut Tx) {
+        if self.external_drag_out.is_some() {
+            return;
+        }
+        let Some(payload) = self.build_row_drag_payload(side, index) else {
+            return;
+        };
+        let source_paths = payload.items.iter().map(|i| i.path.clone()).collect();
+        let item_names = payload.items.into_iter().map(|i| i.name).collect();
+        self.external_drag_out = Some(ExternalDragOutState {
+            source_side: side,
+            source_paths,
+            item_names,
+        });
+        self.pane_mut(side).bump_revision();
+    }
+
+    /// Finalizes a native macOS drag-out session (`El::on_drag_end`), clearing dimming and
+    /// synchronizing panes/Quick Look without deleting source files from zeropane.
+    pub fn end_external_drag_out(&mut self, outcome: DragOutcome, tx: &mut Tx) {
+        let Some(drag_out) = self.external_drag_out.take() else {
+            return;
+        };
+        let source_side = drag_out.source_side;
+        let source_paths: Vec<PathBuf> = drag_out.source_paths.into_iter().collect();
+        let item_desc = if drag_out.item_names.len() == 1 {
+            format!("\"{}\"", drag_out.item_names[0])
+        } else {
+            format!("{} items", drag_out.item_names.len())
+        };
+        self.pane_mut(source_side).bump_revision();
+
+        match outcome {
+            DragOutcome::Moved => {
+                self.pane_mut(source_side).clear_selection();
+                if self.preview.as_ref().is_some_and(|preview| {
+                    source_paths
+                        .iter()
+                        .any(|moved| path_is_same_or_descendant(&preview.source_path, moved))
+                }) {
+                    self.close_preview(tx);
+                }
+                self.refresh_panes_after_batch_removal(&source_paths, tx);
+                self.status_notice = Some(format!("Moved {item_desc}"));
+            }
+            DragOutcome::Copied => {
+                self.pane_mut(source_side).clear_selection();
+                self.status_notice = Some(format!("Copied {item_desc}"));
+            }
+            DragOutcome::Linked => {
+                self.pane_mut(source_side).clear_selection();
+                self.status_notice = Some(format!("Linked {item_desc}"));
+            }
+            DragOutcome::Cancelled | DragOutcome::NotAccepted | DragOutcome::Escaped | _ => {}
         }
     }
 
@@ -3540,12 +3679,18 @@ impl AppState {
         ))
     }
 
-    /// Returns `true` if `path` in `side` is currently dimmed as part of an active in-app drag.
+    /// Returns `true` if `path` in `side` is currently dimmed as part of an active in-app drag
+    /// or handed-off native macOS drag-out session.
     #[must_use]
     pub fn is_path_dragged(&self, side: PaneSide, path: &Path) -> bool {
-        self.active_drag.as_ref().is_some_and(|drag| {
+        let in_app = self.active_drag.as_ref().is_some_and(|drag| {
             drag.payload.source_side == side && drag.source_paths.contains(path)
-        })
+        });
+        let external_out = self
+            .external_drag_out
+            .as_ref()
+            .is_some_and(|drag| drag.source_side == side && drag.source_paths.contains(path));
+        in_app || external_out
     }
 
     /// Handles an accepted in-app file drop, resolving Finder Move/Copy semantics and enqueuing
@@ -3569,6 +3714,167 @@ impl AppState {
         let source_side = payload.source_side;
         self.end_file_drag(PayloadDragOutcome::Dropped);
         self.enqueue_dropped_transfer(sources, dst_dir, kind, Some(source_side), tx);
+    }
+
+    /// Returns the currently hovered drop target for either an active in-app drag or an active
+    /// external macOS file drag-in.
+    #[must_use]
+    pub fn hovered_drop_target(&self) -> Option<&HoveredDropTarget> {
+        self.active_drag
+            .as_ref()
+            .and_then(|drag| drag.hovered_target.as_ref())
+            .or_else(|| {
+                self.external_drop
+                    .as_ref()
+                    .and_then(|drag| drag.hovered_target.as_ref())
+            })
+    }
+
+    /// Returns `true` when no transfer, conflict banner, popover, or inline editor blocks
+    /// accepting an external macOS file drop.
+    #[must_use]
+    pub fn can_accept_external_drop(&self) -> bool {
+        self.can_start_file_drag()
+    }
+
+    /// Returns `true` if `target` can accept an external macOS file drop carrying `paths`.
+    #[must_use]
+    pub fn accepts_external_drop_target(&self, paths: &[PathBuf], target: &DropTarget) -> bool {
+        if !self.can_accept_external_drop() {
+            return false;
+        }
+        let target_side = target.side();
+        if self.preview_for(target_side).is_some() {
+            return false;
+        }
+        let pane = self.pane(target_side);
+        if pane.load_state != PaneLoadState::Ready {
+            return false;
+        }
+        let dst_dir = match target {
+            DropTarget::Pane(_) => pane.cwd.as_path(),
+            DropTarget::DirectoryRow { path, .. } | DropTarget::ParentRow { path, .. } => {
+                path.as_path()
+            }
+        };
+        is_valid_external_drop_destination(paths, dst_dir)
+    }
+
+    /// Updates hover highlight and status state for an active external macOS file drag-in,
+    /// bumping virtual row revisions only when the highlighted target actually changes.
+    pub fn update_external_drop_hover(
+        &mut self,
+        target: DropTarget,
+        dst_dir: PathBuf,
+        over: bool,
+        tx: &mut Tx,
+    ) {
+        if !over {
+            let should_clear = self
+                .external_drop
+                .as_ref()
+                .and_then(|drag| drag.hovered_target.as_ref())
+                .is_some_and(|hovered| hovered.target == target);
+            if should_clear {
+                self.clear_external_drop();
+            }
+            return;
+        }
+
+        let item_count = tx.drag_paths().map_or(1, |paths| paths.len().max(1));
+        let next_hover = HoveredDropTarget {
+            target: target.clone(),
+            dst_dir,
+            dst_dev_id: None,
+        };
+        let already_same = self.external_drop.as_ref().is_some_and(|drag| {
+            drag.item_count == item_count && drag.hovered_target.as_ref() == Some(&next_hover)
+        });
+        if already_same {
+            return;
+        }
+
+        let prev_side = self
+            .external_drop
+            .as_ref()
+            .and_then(|drag| drag.hovered_target.as_ref())
+            .map(|hovered| hovered.target.side());
+        self.external_drop = Some(ExternalDropState {
+            hovered_target: Some(next_hover),
+            item_count,
+        });
+        let new_side = target.side();
+        self.pane_mut(new_side).bump_revision();
+        if let Some(prev) = prev_side
+            && prev != new_side
+        {
+            self.pane_mut(prev).bump_revision();
+        }
+    }
+
+    /// Clears external drop-in hover state defensively when a window-level OS file drag ends or
+    /// exits (`App::on_file_drag`).
+    pub fn handle_window_file_drag(&mut self, active: bool, _tx: &mut Tx) {
+        if !active {
+            self.clear_external_drop();
+        }
+    }
+
+    fn clear_external_drop(&mut self) {
+        let Some(drag) = self.external_drop.take() else {
+            return;
+        };
+        if let Some(hovered) = drag.hovered_target {
+            self.pane_mut(hovered.target.side()).bump_revision();
+        }
+    }
+
+    /// Handles an accepted external macOS file drop: activates the destination pane and copies
+    /// `paths` into `dst_dir` off the UI thread.
+    pub fn handle_external_file_drop(
+        &mut self,
+        paths: &[PathBuf],
+        target: DropTarget,
+        dst_dir: PathBuf,
+        tx: &mut Tx,
+    ) -> bool {
+        self.clear_external_drop();
+        if !self.accepts_external_drop_target(paths, &target) {
+            return false;
+        }
+        self.clear_type_ahead();
+        self.last_click = None;
+        self.status_notice = None;
+        tx.blur();
+        self.set_active_pane(target.side());
+        self.enqueue_external_dropped_transfer(paths.to_vec(), dst_dir, tx)
+    }
+
+    /// Enqueues an external OS file drop onto the off-thread transfer queue as a Copy batch.
+    pub fn enqueue_external_dropped_transfer(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dst_dir: PathBuf,
+        tx: &mut Tx,
+    ) -> bool {
+        if !self.ensure_not_busy() {
+            return false;
+        }
+        if !is_valid_external_drop_destination(&sources, &dst_dir) {
+            return false;
+        }
+        let mut queue = VecDeque::with_capacity(sources.len());
+        for src in sources {
+            queue.push_back(QueuedTransfer {
+                kind: TransferKind::Copy,
+                item: TransferItem {
+                    src,
+                    dst_dir: dst_dir.clone(),
+                },
+            });
+        }
+        self.start_transfer_queue(queue, None, tx);
+        true
     }
 
     /// Shared drop-transfer entrypoint reusable by both in-app drops and future external OS drops.
@@ -8714,6 +9020,466 @@ mod tests {
         assert!(left.join("alpha.txt").is_file());
         assert!(left.join("beta.txt").is_file());
         assert_eq!(rt.state.status_notice.as_deref(), Some("Copied 2 items"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_drop_validation_allows_same_parent_and_enforces_guards() {
+        let dir = PathBuf::from("/tmp/ext-folder");
+        let file_in_dir = dir.join("note.txt");
+        let child_dir = dir.join("nested");
+        let external_file = PathBuf::from("/tmp/elsewhere/photo.png");
+
+        assert!(!is_valid_external_drop_destination(&[], &dir));
+        assert!(is_valid_external_drop_destination(
+            std::slice::from_ref(&external_file),
+            &dir
+        ));
+        // Same-parent drop is allowed for external Copy (routes to safe Keep Both / Cancel conflict).
+        assert!(is_valid_external_drop_destination(
+            std::slice::from_ref(&file_in_dir),
+            &dir
+        ));
+        // Self and descendant directory drops remain forbidden.
+        assert!(!is_valid_external_drop_destination(
+            std::slice::from_ref(&dir),
+            &dir
+        ));
+        assert!(!is_valid_external_drop_destination(
+            std::slice::from_ref(&dir),
+            &child_dir
+        ));
+        // Any invalid item in a batch rejects the whole batch.
+        assert!(!is_valid_external_drop_destination(
+            &[external_file.clone(), dir.clone()],
+            &child_dir
+        ));
+
+        let root = std::env::temp_dir().join(format!("zeropane-ext-val-{}", std::process::id()));
+        let left = root.join("left");
+        let right = root.join("right");
+        let left_sub = left.join("sub");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&left_sub).expect("create left/sub");
+        std::fs::create_dir_all(&right).expect("create right");
+        std::fs::write(left.join("a.txt"), b"a").expect("write a");
+        std::fs::write(right.join("b.txt"), b"b").expect("write b");
+
+        let mut rt = rune::Runtime::new(
+            real_dir_state(&left, &right),
+            |_, _| rune::el(),
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let ext = vec![external_file];
+        assert!(
+            rt.state
+                .accepts_external_drop_target(&ext, &DropTarget::Pane(PaneSide::Left))
+        );
+        assert!(
+            rt.state
+                .accepts_external_drop_target(&ext, &DropTarget::Pane(PaneSide::Right))
+        );
+
+        // Quick Look on Right pane rejects drops on Right while Left remains valid.
+        let ql_entry = rt.state.left.entries[1].clone();
+        rt.state.preview = Some(PreviewState::loading_for_entry(
+            PaneSide::Right,
+            &ql_entry,
+            1,
+        ));
+        assert!(
+            !rt.state
+                .accepts_external_drop_target(&ext, &DropTarget::Pane(PaneSide::Right))
+        );
+        assert!(
+            rt.state
+                .accepts_external_drop_target(&ext, &DropTarget::Pane(PaneSide::Left))
+        );
+        rt.state.preview = None;
+
+        // Unready/error pane rejects drops.
+        rt.state.right.load_state = PaneLoadState::Error("denied".to_owned());
+        assert!(
+            !rt.state
+                .accepts_external_drop_target(&ext, &DropTarget::Pane(PaneSide::Right))
+        );
+        rt.state.right.load_state = PaneLoadState::Ready;
+
+        // Inline editors and popovers suppress external drops.
+        rt.update(|s, tx| s.open_path_jump(tx));
+        assert!(
+            !rt.state
+                .accepts_external_drop_target(&ext, &DropTarget::Pane(PaneSide::Left))
+        );
+        rt.update(|s, tx| s.cancel_path_jump(tx));
+
+        rt.update(|s, tx| {
+            let _ = s.toggle_bookmarks_popover(tx);
+        });
+        assert!(
+            !rt.state
+                .accepts_external_drop_target(&ext, &DropTarget::Pane(PaneSide::Left))
+        );
+        rt.state.close_bookmarks_popover();
+
+        // Unified hovered_drop_target reflects external_drop when no in-app drag is active.
+        assert!(rt.state.hovered_drop_target().is_none());
+        let target = DropTarget::DirectoryRow {
+            side: PaneSide::Left,
+            index: 1,
+            path: left_sub.clone(),
+        };
+        rt.update(|s, tx| {
+            s.update_external_drop_hover(target.clone(), left_sub.clone(), true, tx);
+        });
+        assert_eq!(
+            rt.state.hovered_drop_target().map(|h| &h.target),
+            Some(&target)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_drop_lifecycle_activates_pane_copies_and_routes_same_parent_conflict() {
+        let root = std::env::temp_dir().join(format!("zeropane-ext-life-{}", std::process::id()));
+        let left = root.join("left");
+        let right = root.join("right");
+        let external = root.join("external");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&left).expect("create left");
+        std::fs::create_dir_all(&right).expect("create right");
+        std::fs::create_dir_all(&external).expect("create external");
+        std::fs::write(left.join("keep.txt"), b"keep").expect("write keep");
+        std::fs::write(left.join("keep2.txt"), b"keep2").expect("write keep2");
+        std::fs::write(right.join("existing.txt"), b"existing").expect("write existing");
+        std::fs::write(external.join("ext1.txt"), b"one").expect("write ext1");
+        std::fs::write(external.join("ext2.txt"), b"two").expect("write ext2");
+
+        let mut rt = rune::Runtime::new(
+            real_dir_state(&left, &right),
+            |_, _| rune::el(),
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        // Multi-select items in Left pane so we can verify external drop on Right does not clear Left selection.
+        let keep_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "keep.txt")
+            .expect("keep idx");
+        let keep2_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "keep2.txt")
+            .expect("keep2 idx");
+        rt.update(|s, tx| {
+            s.click_row(PaneSide::Left, keep_idx, Instant::now(), tx);
+            s.cmd_click_row(PaneSide::Left, keep2_idx, tx);
+        });
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert_eq!(rt.state.left.action_targets().len(), 2);
+
+        // Hover on Right pane bumps revision once; redundant hover does not bump again.
+        let rev_before = rt.state.right.revision;
+        rt.update(|s, tx| {
+            s.update_external_drop_hover(
+                DropTarget::Pane(PaneSide::Right),
+                right.clone(),
+                true,
+                tx,
+            );
+        });
+        let rev_hovered = rt.state.right.revision;
+        assert!(rev_hovered > rev_before);
+        rt.update(|s, tx| {
+            s.update_external_drop_hover(
+                DropTarget::Pane(PaneSide::Right),
+                right.clone(),
+                true,
+                tx,
+            );
+        });
+        assert_eq!(rt.state.right.revision, rev_hovered);
+
+        // Window-level file drag leave clears external_drop and bumps revision.
+        rt.update(|s, tx| {
+            s.handle_window_file_drag(false, tx);
+        });
+        assert!(rt.state.external_drop.is_none());
+        assert!(rt.state.right.revision > rev_hovered);
+
+        // Drop 2 external files onto Right pane -> activates Right, copies both, preserves originals & Left selection.
+        let dropped = vec![external.join("ext1.txt"), external.join("ext2.txt")];
+        rt.update(|s, tx| {
+            let ok = s.handle_external_file_drop(
+                &dropped,
+                DropTarget::Pane(PaneSide::Right),
+                right.clone(),
+                tx,
+            );
+            assert!(ok);
+        });
+        assert_eq!(rt.state.active, PaneSide::Right);
+        assert!(rt.state.external_drop.is_none());
+        assert!(right.join("ext1.txt").is_file());
+        assert!(right.join("ext2.txt").is_file());
+        assert!(external.join("ext1.txt").is_file());
+        assert!(external.join("ext2.txt").is_file());
+        assert_eq!(rt.state.left.action_targets().len(), 2);
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Copied 2 items"));
+
+        // Dropping a file into its own parent directory opens non-overwrite conflict banner (`Keep Both` / `Cancel`).
+        let same_parent = vec![right.join("existing.txt")];
+        rt.update(|s, tx| {
+            let ok = s.handle_external_file_drop(
+                &same_parent,
+                DropTarget::Pane(PaneSide::Right),
+                right.clone(),
+                tx,
+            );
+            assert!(ok);
+        });
+        let conflict = rt
+            .state
+            .pending_conflict
+            .as_ref()
+            .expect("same-parent conflict banner");
+        assert!(!conflict.info.allow_overwrite);
+
+        rt.update(|s, tx| {
+            s.resolve_conflict(ConflictResolution::KeepBoth, tx);
+        });
+        assert!(rt.state.pending_conflict.is_none());
+        assert!(right.join("existing.txt").is_file());
+        assert!(right.join("existing 2.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drag_out_item_builds_single_and_multi_selection_copy_only_and_no_within_app() {
+        let root =
+            std::env::temp_dir().join(format!("zeropane-drag-out-item-{}", std::process::id()));
+        let left = root.join("left");
+        let right = root.join("right");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&left).expect("create left");
+        std::fs::create_dir_all(&right).expect("create right");
+        std::fs::write(left.join("a.txt"), b"a").expect("write a");
+        std::fs::write(left.join("b.txt"), b"b").expect("write b");
+
+        let mut rt = rune::Runtime::new(
+            real_dir_state(&left, &right),
+            |_, _| rune::el(),
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        // Synthetic parent row `..` produces no DragItem.
+        assert!(
+            rt.state
+                .build_row_drag_out_item(PaneSide::Left, 0)
+                .is_none()
+        );
+
+        let a_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "a.txt")
+            .expect("a idx");
+        let b_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "b.txt")
+            .expect("b idx");
+
+        // Single row fallback path offers Copy only without Move or within_app.
+        let single = rt
+            .state
+            .build_row_drag_out_item(PaneSide::Left, a_idx)
+            .expect("single drag out");
+        assert_eq!(single.paths(), &[left.join("a.txt")]);
+        assert!(single.offers(rune::DragOperation::Copy));
+        assert!(!single.allows_move());
+        assert!(!single.drops_within_app());
+
+        // Multi-selection active in-app drag takes precedence over raw row index.
+        rt.update(|s, tx| {
+            s.click_row(PaneSide::Left, a_idx, Instant::now(), tx);
+            s.cmd_click_row(PaneSide::Left, b_idx, tx);
+        });
+        let batch_payload = rt
+            .state
+            .build_row_drag_payload(PaneSide::Left, b_idx)
+            .expect("batch payload");
+        rt.update(|s, tx| {
+            s.begin_file_drag(PaneSide::Left, b_idx, &batch_payload, tx);
+        });
+
+        let handed = rt
+            .state
+            .build_row_drag_out_item(PaneSide::Left, b_idx)
+            .expect("handed drag out");
+        assert_eq!(handed.paths(), &[left.join("a.txt"), left.join("b.txt")]);
+        assert!(handed.offers(rune::DragOperation::Copy));
+        assert!(!handed.allows_move());
+        assert!(!handed.drops_within_app());
+
+        // Dimming covers external_drag_out as well as active_drag.
+        rt.state.end_file_drag(PayloadDragOutcome::HandedOff);
+        assert!(rt.state.active_drag.is_none());
+        assert!(rt.state.external_drag_out.is_some());
+        assert!(
+            rt.state
+                .is_path_dragged(PaneSide::Left, &left.join("a.txt"))
+        );
+        assert!(
+            rt.state
+                .is_path_dragged(PaneSide::Left, &left.join("b.txt"))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drag_out_lifecycle_handles_handoff_moved_copied_linked_and_cancelled() {
+        let root =
+            std::env::temp_dir().join(format!("zeropane-drag-out-life-{}", std::process::id()));
+        let left = root.join("left");
+        let right = root.join("right");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&left).expect("create left");
+        std::fs::create_dir_all(&right).expect("create right");
+        std::fs::write(left.join("one.txt"), b"one").expect("write one");
+        std::fs::write(left.join("two.txt"), b"two").expect("write two");
+        std::fs::write(left.join("three.txt"), b"three").expect("write three");
+
+        let mut rt = rune::Runtime::new(
+            real_dir_state(&left, &right),
+            |_, _| rune::el(),
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let one_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "one.txt")
+            .expect("one idx");
+        let two_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "two.txt")
+            .expect("two idx");
+
+        // 1. Cancelled drag-out restores dimming and preserves multi-selection & files.
+        rt.update(|s, tx| {
+            s.click_row(PaneSide::Left, one_idx, Instant::now(), tx);
+            s.cmd_click_row(PaneSide::Left, two_idx, tx);
+        });
+        let payload = rt
+            .state
+            .build_row_drag_payload(PaneSide::Left, two_idx)
+            .expect("payload");
+        rt.update(|s, tx| {
+            s.begin_file_drag(PaneSide::Left, two_idx, &payload, tx);
+            s.update_drag_hover(
+                DropTarget::Pane(PaneSide::Right),
+                right.clone(),
+                s.right.dev_id,
+                PayloadHoverPhase::Enter,
+                tx,
+            );
+        });
+        let right_rev_before = rt.state.right.revision;
+        rt.state.end_file_drag(PayloadDragOutcome::HandedOff);
+        // Hover highlight cleared on Right pane while Left source dimming persists.
+        assert!(rt.state.hovered_drop_target().is_none());
+        assert!(rt.state.right.revision > right_rev_before);
+        assert!(
+            rt.state
+                .is_path_dragged(PaneSide::Left, &left.join("one.txt"))
+        );
+
+        // begin_external_drag_out after HandedOff preserves existing external_drag_out.
+        rt.update(|s, tx| s.begin_external_drag_out(PaneSide::Left, two_idx, tx));
+        assert_eq!(
+            rt.state
+                .external_drag_out
+                .as_ref()
+                .map(|d| d.source_paths.len()),
+            Some(2)
+        );
+
+        let left_rev_before_cancel = rt.state.left.revision;
+        rt.update(|s, tx| s.end_external_drag_out(DragOutcome::Cancelled, tx));
+        assert!(rt.state.external_drag_out.is_none());
+        assert!(rt.state.left.revision > left_rev_before_cancel);
+        assert!(rt.state.left.has_multi_selection());
+        assert!(left.join("one.txt").is_file());
+        assert!(left.join("two.txt").is_file());
+
+        // 2. Copied clears multi-selection and reports status without touching files.
+        rt.update(|s, tx| s.begin_external_drag_out(PaneSide::Left, two_idx, tx));
+        rt.update(|s, tx| s.end_external_drag_out(DragOutcome::Copied, tx));
+        assert!(!rt.state.left.has_multi_selection());
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Copied 2 items"));
+        assert!(left.join("one.txt").is_file());
+        assert!(left.join("two.txt").is_file());
+
+        // 3. Linked clears selection and reports status.
+        rt.update(|s, tx| s.begin_external_drag_out(PaneSide::Left, one_idx, tx));
+        rt.update(|s, tx| s.end_external_drag_out(DragOutcome::Linked, tx));
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Linked \"one.txt\"")
+        );
+
+        // 4. Moved does NOT delete source files itself, refreshes affected panes, and closes Quick Look if previewed.
+        let ql_entry = rt.state.left.entries[one_idx].clone();
+        rt.state.preview = Some(PreviewState::loading_for_entry(
+            PaneSide::Right,
+            &ql_entry,
+            1,
+        ));
+        rt.update(|s, tx| s.begin_external_drag_out(PaneSide::Left, one_idx, tx));
+        // Simulate Finder having moved `one.txt` off disk, while `two.txt` stays untouched.
+        std::fs::remove_file(left.join("one.txt")).expect("simulate finder move");
+        rt.update(|s, tx| s.end_external_drag_out(DragOutcome::Moved, tx));
+        assert!(rt.state.preview.is_none());
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Moved \"one.txt\""));
+        // Also verify zeropane never unlinks a file itself if an external target misreports Moved.
+        let two_now = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "two.txt")
+            .expect("two idx");
+        rt.update(|s, tx| s.begin_external_drag_out(PaneSide::Left, two_now, tx));
+        rt.update(|s, tx| s.end_external_drag_out(DragOutcome::Moved, tx));
+        assert!(left.join("two.txt").is_file());
 
         let _ = std::fs::remove_dir_all(&root);
     }
