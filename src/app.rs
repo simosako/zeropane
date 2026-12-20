@@ -4410,6 +4410,14 @@ mod tests {
     use rune::{App, AppSpec, Env, Mods, Runtime, el};
     use rune_highlights::Lang;
 
+    fn wait_for_image_ready(image: &rune::Image) {
+        let _ = image.wait();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !image.is_ready() && image.error().is_none() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    }
+
     fn fixture_entries(base: &str) -> Vec<DirEntry> {
         vec![
             DirEntry::parent_row(PathBuf::from("/Users/sim")),
@@ -4837,7 +4845,7 @@ mod tests {
             assert_eq!(md.mode, MarkdownViewMode::Rendered);
             assert!(md.source_cache.is_none());
             assert_eq!(md.images.len(), 1);
-            let _ = md.images[0].1.wait();
+            wait_for_image_ready(&md.images[0].1);
         } else {
             panic!("expected Markdown preview content");
         }
@@ -7558,7 +7566,7 @@ mod tests {
                 assert_eq!(pdf.page_count, 3);
                 assert_eq!(pdf.page_index, 0);
                 let img = pdf.image.as_ref().expect("page 0 image");
-                let _ = img.wait();
+                wait_for_image_ready(img);
                 pdf.doc.clone().expect("pdf doc handle")
             }
             other => panic!("expected Pdf preview, got {other:?}"),
@@ -7572,8 +7580,12 @@ mod tests {
                 .contains("3 pages")
         );
 
-        // Poll transitions page 0 to Ready, and a second poll settles cleanly to false (0 idle redraws).
-        assert!(rt.state.poll_image_readiness());
+        // Poll settles page 0 to Ready, and a subsequent poll returns false (0 idle redraws).
+        let _ = rt.state.poll_image_readiness();
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Pdf(pdf) if matches!(pdf.status, PdfPageStatus::Ready(_))
+        ));
         assert!(!rt.state.poll_image_readiness());
 
         // Left arrow at page 0 clamps cleanly without changing page_index.
@@ -7604,9 +7616,13 @@ mod tests {
             assert!(s.apply_pdf_page_outcome(fresh_page1, tx));
         });
         if let PreviewContent::Pdf(pdf) = &rt.state.preview.as_ref().expect("preview").content {
-            let _ = pdf.image.as_ref().expect("page 1 image").wait();
+            wait_for_image_ready(pdf.image.as_ref().expect("page 1 image"));
         }
-        assert!(rt.state.poll_image_readiness());
+        let _ = rt.state.poll_image_readiness();
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Pdf(pdf) if matches!(pdf.status, PdfPageStatus::Ready(_))
+        ));
         assert!(!rt.state.poll_image_readiness());
 
         // Inline text focus prevents ArrowLeft/ArrowRight from turning PDF pages.
@@ -7806,8 +7822,13 @@ mod tests {
             .expect("track.wav index");
         let _ = rt.state.left.select_index(wav_idx);
 
-        // Open Quick Look and apply off-thread probe outcome.
-        rt.update(|s, tx| s.toggle_preview(tx));
+        // Open Quick Look and apply off-thread probe outcome synchronously without racing
+        // the debounced background preview loader.
+        rt.update(|s, tx| {
+            s.toggle_preview(tx);
+            s.preview_loader.cancel();
+            let _ = s.preview_loader.take();
+        });
         let outcome = preview::load_preview(&wav_path, EntryKind::File, None, SystemTime::now());
         rt.update(|s, tx| {
             assert!(s.apply_preview_outcome(outcome, tx));
@@ -7826,8 +7847,16 @@ mod tests {
             other => panic!("expected Media preview, got {other:?}"),
         };
 
-        // Settled paused poll produces zero state changes (zero idle redraws).
+        // Wait for AVFoundation's initial Loading -> Ready transition, absorb that one-time
+        // observation, and confirm subsequent paused polls produce zero state changes.
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(cloned_player.state(), PlayerState::Loading)
+            && Instant::now() < ready_deadline
+        {
+            std::thread::yield_now();
+        }
         rt.update(|s, tx| {
+            let _ = s.poll(0.0, tx);
             assert!(!s.poll(0.0, tx));
         });
 
