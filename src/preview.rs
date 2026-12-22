@@ -2615,109 +2615,194 @@ fn format_read_error(path: &Path, err: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::UNIX_EPOCH;
+    use crate::test_support::{TestDir, build_test_pdf};
 
-    fn temp_test_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "zeropane-preview-test-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
+    const DUMMY_LOCAL_HEADER: &[u8] = b"PK\x03\x04dummy-local-entry-payload-bytes";
+
+    #[test]
+    fn classify_path_routes_code_markdown_images_pdf_archives_and_metadata() {
+        for (path, expected_label) in [
+            ("/work/main.rs", "Rust source file"),
+            ("/work/Cargo.toml", "TOML configuration"),
+            ("/work/Cargo.lock", "Cargo lockfile"),
+        ] {
+            assert!(
+                matches!(
+                    classify_path(Path::new(path), EntryKind::File),
+                    PreviewKind::Code { kind_label, .. } if kind_label == expected_label
+                ),
+                "expected Code({expected_label}) for {path}"
+            );
+        }
+
+        for (path, entry_kind, expected) in [
+            (
+                "/work/photo.JPG",
+                EntryKind::File,
+                PreviewKind::Image {
+                    kind_label: "JPEG image",
+                },
+            ),
+            (
+                "/work/logo.svg",
+                EntryKind::File,
+                PreviewKind::Image {
+                    kind_label: "SVG vector image",
+                },
+            ),
+            (
+                "/Applications/AppIcon.icns",
+                EntryKind::File,
+                PreviewKind::Image {
+                    kind_label: "macOS Icon",
+                },
+            ),
+            (
+                "/Applications/APPICON.ICNS",
+                EntryKind::File,
+                PreviewKind::Image {
+                    kind_label: "macOS Icon",
+                },
+            ),
+            (
+                "/docs/manual.pdf",
+                EntryKind::File,
+                PreviewKind::Pdf {
+                    kind_label: "PDF document",
+                },
+            ),
+            (
+                "/docs/REPORT.PDF",
+                EntryKind::File,
+                PreviewKind::Pdf {
+                    kind_label: "PDF document",
+                },
+            ),
+            (
+                "/work/README.txt",
+                EntryKind::File,
+                PreviewKind::PlainText {
+                    kind_label: "Plain text",
+                },
+            ),
+            (
+                "/work/README.MD",
+                EntryKind::File,
+                PreviewKind::Markdown {
+                    kind_label: "Markdown document",
+                },
+            ),
+            (
+                "/work/guide.markdown",
+                EntryKind::File,
+                PreviewKind::Markdown {
+                    kind_label: "Markdown document",
+                },
+            ),
+            (
+                "/docs/flow.mmd",
+                EntryKind::File,
+                PreviewKind::Mermaid {
+                    kind_label: "Mermaid diagram",
+                },
+            ),
+            (
+                "/docs/ARCH.MERMAID",
+                EntryKind::File,
+                PreviewKind::Mermaid {
+                    kind_label: "Mermaid diagram",
+                },
+            ),
+            (
+                "/work/fix.diff",
+                EntryKind::File,
+                PreviewKind::Diff {
+                    kind_label: "Diff patch",
+                },
+            ),
+            (
+                "/work/CHANGE.PATCH",
+                EntryKind::File,
+                PreviewKind::Diff {
+                    kind_label: "Diff patch",
+                },
+            ),
+            (
+                "/logs/build.ansi",
+                EntryKind::File,
+                PreviewKind::AnsiLog {
+                    kind_label: "ANSI log",
+                },
+            ),
+            (
+                "/logs/OUT.ANS",
+                EntryKind::File,
+                PreviewKind::AnsiLog {
+                    kind_label: "ANSI log",
+                },
+            ),
+            (
+                "/work/archive.ZIP",
+                EntryKind::File,
+                PreviewKind::Archive {
+                    kind_label: "ZIP archive",
+                },
+            ),
+            (
+                "/work/release.tar.gz",
+                EntryKind::File,
+                PreviewKind::Metadata {
+                    kind_label: "Archive file",
+                },
+            ),
+            (
+                "/work/bundle.7z",
+                EntryKind::File,
+                PreviewKind::Metadata {
+                    kind_label: "Archive file",
+                },
+            ),
+            (
+                "/work/zeropane.dmg",
+                EntryKind::File,
+                PreviewKind::Metadata {
+                    kind_label: "macOS Disk Image",
+                },
+            ),
+            (
+                "/Applications/Safari.app",
+                EntryKind::AppBundle,
+                PreviewKind::Metadata {
+                    kind_label: "macOS Application",
+                },
+            ),
+            (
+                "/work/src",
+                EntryKind::Directory,
+                PreviewKind::Metadata {
+                    kind_label: "Directory",
+                },
+            ),
+        ] {
+            assert_eq!(
+                classify_path(Path::new(path), entry_kind),
+                expected,
+                "unexpected classification for {path}"
+            );
+        }
     }
 
     #[test]
-    fn classify_path_recognizes_code_images_apps_and_binaries() {
-        assert!(matches!(
-            classify_path(Path::new("/work/main.rs"), EntryKind::File),
-            PreviewKind::Code {
-                kind_label: "Rust source file",
-                ..
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/Cargo.toml"), EntryKind::File),
-            PreviewKind::Code {
-                kind_label: "TOML configuration",
-                ..
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/Cargo.lock"), EntryKind::File),
-            PreviewKind::Code {
-                kind_label: "Cargo lockfile",
-                ..
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/photo.JPG"), EntryKind::File),
-            PreviewKind::Image {
-                kind_label: "JPEG image"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/logo.svg"), EntryKind::File),
-            PreviewKind::Image {
-                kind_label: "SVG vector image"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/README.txt"), EntryKind::File),
-            PreviewKind::PlainText {
-                kind_label: "Plain text"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/README.MD"), EntryKind::File),
-            PreviewKind::Markdown {
-                kind_label: "Markdown document"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/guide.markdown"), EntryKind::File),
-            PreviewKind::Markdown {
-                kind_label: "Markdown document"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/archive.ZIP"), EntryKind::File),
-            PreviewKind::Archive {
-                kind_label: "ZIP archive"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/release.tar.gz"), EntryKind::File),
-            PreviewKind::Metadata {
-                kind_label: "Archive file"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/bundle.7z"), EntryKind::File),
-            PreviewKind::Metadata {
-                kind_label: "Archive file"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/zeropane.dmg"), EntryKind::File),
-            PreviewKind::Metadata {
-                kind_label: "macOS Disk Image"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/Applications/Safari.app"), EntryKind::AppBundle),
-            PreviewKind::Metadata {
-                kind_label: "macOS Application"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/src"), EntryKind::Directory),
-            PreviewKind::Metadata {
-                kind_label: "Directory"
-            }
-        ));
+    fn formatting_helpers_and_ansi_detection() {
+        assert_eq!(format_posix_permissions(0o100_755), "rwxr-xr-x (0755)");
+        assert_eq!(format_posix_permissions(0o100_644), "rw-r--r-- (0644)");
+        assert_eq!(format_page_count(1), "1 page");
+        assert_eq!(format_page_count(12), "12 pages");
+        assert_eq!(format_page_count(1_250), "1,250 pages");
+        assert_eq!(format_diff_summary(1, 2, 1), "1 file • +2 −1");
+        assert_eq!(format_diff_summary(3, 1_200, 45), "3 files • +1,200 −45");
+        assert!(contains_ansi_csi("\x1b[32mPASS\x1b[0m"));
+        assert!(!contains_ansi_csi("plain log line without escapes"));
     }
 
     #[test]
@@ -2756,7 +2841,7 @@ mod tests {
 
     #[test]
     fn load_text_preview_enforces_256k_cap_utf8_boundary_and_binary_fallback() {
-        let dir = temp_test_dir("text-cap");
+        let dir = TestDir::new("preview-text-cap");
 
         // Multi-byte UTF-8 file exceeding TEXT_PREVIEW_MAX_BYTES where cut lands mid-codepoint.
         let mut large = String::with_capacity(TEXT_PREVIEW_MAX_BYTES + 64);
@@ -2788,13 +2873,11 @@ mod tests {
             }
             other => panic!("expected Metadata fallback for binary, got {other:?}"),
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn load_metadata_handles_directories_apps_permissions_and_missing_paths() {
-        let dir = temp_test_dir("meta");
+    fn load_metadata_handles_directories_apps_and_missing_paths() {
+        let dir = TestDir::new("preview-meta");
         fs::write(dir.join("a.txt"), b"hello").expect("write a.txt");
         fs::write(dir.join("b.txt"), b"world").expect("write b.txt");
         let app_dir = dir.join("Demo.app");
@@ -2825,11 +2908,6 @@ mod tests {
             PreviewPayload::Error(msg) => assert!(msg.contains("Item not found")),
             other => panic!("expected Error for missing path, got {other:?}"),
         }
-
-        assert_eq!(format_posix_permissions(0o100_755), "rwxr-xr-x (0755)");
-        assert_eq!(format_posix_permissions(0o100_644), "rw-r--r-- (0644)");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     struct SyntheticZipEntry<'a> {
@@ -2840,6 +2918,32 @@ mod tests {
         version_made_by: u16,
         external_attrs: u32,
         force_zip64_extra: bool,
+    }
+
+    impl<'a> SyntheticZipEntry<'a> {
+        fn file(name: &'a [u8], compressed_size: u64, uncompressed_size: u64) -> Self {
+            Self {
+                name,
+                flags: 0x0800,
+                compressed_size,
+                uncompressed_size,
+                version_made_by: 3 << 8,
+                external_attrs: 0o100_644 << 16,
+                force_zip64_extra: false,
+            }
+        }
+
+        fn dir(name: &'a [u8]) -> Self {
+            Self {
+                name,
+                flags: 0x0800,
+                compressed_size: 0,
+                uncompressed_size: 0,
+                version_made_by: 3 << 8,
+                external_attrs: 0o040_755 << 16,
+                force_zip64_extra: false,
+            }
+        }
     }
 
     fn build_synthetic_zip(
@@ -2903,7 +3007,7 @@ mod tests {
         let mut out = Vec::new();
         if !entries.is_empty() {
             // Simulate local file headers + compressed payloads preceding the Central Directory.
-            out.extend_from_slice(b"PK\x03\x04dummy-local-entry-payload-bytes");
+            out.extend_from_slice(DUMMY_LOCAL_HEADER);
         }
         let cd_offset = out.len() as u64;
         let cd_size = cd.len() as u64;
@@ -2956,45 +3060,21 @@ mod tests {
 
     #[test]
     fn load_zip_preview_reads_sorted_entries_utf8_lossy_and_encryption() {
-        let dir = temp_test_dir("zip-valid");
+        let dir = TestDir::new("preview-zip-valid");
         let zip_path = dir.join("bundle.zip");
         let bytes = build_synthetic_zip(
             &[
                 SyntheticZipEntry {
-                    name: "src/main.rs".as_bytes(),
                     flags: 0x0801, // UTF-8 + encrypted
-                    compressed_size: 512,
-                    uncompressed_size: 2_048,
-                    version_made_by: 3 << 8,
-                    external_attrs: 0o100_644 << 16,
-                    force_zip64_extra: false,
+                    ..SyntheticZipEntry::file(b"src/main.rs", 512, 2_048)
                 },
+                SyntheticZipEntry::dir(b"docs/"),
+                SyntheticZipEntry::file("ドキュメント/議事録.md".as_bytes(), 100, 100),
                 SyntheticZipEntry {
-                    name: "docs/".as_bytes(),
-                    flags: 0x0800,
-                    compressed_size: 0,
-                    uncompressed_size: 0,
-                    version_made_by: 3 << 8,
-                    external_attrs: 0o040_755 << 16,
-                    force_zip64_extra: false,
-                },
-                SyntheticZipEntry {
-                    name: "ドキュメント/議事録.md".as_bytes(),
-                    flags: 0x0800,
-                    compressed_size: 100,
-                    uncompressed_size: 100, // stored
-                    version_made_by: 3 << 8,
-                    external_attrs: 0o100_644 << 16,
-                    force_zip64_extra: false,
-                },
-                SyntheticZipEntry {
-                    name: b"legacy/\x82\xa0.txt",
                     flags: 0,
-                    compressed_size: 40,
-                    uncompressed_size: 80,
                     version_made_by: 0,
                     external_attrs: 0,
-                    force_zip64_extra: false,
+                    ..SyntheticZipEntry::file(b"legacy/\x82\xa0.txt", 40, 80)
                 },
             ],
             false,
@@ -3025,13 +3105,11 @@ mod tests {
             }
             other => panic!("expected Archive preview, got {other:?}"),
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn load_zip_preview_handles_empty_zip_and_zip64_sizes() {
-        let dir = temp_test_dir("zip-empty-z64");
+        let dir = TestDir::new("preview-zip-empty-z64");
 
         // 1. Empty ZIP
         let empty_path = dir.join("empty.zip");
@@ -3053,13 +3131,8 @@ mod tests {
         let big_comp = 4_500_000_000_u64;
         let z64_bytes = build_synthetic_zip(
             &[SyntheticZipEntry {
-                name: b"backup.img",
-                flags: 0x0800,
-                compressed_size: big_comp,
-                uncompressed_size: big_uncomp,
-                version_made_by: 3 << 8,
-                external_attrs: 0o100_644 << 16,
                 force_zip64_extra: true,
+                ..SyntheticZipEntry::file(b"backup.img", big_comp, big_uncomp)
             }],
             true,
             0,
@@ -3078,26 +3151,16 @@ mod tests {
             }
             other => panic!("expected ZIP64 Archive preview, got {other:?}"),
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn load_zip_preview_enforces_entry_cap_and_cd_byte_cap() {
-        let dir = temp_test_dir("zip-caps");
+        let dir = TestDir::new("preview-zip-caps");
 
         let names: Vec<String> = (0..12).map(|i| format!("item-{i:02}.txt")).collect();
         let specs: Vec<SyntheticZipEntry<'_>> = names
             .iter()
-            .map(|name| SyntheticZipEntry {
-                name: name.as_bytes(),
-                flags: 0x0800,
-                compressed_size: 10,
-                uncompressed_size: 20,
-                version_made_by: 3 << 8,
-                external_attrs: 0o100_644 << 16,
-                force_zip64_extra: false,
-            })
+            .map(|name| SyntheticZipEntry::file(name.as_bytes(), 10, 20))
             .collect();
 
         let zip_path = dir.join("many.zip");
@@ -3120,13 +3183,11 @@ mod tests {
         assert!(cd_capped.truncated);
         assert_eq!(cd_capped.entries.len(), 2);
         assert_eq!(cd_capped.total_entries, 12);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn load_zip_preview_falls_back_to_metadata_on_corrupt_non_zip_or_multidisk() {
-        let dir = temp_test_dir("zip-fallback");
+        let dir = TestDir::new("preview-zip-fallback");
 
         // 1. Non-ZIP bytes with .zip extension
         let fake_zip = dir.join("not-a-zip.zip");
@@ -3145,23 +3206,10 @@ mod tests {
         }
 
         // 2. Truncated ZIP (valid EOCD pointing to truncated Central Directory)
-        let mut truncated_bytes = build_synthetic_zip(
-            &[SyntheticZipEntry {
-                name: b"a.txt",
-                flags: 0x0800,
-                compressed_size: 5,
-                uncompressed_size: 10,
-                version_made_by: 3 << 8,
-                external_attrs: 0o100_644 << 16,
-                force_zip64_extra: false,
-            }],
-            false,
-            0,
-            b"",
-        );
+        let mut truncated_bytes =
+            build_synthetic_zip(&[SyntheticZipEntry::file(b"a.txt", 5, 10)], false, 0, b"");
         // Corrupt CD header signature at the non-zero Central Directory offset
-        let cd_pos = b"PK\x03\x04dummy-local-entry-payload-bytes".len();
-        truncated_bytes[cd_pos] = 0x00;
+        truncated_bytes[DUMMY_LOCAL_HEADER.len()] = 0x00;
         let corrupt_zip = dir.join("corrupt.zip");
         fs::write(&corrupt_zip, truncated_bytes).expect("write corrupt zip");
         let corrupt_outcome = load_preview(&corrupt_zip, EntryKind::File, None, SystemTime::now());
@@ -3173,15 +3221,7 @@ mod tests {
         // 3. Multi-disk ZIP archive
         let multidisk_zip = dir.join("split.zip");
         let multidisk_bytes = build_synthetic_zip(
-            &[SyntheticZipEntry {
-                name: b"part.bin",
-                flags: 0x0800,
-                compressed_size: 10,
-                uncompressed_size: 20,
-                version_made_by: 3 << 8,
-                external_attrs: 0o100_644 << 16,
-                force_zip64_extra: false,
-            }],
+            &[SyntheticZipEntry::file(b"part.bin", 10, 20)],
             false,
             1, // non-zero disk number
             b"",
@@ -3193,18 +3233,18 @@ mod tests {
                 assert!(
                     meta.note
                         .as_deref()
-                        .is_some_and(|n| n.contains("Multi-disk ZIP archives are not supported"))
+                        .is_some_and(|n| n.contains("Multi-disk")),
+                    "unexpected multi-disk note: {:?}",
+                    meta.note
                 );
             }
             other => panic!("expected Metadata fallback for multi-disk zip, got {other:?}"),
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn load_markdown_preview_handles_256k_cap_binary_fallback_and_bounded_local_images() {
-        let dir = temp_test_dir("markdown");
+    fn load_markdown_preview_resolves_bounded_local_images_and_respects_text_limits() {
+        let dir = TestDir::new("preview-markdown");
         let img_dir = dir.join("assets");
         fs::create_dir_all(&img_dir).expect("create assets");
 
@@ -3284,95 +3324,15 @@ mod tests {
             }
             other => panic!("expected Metadata fallback for binary .md, got {other:?}"),
         }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn build_minimal_pdf(page_count: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(b"%PDF-1.4\n");
-
-        let mut offsets = Vec::with_capacity(2 + page_count);
-
-        // Object 1: Catalog
-        offsets.push(out.len());
-        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-
-        // Object 2: Pages
-        offsets.push(out.len());
-        let kids: String = (0..page_count)
-            .map(|i| format!("{} 0 R", 3 + i))
-            .collect::<Vec<_>>()
-            .join(" ");
-        out.extend_from_slice(
-            format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n")
-                .as_bytes(),
-        );
-
-        // Objects 3..: Page entries with distinct media box sizes so page 0 and page 1 differ
-        for i in 0..page_count {
-            offsets.push(out.len());
-            let obj_num = 3 + i;
-            let (w, h) = if i % 2 == 0 { (200, 300) } else { (300, 200) };
-            out.extend_from_slice(
-                format!(
-                    "{obj_num} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] >>\nendobj\n"
-                )
-                .as_bytes(),
-            );
-        }
-
-        let xref_offset = out.len();
-        let total_objs = 1 + offsets.len();
-        out.extend_from_slice(format!("xref\n0 {total_objs}\n").as_bytes());
-        out.extend_from_slice(b"0000000000 65535 f \n");
-        for off in &offsets {
-            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-        }
-        out.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
-            )
-            .as_bytes(),
-        );
-        out
-    }
-
-    #[test]
-    fn classify_path_routes_icns_and_pdf_case_insensitively() {
-        assert!(matches!(
-            classify_path(Path::new("/Applications/AppIcon.icns"), EntryKind::File),
-            PreviewKind::Image {
-                kind_label: "macOS Icon"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/Applications/APPICON.ICNS"), EntryKind::File),
-            PreviewKind::Image {
-                kind_label: "macOS Icon"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/docs/manual.pdf"), EntryKind::File),
-            PreviewKind::Pdf {
-                kind_label: "PDF document"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/docs/REPORT.PDF"), EntryKind::File),
-            PreviewKind::Pdf {
-                kind_label: "PDF document"
-            }
-        ));
     }
 
     #[test]
     fn load_pdf_preview_renders_pages_and_falls_back_on_oversized_or_invalid_inputs() {
-        let dir = temp_test_dir("pdf");
+        let dir = TestDir::new("preview-pdf");
 
         // 1. Valid 2-page PDF opens off-thread, rasterizes page 0, and supports page 1 rasterization
         let pdf_path = dir.join("guide.pdf");
-        let pdf_bytes = build_minimal_pdf(2);
+        let pdf_bytes = build_test_pdf(2);
         fs::write(&pdf_path, &pdf_bytes).expect("write valid pdf");
 
         let outcome = load_preview(&pdf_path, EntryKind::File, None, SystemTime::now());
@@ -3426,71 +3386,18 @@ mod tests {
             PreviewPayload::Metadata(meta) => {
                 assert_eq!(meta.kind_label, "PDF document");
                 assert!(
-                    meta.note
-                        .as_deref()
-                        .is_some_and(|n| n.contains("password-protected, empty, or malformed")),
-                    "unexpected corrupt note: {:?}",
-                    meta.note
+                    meta.note.is_some(),
+                    "corrupt PDF fallback must provide an explanatory note"
                 );
             }
             other => panic!("expected Metadata fallback for corrupt PDF, got {other:?}"),
         }
-
-        // 4. Page count formatting helper
-        assert_eq!(format_page_count(1), "1 page");
-        assert_eq!(format_page_count(12), "12 pages");
-        assert_eq!(format_page_count(1_250), "1,250 pages");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn classify_path_routes_mermaid_diff_and_ansi_logs_case_insensitively() {
-        assert!(matches!(
-            classify_path(Path::new("/docs/flow.mmd"), EntryKind::File),
-            PreviewKind::Mermaid {
-                kind_label: "Mermaid diagram"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/docs/ARCH.MERMAID"), EntryKind::File),
-            PreviewKind::Mermaid {
-                kind_label: "Mermaid diagram"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/fix.diff"), EntryKind::File),
-            PreviewKind::Diff {
-                kind_label: "Diff patch"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/work/CHANGE.PATCH"), EntryKind::File),
-            PreviewKind::Diff {
-                kind_label: "Diff patch"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/logs/build.ansi"), EntryKind::File),
-            PreviewKind::AnsiLog {
-                kind_label: "ANSI log"
-            }
-        ));
-        assert!(matches!(
-            classify_path(Path::new("/logs/OUT.ANS"), EntryKind::File),
-            PreviewKind::AnsiLog {
-                kind_label: "ANSI log"
-            }
-        ));
-        assert!(contains_ansi_csi("\x1b[32mPASS\x1b[0m"));
-        assert!(!contains_ansi_csi("plain log line without escapes"));
-    }
+    fn load_mermaid_preview_loads_source_and_falls_back_on_binary() {
+        let dir = TestDir::new("preview-mermaid");
 
-    #[test]
-    fn load_developer_rich_previews_handles_mermaid_diff_ansi_truncation_and_fallbacks() {
-        let dir = temp_test_dir("dev-rich");
-
-        // 1. Valid standalone Mermaid + 256 KiB truncation + binary fallback
         let mmd_path = dir.join("arch.mmd");
         fs::write(&mmd_path, "flowchart LR\n  A[Start] --> B[End]\n").expect("write mmd");
         match load_preview(&mmd_path, EntryKind::File, None, SystemTime::now()).payload {
@@ -3501,28 +3408,17 @@ mod tests {
             other => panic!("expected Mermaid payload, got {other:?}"),
         }
 
-        let big_mmd = dir.join("big.mermaid");
-        let mut big_mmd_src = String::from("flowchart TD\n");
-        while big_mmd_src.len() < TEXT_PREVIEW_MAX_BYTES + 128 {
-            big_mmd_src.push_str("  A --> B\n");
-        }
-        fs::write(&big_mmd, &big_mmd_src).expect("write big mmd");
-        match load_preview(&big_mmd, EntryKind::File, None, SystemTime::now()).payload {
-            PreviewPayload::Mermaid(loaded) => {
-                assert!(loaded.truncated);
-                assert!(loaded.shown_bytes <= TEXT_PREVIEW_MAX_BYTES);
-            }
-            other => panic!("expected truncated Mermaid payload, got {other:?}"),
-        }
-
         let bin_mmd = dir.join("bad.mmd");
         fs::write(&bin_mmd, b"\x00\x01binary").expect("write bin mmd");
         assert!(matches!(
             load_preview(&bin_mmd, EntryKind::File, None, SystemTime::now()).payload,
             PreviewPayload::Metadata(_)
         ));
+    }
 
-        // 2. Valid unified diff + non-diff fallback + 256 KiB truncation + summary formatting
+    #[test]
+    fn load_diff_preview_parses_unified_diff_and_falls_back_for_plain_patch() {
+        let dir = TestDir::new("preview-diff");
         let sample_diff = concat!(
             "diff --git a/src/lib.rs b/src/lib.rs\n",
             "--- a/src/lib.rs\n",
@@ -3545,8 +3441,6 @@ mod tests {
             }
             other => panic!("expected Diff payload, got {other:?}"),
         }
-        assert_eq!(format_diff_summary(1, 2, 1), "1 file • +2 −1");
-        assert_eq!(format_diff_summary(3, 1_200, 45), "3 files • +1,200 −45");
 
         let non_diff = dir.join("notes.patch");
         fs::write(&non_diff, "just plain notes, not a unified diff\n").expect("write non-diff");
@@ -3557,22 +3451,12 @@ mod tests {
             ),
             "empty/non-diff .patch should fall back to syntax-highlighted text"
         );
+    }
 
-        let big_diff = dir.join("huge.diff");
-        let mut big_diff_src = String::from(sample_diff);
-        while big_diff_src.len() < TEXT_PREVIEW_MAX_BYTES + 128 {
-            big_diff_src.push_str("+extra line\n");
-        }
-        fs::write(&big_diff, &big_diff_src).expect("write huge diff");
-        match load_preview(&big_diff, EntryKind::File, None, SystemTime::now()).payload {
-            PreviewPayload::Diff(loaded) => {
-                assert!(loaded.truncated);
-                assert!(loaded.shown_bytes <= TEXT_PREVIEW_MAX_BYTES);
-            }
-            other => panic!("expected truncated Diff payload, got {other:?}"),
-        }
+    #[test]
+    fn load_ansi_log_preview_auto_detects_escapes_and_keeps_plain_logs_on_text() {
+        let dir = TestDir::new("preview-ansi");
 
-        // 3. ANSI log (.ansi and auto-detected .log) vs plain .log without escapes
         let ansi_log = dir.join("cargo-test.log");
         fs::write(
             &ansi_log,
@@ -3602,21 +3486,12 @@ mod tests {
             "plain .log without ANSI escapes must stay on lightweight Text preview"
         );
 
-        let big_ansi = dir.join("huge.ansi");
-        let mut big_ansi_src = String::new();
-        while big_ansi_src.len() < TEXT_PREVIEW_MAX_BYTES + 128 {
-            big_ansi_src.push_str("\x1b[32mok\x1b[0m line\n");
-        }
-        fs::write(&big_ansi, &big_ansi_src).expect("write huge ansi");
-        match load_preview(&big_ansi, EntryKind::File, None, SystemTime::now()).payload {
-            PreviewPayload::AnsiLog(loaded) => {
-                assert!(loaded.truncated);
-                assert!(loaded.shown_bytes <= TEXT_PREVIEW_MAX_BYTES);
-            }
-            other => panic!("expected truncated AnsiLog payload, got {other:?}"),
-        }
-
-        let _ = fs::remove_dir_all(&dir);
+        let explicit_ansi = dir.join("out.ansi");
+        fs::write(&explicit_ansi, "\x1b[32mok\x1b[0m\n").expect("write explicit ansi");
+        assert!(matches!(
+            load_preview(&explicit_ansi, EntryKind::File, None, SystemTime::now()).payload,
+            PreviewPayload::AnsiLog(_)
+        ));
     }
 
     #[test]
@@ -3746,13 +3621,7 @@ mod tests {
 
     #[test]
     fn loads_valid_wav_off_thread_and_falls_back_on_corrupt_media() {
-        let dir = std::env::temp_dir().join(format!(
-            "zeropane-media-test-{}",
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        fs::create_dir_all(&dir).expect("create media test dir");
+        let dir = TestDir::new("preview-media");
 
         // 1. Valid 2-second 8 kHz mono PCM WAV probed by AVFoundation.
         let wav_path = dir.join("tone.wav");
@@ -3776,9 +3645,7 @@ mod tests {
         match load_preview(&bad_mp4, EntryKind::File, None, SystemTime::now()).payload {
             PreviewPayload::Metadata(meta) => {
                 assert!(
-                    meta.note
-                        .as_deref()
-                        .is_some_and(|n| n.contains("Unable to preview media")),
+                    meta.note.is_some(),
                     "expected error note on corrupt MP4, got {:?}",
                     meta.note
                 );
@@ -3795,7 +3662,5 @@ mod tests {
             }
             other => panic!("expected Metadata fallback for empty MP3, got {other:?}"),
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

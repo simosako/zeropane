@@ -972,17 +972,38 @@ fn entry_matches_view(entry: &DirEntry, show_hidden: bool, filter_lower: &str) -
 mod tests {
     use super::*;
 
+    fn file_entry(name: &str, size: u64) -> DirEntry {
+        DirEntry::from_parts(
+            name.to_owned(),
+            PathBuf::from("/work").join(name),
+            EntryKind::File,
+            Some(size),
+            "1m ago".to_owned(),
+        )
+    }
+
+    fn dir_entry(name: &str) -> DirEntry {
+        DirEntry::from_parts(
+            name.to_owned(),
+            PathBuf::from("/work").join(name),
+            EntryKind::Directory,
+            None,
+            "1m ago".to_owned(),
+        )
+    }
+
+    fn visible_names(pane: &PaneState) -> Vec<&str> {
+        pane.entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    fn target_names(pane: &PaneState) -> Vec<String> {
+        pane.action_targets().into_iter().map(|e| e.name).collect()
+    }
+
     fn sample_entries(count: usize) -> Vec<DirEntry> {
         let mut entries = vec![DirEntry::parent_row(PathBuf::from("/"))];
         for i in 0..count {
-            let name = format!("file-{i:02}.rs");
-            entries.push(DirEntry::from_parts(
-                name.clone(),
-                PathBuf::from("/work").join(name),
-                EntryKind::File,
-                Some(1024),
-                "2m ago".to_owned(),
-            ));
+            entries.push(file_entry(&format!("file-{i:02}.rs"), 1024));
         }
         entries
     }
@@ -1198,8 +1219,7 @@ mod tests {
 
         // Hide dotfiles: ".." stays, ".git" and ".env" move to hidden_entries, Cargo.toml stays selected.
         assert!(pane.set_show_hidden(false));
-        let visible_names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(visible_names, vec!["..", "src", "Cargo.toml"]);
+        assert_eq!(visible_names(&pane), vec!["..", "src", "Cargo.toml"]);
         assert_eq!(pane.stashed_entries.len(), 2);
         assert_eq!(
             pane.selected_entry().map(|e| e.name.as_str()),
@@ -1211,8 +1231,10 @@ mod tests {
 
         // Reveal dotfiles: hidden_entries drains back into entries in sorted order.
         assert!(pane.set_show_hidden(true));
-        let all_names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(all_names, vec!["..", ".git", "src", ".env", "Cargo.toml"]);
+        assert_eq!(
+            visible_names(&pane),
+            vec!["..", ".git", "src", ".env", "Cargo.toml"]
+        );
         assert!(pane.stashed_entries.is_empty());
 
         // Select a dotfile (".env"), then hide dotfiles: selection clamps cleanly to surviving row.
@@ -1233,22 +1255,8 @@ mod tests {
         let t2 = UNIX_EPOCH + Duration::from_secs(200);
         let entries = vec![
             DirEntry::parent_row(PathBuf::from("/")),
-            DirEntry::from_parts(
-                "alpha.txt".to_owned(),
-                PathBuf::from("/work/alpha.txt"),
-                EntryKind::File,
-                Some(50),
-                "old".to_owned(),
-            )
-            .with_modified_at(Some(t1)),
-            DirEntry::from_parts(
-                "zeta.bin".to_owned(),
-                PathBuf::from("/work/zeta.bin"),
-                EntryKind::File,
-                Some(5_000),
-                "new".to_owned(),
-            )
-            .with_modified_at(Some(t2)),
+            file_entry("alpha.txt", 50).with_modified_at(Some(t1)),
+            file_entry("zeta.bin", 5_000).with_modified_at(Some(t2)),
         ];
 
         let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 1);
@@ -1263,13 +1271,7 @@ mod tests {
             pane.sort,
             SortSpec::new(SortColumn::Size, SortDirection::Descending)
         );
-        assert_eq!(
-            pane.entries
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["..", "zeta.bin", "alpha.txt"]
-        );
+        assert_eq!(visible_names(&pane), vec!["..", "zeta.bin", "alpha.txt"]);
         assert_eq!(
             pane.selected_entry().map(|e| e.name.as_str()),
             Some("alpha.txt")
@@ -1281,13 +1283,7 @@ mod tests {
             pane.sort,
             SortSpec::new(SortColumn::Size, SortDirection::Ascending)
         );
-        assert_eq!(
-            pane.entries
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["..", "alpha.txt", "zeta.bin"]
-        );
+        assert_eq!(visible_names(&pane), vec!["..", "alpha.txt", "zeta.bin"]);
         assert_eq!(
             pane.selected_entry().map(|e| e.name.as_str()),
             Some("alpha.txt")
@@ -1297,36 +1293,12 @@ mod tests {
         let gen_id = pane.begin_navigation(PathBuf::from("/work"), None);
         let incoming = vec![
             DirEntry::parent_row(PathBuf::from("/")),
-            DirEntry::from_parts(
-                ".secret".to_owned(),
-                PathBuf::from("/work/.secret"),
-                EntryKind::File,
-                Some(9_999),
-                "new".to_owned(),
-            ),
-            DirEntry::from_parts(
-                "b.txt".to_owned(),
-                PathBuf::from("/work/b.txt"),
-                EntryKind::File,
-                Some(300),
-                "new".to_owned(),
-            ),
-            DirEntry::from_parts(
-                "a.txt".to_owned(),
-                PathBuf::from("/work/a.txt"),
-                EntryKind::File,
-                Some(100),
-                "old".to_owned(),
-            ),
+            file_entry(".secret", 9_999),
+            file_entry("b.txt", 300),
+            file_entry("a.txt", 100),
         ];
         assert!(pane.apply_load_result(gen_id, Ok(incoming), false));
-        assert_eq!(
-            pane.entries
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["..", "a.txt", "b.txt"]
-        );
+        assert_eq!(visible_names(&pane), vec!["..", "a.txt", "b.txt"]);
         assert_eq!(pane.stashed_entries.len(), 1);
     }
 
@@ -1344,15 +1316,16 @@ mod tests {
         assert!(pane.extend_selection_down());
         assert!(pane.extend_selection_down());
         assert_eq!(pane.selected, 3);
-        let names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
-        assert_eq!(names, vec!["alpha.txt", "beta.txt", "gamma.txt"]);
+        assert_eq!(
+            target_names(&pane),
+            vec!["alpha.txt", "beta.txt", "gamma.txt"]
+        );
         assert_eq!(pane.selected_summary(), (3, 384, 3));
 
         // Contract upward back to beta.
         assert!(pane.extend_selection_up());
         assert_eq!(pane.selected, 2);
-        let names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
-        assert_eq!(names, vec!["alpha.txt", "beta.txt"]);
+        assert_eq!(target_names(&pane), vec!["alpha.txt", "beta.txt"]);
 
         // Extend upward past anchor onto `..` (index 0): `..` is never included.
         assert!(pane.extend_selection_up());
@@ -1360,8 +1333,7 @@ mod tests {
         assert_eq!(pane.selected, 0);
         assert!(!pane.is_row_selected(0));
         assert!(pane.is_row_selected(1));
-        let names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
-        assert_eq!(names, vec!["alpha.txt"]);
+        assert_eq!(target_names(&pane), vec!["alpha.txt"]);
 
         // Plain move clears multi-selection cleanly.
         assert!(pane.move_down());
@@ -1388,15 +1360,13 @@ mod tests {
         assert!(pane.is_row_selected(1));
         assert!(!pane.is_row_selected(2));
         assert!(pane.is_row_selected(3));
-        let names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
-        assert_eq!(names, vec!["alpha.txt", "gamma.txt"]);
+        assert_eq!(target_names(&pane), vec!["alpha.txt", "gamma.txt"]);
 
         // Cmd+Click on gamma again removes gamma while keeping alpha selected.
         assert!(pane.toggle_selection_at(3));
         assert!(pane.is_row_selected(1));
         assert!(!pane.is_row_selected(3));
-        let names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
-        assert_eq!(names, vec!["alpha.txt"]);
+        assert_eq!(target_names(&pane), vec!["alpha.txt"]);
 
         // Cmd+Click on alpha removes the last item and exits multi-selection.
         assert!(pane.toggle_selection_at(1));
@@ -1408,34 +1378,10 @@ mod tests {
     fn select_all_and_preserve_or_prune_across_sort_hide_and_refresh() {
         let entries = vec![
             DirEntry::parent_row(PathBuf::from("/")),
-            DirEntry::from_parts(
-                "docs".to_owned(),
-                PathBuf::from("/work/docs"),
-                EntryKind::Directory,
-                None,
-                "1m ago".to_owned(),
-            ),
-            DirEntry::from_parts(
-                ".env".to_owned(),
-                PathBuf::from("/work/.env"),
-                EntryKind::File,
-                Some(64),
-                "1m ago".to_owned(),
-            ),
-            DirEntry::from_parts(
-                "alpha.txt".to_owned(),
-                PathBuf::from("/work/alpha.txt"),
-                EntryKind::File,
-                Some(200),
-                "1m ago".to_owned(),
-            ),
-            DirEntry::from_parts(
-                "zeta.bin".to_owned(),
-                PathBuf::from("/work/zeta.bin"),
-                EntryKind::File,
-                Some(5_000),
-                "1m ago".to_owned(),
-            ),
+            dir_entry("docs"),
+            file_entry(".env", 64),
+            file_entry("alpha.txt", 200),
+            file_entry("zeta.bin", 5_000),
         ];
         let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 0);
 
@@ -1446,38 +1392,25 @@ mod tests {
 
         // Re-sorting by Size preserves all 4 selected paths in the new display order.
         assert!(pane.toggle_sort_column(SortColumn::Size));
-        let sorted_names: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
-        assert_eq!(sorted_names, vec!["docs", "zeta.bin", "alpha.txt", ".env"]);
+        assert_eq!(
+            target_names(&pane),
+            vec!["docs", "zeta.bin", "alpha.txt", ".env"]
+        );
 
         // Hiding dotfiles prunes `.env` cleanly from selection.
         assert!(pane.set_show_hidden(false));
-        let visible_names: Vec<String> =
-            pane.action_targets().into_iter().map(|e| e.name).collect();
-        assert_eq!(visible_names, vec!["docs", "zeta.bin", "alpha.txt"]);
+        assert_eq!(target_names(&pane), vec!["docs", "zeta.bin", "alpha.txt"]);
         assert_eq!(pane.selected_summary(), (3, 5_200, 2));
 
         // In-place refresh prunes externally deleted `zeta.bin` while keeping surviving selections.
         let gen_id = pane.begin_refresh(None, 1);
         let remaining = vec![
             DirEntry::parent_row(PathBuf::from("/")),
-            DirEntry::from_parts(
-                "docs".to_owned(),
-                PathBuf::from("/work/docs"),
-                EntryKind::Directory,
-                None,
-                "1m ago".to_owned(),
-            ),
-            DirEntry::from_parts(
-                "alpha.txt".to_owned(),
-                PathBuf::from("/work/alpha.txt"),
-                EntryKind::File,
-                Some(200),
-                "1m ago".to_owned(),
-            ),
+            dir_entry("docs"),
+            file_entry("alpha.txt", 200),
         ];
         assert!(pane.apply_load_result(gen_id, Ok(remaining), false));
-        let surviving: Vec<String> = pane.action_targets().into_iter().map(|e| e.name).collect();
-        assert_eq!(surviving, vec!["docs", "alpha.txt"]);
+        assert_eq!(target_names(&pane), vec!["docs", "alpha.txt"]);
 
         // Full directory navigation clears multi-selection.
         let _ = pane.begin_navigation(PathBuf::from("/other"), None);
@@ -1562,41 +1495,11 @@ mod tests {
     fn quick_filter_partitions_in_memory_and_composes_with_hidden_sort_and_refresh() {
         let entries = vec![
             DirEntry::parent_row(PathBuf::from("/")),
-            DirEntry::from_parts(
-                "src".to_owned(),
-                PathBuf::from("/work/src"),
-                EntryKind::Directory,
-                None,
-                "1m ago".to_owned(),
-            ),
-            DirEntry::from_parts(
-                ".rustfmt.toml".to_owned(),
-                PathBuf::from("/work/.rustfmt.toml"),
-                EntryKind::File,
-                Some(80),
-                "1m ago".to_owned(),
-            ),
-            DirEntry::from_parts(
-                "Cargo.toml".to_owned(),
-                PathBuf::from("/work/Cargo.toml"),
-                EntryKind::File,
-                Some(400),
-                "1m ago".to_owned(),
-            ),
-            DirEntry::from_parts(
-                "main.rs".to_owned(),
-                PathBuf::from("/work/main.rs"),
-                EntryKind::File,
-                Some(1200),
-                "1m ago".to_owned(),
-            ),
-            DirEntry::from_parts(
-                "README.md".to_owned(),
-                PathBuf::from("/work/README.md"),
-                EntryKind::File,
-                Some(900),
-                "1m ago".to_owned(),
-            ),
+            dir_entry("src"),
+            file_entry(".rustfmt.toml", 80),
+            file_entry("Cargo.toml", 400),
+            file_entry("main.rs", 1200),
+            file_entry("README.md", 900),
         ];
         // Start with cursor on `..` (index 0).
         let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 0);
@@ -1606,56 +1509,44 @@ mod tests {
         // Filtering by "TOML" (case-insensitive) keeps `..`, `.rustfmt.toml`, and `Cargo.toml`,
         // and jumps selection off `..` onto the first matching real entry.
         assert!(pane.set_filter_query("TOML".to_owned(), true));
-        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["..", ".rustfmt.toml", "Cargo.toml"]);
+        assert_eq!(
+            visible_names(&pane),
+            vec!["..", ".rustfmt.toml", "Cargo.toml"]
+        );
         assert_eq!(pane.selected, 1);
         assert_eq!(pane.item_count(), 2);
         assert_eq!(pane.unfiltered_item_count(true), 5);
 
         // Hiding dotfiles while filtered removes `.rustfmt.toml` and preserves `Cargo.toml`.
         assert!(pane.set_show_hidden(false));
-        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["..", "Cargo.toml"]);
+        assert_eq!(visible_names(&pane), vec!["..", "Cargo.toml"]);
         assert_eq!(pane.selected, 1);
         assert_eq!(pane.unfiltered_item_count(false), 4);
 
         // Clearing filter restores all non-hidden entries cleanly without disk I/O.
         assert!(pane.clear_filter(false));
-        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
-            names,
+            visible_names(&pane),
             vec!["..", "src", "Cargo.toml", "main.rs", "README.md"]
         );
 
         // Re-applying filter while hidden files are off shows only `Cargo.toml`, then revealing
         // hidden files brings `.rustfmt.toml` into the filtered view cleanly.
         assert!(pane.set_filter_query("toml".to_owned(), false));
-        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["..", "Cargo.toml"]);
+        assert_eq!(visible_names(&pane), vec!["..", "Cargo.toml"]);
         assert!(pane.set_show_hidden(true));
-        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["..", ".rustfmt.toml", "Cargo.toml"]);
+        assert_eq!(
+            visible_names(&pane),
+            vec!["..", ".rustfmt.toml", "Cargo.toml"]
+        );
         let gen_id = pane.begin_refresh(None, 1);
         let refreshed = vec![
             DirEntry::parent_row(PathBuf::from("/")),
-            DirEntry::from_parts(
-                "build.toml".to_owned(),
-                PathBuf::from("/work/build.toml"),
-                EntryKind::File,
-                Some(300),
-                "now".to_owned(),
-            ),
-            DirEntry::from_parts(
-                "README.md".to_owned(),
-                PathBuf::from("/work/README.md"),
-                EntryKind::File,
-                Some(900),
-                "1m ago".to_owned(),
-            ),
+            file_entry("build.toml", 300),
+            file_entry("README.md", 900),
         ];
         assert!(pane.apply_load_result(gen_id, Ok(refreshed), true));
-        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["..", "build.toml"]);
+        assert_eq!(visible_names(&pane), vec!["..", "build.toml"]);
         assert_eq!(pane.unfiltered_item_count(true), 2);
 
         // Navigating to a new directory clears the active filter cleanly.

@@ -280,21 +280,9 @@ fn classify_event(event: &Event, targets: &WatchedTargets) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
     use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_watch_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "zeropane-watch-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp watch dir");
-        dir
-    }
 
     #[test]
     fn classify_event_matches_direct_children_and_self_while_ignoring_deep_nested_and_access() {
@@ -375,11 +363,10 @@ mod tests {
 
     #[test]
     fn macos_fsevents_watcher_delivers_external_file_creation_and_stops_cleanly() {
-        let root = temp_watch_dir("live");
+        let root = TestDir::new("watch-live");
         let left_dir = root.join("left");
         let right_dir = root.join("right");
-        let nested_dir = left_dir.join("deep").join("sub");
-        fs::create_dir_all(&nested_dir).expect("create left nested");
+        fs::create_dir_all(&left_dir).expect("create left");
         fs::create_dir_all(&right_dir).expect("create right");
 
         let (notify_tx, notify_rx) = mpsc::channel();
@@ -413,12 +400,11 @@ mod tests {
 
         // Clean shutdown must not hang.
         watcher.stop();
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn set_panes_deduplicates_symlinked_aliases_of_the_same_directory() {
-        let root = temp_watch_dir("symlink-dedup");
+        let root = TestDir::new("watch-symlink-dedup");
         let real_dir = root.join("real");
         let alias_dir = root.join("alias");
         fs::create_dir_all(&real_dir).expect("create real dir");
@@ -434,6 +420,5 @@ mod tests {
         );
 
         watcher.stop();
-        let _ = fs::remove_dir_all(&root);
     }
 }

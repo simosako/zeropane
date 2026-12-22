@@ -5512,6 +5512,7 @@ fn is_allowed_external_url(url: &str) -> bool {
 mod tests {
     use super::*;
     use crate::pane::PaneLoadState;
+    use crate::test_support::{TestDir, build_test_pdf};
     use rune::{App, AppSpec, Env, Mods, Runtime, el};
     use rune_highlights::Lang;
 
@@ -5521,6 +5522,40 @@ mod tests {
         while !image.is_ready() && image.error().is_none() && Instant::now() < deadline {
             std::thread::yield_now();
         }
+    }
+
+    fn temp_workspace(tag: &str) -> (TestDir, PathBuf, PathBuf) {
+        let root = TestDir::new(&format!("app-{tag}"));
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).expect("create left dir");
+        std::fs::create_dir_all(&right).expect("create right dir");
+        (root, left, right)
+    }
+
+    fn real_dir_state(left_dir: &Path, right_dir: &Path) -> AppState {
+        let left_listing =
+            fs::read_directory_listing(left_dir, SystemTime::now()).expect("read left");
+        let right_listing =
+            fs::read_directory_listing(right_dir, SystemTime::now()).expect("read right");
+        let left_sel = usize::from(left_listing.entries.len() > 1);
+        let right_sel = usize::from(right_listing.entries.len() > 1);
+        let mut left_pane =
+            PaneState::with_entries(left_dir.to_path_buf(), left_listing.entries, left_sel);
+        left_pane.dev_id = left_listing.dev_id;
+        left_pane.parent_dev_id = left_listing.parent_dev_id;
+        let mut right_pane =
+            PaneState::with_entries(right_dir.to_path_buf(), right_listing.entries, right_sel);
+        right_pane.dev_id = right_listing.dev_id;
+        right_pane.parent_dev_id = right_listing.parent_dev_id;
+        AppState::with_panes(left_pane, right_pane, PaneSide::Left, None)
+    }
+
+    fn entry_index(pane: &PaneState, name: &str) -> usize {
+        pane.entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap_or_else(|| panic!("missing entry {name}"))
     }
 
     fn fixture_entries(base: &str) -> Vec<DirEntry> {
@@ -5579,9 +5614,28 @@ mod tests {
         rt
     }
 
+    fn runtime_with_view(state: AppState) -> Runtime<AppState> {
+        let spec = AppSpec::new("test", (1200.0, 760.0), fixture_state, crate::ui::view);
+        let mut rt = App::new(spec)
+            .init(move || state)
+            .on_key_capture(AppState::on_key_capture)
+            .headless_runtime((1200.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
     fn send_key(rt: &mut Runtime<AppState>, key: Key, mods: Mods) {
         rt.key(KeyEvent { key, mods });
         rt.frame(0.0);
+    }
+
+    fn assert_key_captured(rt: &mut Runtime<AppState>, key: Key, mods: Mods) {
+        rt.update(|s, tx| {
+            assert!(
+                s.on_key_capture(&KeyEvent { key, mods }, tx),
+                "expected key capture"
+            );
+        });
     }
 
     #[test]
@@ -5900,11 +5954,25 @@ mod tests {
     }
 
     #[test]
-    fn markdown_preview_mode_toggle_lazy_source_wrap_and_link_scheme_filtering() {
+    fn is_allowed_external_url_allows_only_http_https_and_mailto() {
+        assert!(is_allowed_external_url(
+            "https://github.com/simosako/zeropane"
+        ));
+        assert!(is_allowed_external_url("HTTP://example.com/docs"));
+        assert!(is_allowed_external_url("mailto:dev@example.com"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+        assert!(!is_allowed_external_url("file:///etc/passwd"));
+        assert!(!is_allowed_external_url("#section"));
+        assert!(!is_allowed_external_url("./local.md"));
+        assert!(!is_allowed_external_url("https://"));
+    }
+
+    #[test]
+    fn markdown_preview_mode_toggle_lazy_source_and_unsafe_link_blocking() {
         use crate::preview::{MarkdownImageRef, MarkdownLoaded};
         use std::sync::Arc;
 
-        let (root, left, right) = temp_workspace("md-preview");
+        let (_root, left, right) = temp_workspace("md-preview");
         let img_path = left.join("dot.png");
         // Write embedded valid PNG icon bytes so ImageCache decodes a real local image.
         std::fs::write(&img_path, crate::branding::APP_ICON_PNG).expect("write png");
@@ -5912,14 +5980,7 @@ mod tests {
         std::fs::write(&md_path, "# Hello\n\n![dot](dot.png)\n").expect("write md");
 
         let mut rt = runtime_with_keys(real_dir_state(&left, &right));
-        // Select README.md in left pane and open Quick Look
-        let md_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "README.md")
-            .expect("README.md index");
+        let md_idx = entry_index(&rt.state.left, "README.md");
         rt.state.left.select_index(md_idx);
         send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
 
@@ -5974,35 +6035,11 @@ mod tests {
             }
         }
 
-        // Option+Z toggles wrap cleanly while in Source mode
-        let wrap_before = rt.state.preview_wrap;
-        send_key(
-            &mut rt,
-            Key::Text("z".to_owned()),
-            Mods {
-                alt: true,
-                ..Mods::default()
-            },
-        );
-        assert_eq!(rt.state.preview_wrap, !wrap_before);
-
         // Toggle back to Rendered mode
         rt.update(|s, tx| s.toggle_markdown_view_mode(tx));
         if let Some(PreviewContent::Markdown(md)) = rt.state.preview.as_ref().map(|p| &p.content) {
             assert_eq!(md.mode, MarkdownViewMode::Rendered);
         }
-
-        // External link scheme filtering
-        assert!(is_allowed_external_url(
-            "https://github.com/simosako/zeropane"
-        ));
-        assert!(is_allowed_external_url("HTTP://example.com/docs"));
-        assert!(is_allowed_external_url("mailto:dev@example.com"));
-        assert!(!is_allowed_external_url("javascript:alert(1)"));
-        assert!(!is_allowed_external_url("file:///etc/passwd"));
-        assert!(!is_allowed_external_url("#section"));
-        assert!(!is_allowed_external_url("./local.md"));
-        assert!(!is_allowed_external_url("https://"));
 
         let mut blocked = true;
         rt.update(|s, tx| {
@@ -6015,44 +6052,11 @@ mod tests {
         // Close releases preview cleanly
         send_key(&mut rt, Key::Escape, Mods::default());
         assert!(rt.state.preview.is_none());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    fn temp_workspace(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let nanos = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let root =
-            std::env::temp_dir().join(format!("zeropane-app-{tag}-{}-{nanos}", std::process::id()));
-        let left = root.join("left");
-        let right = root.join("right");
-        std::fs::create_dir_all(&left).expect("create left dir");
-        std::fs::create_dir_all(&right).expect("create right dir");
-        (root, left, right)
-    }
-
-    fn real_dir_state(left_dir: &Path, right_dir: &Path) -> AppState {
-        let left_listing =
-            fs::read_directory_listing(left_dir, SystemTime::now()).expect("read left");
-        let right_listing =
-            fs::read_directory_listing(right_dir, SystemTime::now()).expect("read right");
-        let left_sel = usize::from(left_listing.entries.len() > 1);
-        let right_sel = usize::from(right_listing.entries.len() > 1);
-        let mut left_pane =
-            PaneState::with_entries(left_dir.to_path_buf(), left_listing.entries, left_sel);
-        left_pane.dev_id = left_listing.dev_id;
-        left_pane.parent_dev_id = left_listing.parent_dev_id;
-        let mut right_pane =
-            PaneState::with_entries(right_dir.to_path_buf(), right_listing.entries, right_sel);
-        right_pane.dev_id = right_listing.dev_id;
-        right_pane.parent_dev_id = right_listing.parent_dev_id;
-        AppState::with_panes(left_pane, right_pane, PaneSide::Left, None)
     }
 
     #[test]
     fn f5_copies_and_f6_moves_across_panes_and_syncs_quick_look() {
-        let (root, left, right) = temp_workspace("f5-f6");
+        let (_root, left, right) = temp_workspace("f5-f6");
         std::fs::write(left.join("alpha.txt"), b"alpha").expect("write alpha");
         std::fs::write(left.join("beta.txt"), b"beta").expect("write beta");
 
@@ -6101,13 +6105,11 @@ mod tests {
             rt.state.preview.as_ref().map(|p| p.entry_name.as_str()),
             Some("alpha.txt")
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn conflict_banner_routes_cancel_keep_both_overwrite_and_preserves_cmd_shortcuts() {
-        let (root, left, right) = temp_workspace("conflict-keys");
+        let (_root, left, right) = temp_workspace("conflict-keys");
         std::fs::write(left.join("doc.txt"), b"from-left").expect("write left doc");
         std::fs::write(right.join("doc.txt"), b"from-right").expect("write right doc");
 
@@ -6187,13 +6189,11 @@ mod tests {
         send_key(&mut rt_same, Key::Text("k".to_owned()), Mods::default());
         assert!(rt_same.state.pending_conflict.is_none());
         assert!(left.join("doc 2.txt").exists());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn clipboard_cmd_c_cmd_v_and_option_cmd_v_copy_and_move_files() {
-        let (root, left, right) = temp_workspace("clipboard");
+        let (_root, left, right) = temp_workspace("clipboard");
         std::fs::write(left.join("clip.txt"), b"clip-body").expect("write clip");
 
         let mut rt = runtime_with_keys(real_dir_state(&left, &right));
@@ -6245,13 +6245,11 @@ mod tests {
             std::fs::read(right.join("clip.txt")).expect("read pasted move"),
             b"clip-body"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn trash_shortcuts_ignore_parent_guard_busy_ops_and_refresh_on_completion() {
-        let (root, left, right) = temp_workspace("trash-guard");
+        let (_root, left, right) = temp_workspace("trash-guard");
         std::fs::write(left.join("a.txt"), b"a").expect("write a");
         std::fs::write(left.join("b.txt"), b"b").expect("write b");
 
@@ -6300,8 +6298,6 @@ mod tests {
             rt.state.status_notice.as_deref(),
             Some("Moved \"a.txt\" to Trash")
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn type_ahead_entries(base: &str, names: &[(&str, EntryKind)]) -> Vec<DirEntry> {
@@ -6539,7 +6535,7 @@ mod tests {
 
     #[test]
     fn conflict_banner_and_modifiers_take_precedence_over_type_ahead() {
-        let (root, left, right) = temp_workspace("type-ahead-conflict");
+        let (_root, left, right) = temp_workspace("type-ahead-conflict");
         std::fs::write(left.join("doc.txt"), b"left").expect("write left doc");
         std::fs::write(left.join("keep.txt"), b"keep").expect("write left keep");
         std::fs::write(right.join("doc.txt"), b"right").expect("write right doc");
@@ -6588,13 +6584,11 @@ mod tests {
             rt.state.left.selected_entry().map(|e| e.name.as_str()),
             Some("doc.txt")
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn cmd_r_and_shift_cmd_r_refresh_panes_and_reload_open_quick_look() {
-        let (root, left, right) = temp_workspace("manual-refresh");
+        let (_root, left, right) = temp_workspace("manual-refresh");
         std::fs::write(left.join("beta.txt"), b"v1").expect("write beta");
         std::fs::write(right.join("right-a.txt"), b"a").expect("write right-a");
 
@@ -6659,8 +6653,6 @@ mod tests {
                 .iter()
                 .any(|e| e.name == "right-b.txt")
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6674,7 +6666,7 @@ mod tests {
         std::fs::write(right.join("dup.txt"), b"r").expect("write right dup");
 
         let mut state = real_dir_state(&left, &right);
-        state.home_dir = Some(root.clone());
+        state.home_dir = Some(root.to_path_buf());
         let mut rt = runtime_with_keys(state);
 
         // Shift+Cmd+G opens path jump prefilled with abbreviated home path and selects all text.
@@ -6755,15 +6747,13 @@ mod tests {
         rt_conflict.update(|s, tx| s.open_path_jump_for(PaneSide::Right, tx));
         assert!(rt_conflict.state.path_jump.is_none());
         assert_eq!(rt_conflict.state.active, PaneSide::Left);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn open_path_jump_for_activates_inactive_pane_and_switches_cleanly() {
         let (root, left, right) = temp_workspace("path-jump-per-pane");
         let mut state = real_dir_state(&left, &right);
-        state.home_dir = Some(root.clone());
+        state.home_dir = Some(root.to_path_buf());
         let mut rt = runtime_with_keys(state);
         assert_eq!(rt.state.active, PaneSide::Left);
 
@@ -6797,13 +6787,11 @@ mod tests {
             Some(PaneSide::Left)
         );
         assert_eq!(rt.state.path_jump_edit.text, "~/left");
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn f2_inline_rename_selection_validation_collision_and_case_only_rename() {
-        let (root, left, right) = temp_workspace("inline-rename");
+        let (_root, left, right) = temp_workspace("inline-rename");
         std::fs::create_dir_all(left.join("v1.2.3")).expect("create version dir");
         std::fs::create_dir_all(left.join("Notes.app")).expect("create app bundle");
         std::fs::write(left.join("readme.md"), b"hello").expect("write readme");
@@ -6911,13 +6899,11 @@ mod tests {
             rt.state.status_notice.as_deref(),
             Some("Renamed to \"README.md\"")
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn inline_rename_synchronizes_quick_look_opposite_pane_and_cancel_triggers() {
-        let (root, left, _right) = temp_workspace("inline-rename-sync");
+        let (_root, left, _right) = temp_workspace("inline-rename-sync");
         let docs = left.join("docs");
         let nested = docs.join("sub");
         std::fs::create_dir_all(&nested).expect("create nested docs");
@@ -6990,13 +6976,11 @@ mod tests {
         assert!(rt.state.pending_conflict.is_some());
         send_key(&mut rt, Key::Function(2), Mods::default());
         assert!(rt.state.rename.is_none());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn new_folder_creates_directory_handles_validation_hidden_dotfiles_and_cancellation() {
-        let (root, left, right) = temp_workspace("new-folder");
+        let (_root, left, right) = temp_workspace("new-folder");
         std::fs::write(left.join("existing.txt"), b"hello").expect("write existing");
 
         let mut rt = runtime_with_keys(real_dir_state(&left, &right));
@@ -7113,15 +7097,13 @@ mod tests {
         rt.state.left.load_state = PaneLoadState::Error("Permission denied".to_owned());
         send_key(&mut rt, Key::Function(7), Mods::default());
         assert!(rt.state.new_folder.is_none());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn toggle_show_hidden_and_per_pane_sorting_shortcuts_work_independently() {
         use crate::fs::SortSpec;
 
-        let (root, left, right) = temp_workspace("hidden-sort");
+        let (_root, left, right) = temp_workspace("hidden-sort");
         std::fs::write(left.join(".env"), b"SECRET=1").expect("write .env");
         std::fs::write(left.join("small.txt"), b"a").expect("write small");
         std::fs::write(left.join("large.bin"), vec![0u8; 4096]).expect("write large");
@@ -7208,13 +7190,11 @@ mod tests {
             SortSpec::new(SortColumn::Modified, SortDirection::Descending)
         );
         assert_eq!(rt.state.right.sort, SortSpec::default());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn multi_selection_keyboard_and_pointer_routing_and_text_input_cmd_a() {
-        let (root, left, right) = temp_workspace("multi-select-nav");
+        let (_root, left, right) = temp_workspace("multi-select-nav");
         std::fs::write(left.join("a.txt"), b"alpha").expect("write a");
         std::fs::write(left.join("b.txt"), b"beta").expect("write b");
         std::fs::write(left.join("c.txt"), b"gamma").expect("write c");
@@ -7278,13 +7258,7 @@ mod tests {
             let _ = s.pane_mut(PaneSide::Right).clear_selection();
         });
         assert!(!rt.state.right.has_multi_selection());
-        let input_state = real_dir_state(&left, &right);
-        let spec = AppSpec::new("test-input", (900.0, 600.0), fixture_state, crate::ui::view);
-        let mut rt_input = App::new(spec)
-            .init(move || input_state)
-            .on_key_capture(AppState::on_key_capture)
-            .headless_runtime((900.0, 600.0), Env::new(true, 1.0));
-        rt_input.frame(0.0);
+        let mut rt_input = runtime_with_view(real_dir_state(&left, &right));
         rt_input.update(|s, tx| s.open_path_jump(tx));
         rt_input.frame(0.0);
         // Move text caret to end first, then Cmd+A selects the input text without selecting pane rows.
@@ -7296,8 +7270,6 @@ mod tests {
             rt_input.state.path_jump_edit.focus,
             rt_input.state.path_jump_edit.text.len()
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -7382,8 +7354,6 @@ mod tests {
             rt.state.status_notice.as_deref(),
             Some("Moved 1 item to Trash (1 failed: Cannot trash missing.txt: not found)")
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -7535,8 +7505,6 @@ mod tests {
                 .as_ref()
                 .is_some_and(|p| !p.info.allow_overwrite && p.progress.apply_all.is_none())
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -7800,8 +7768,6 @@ mod tests {
         rt.frame(0.0);
         assert!(paste_dst.join("alpha.txt").is_file());
         assert!(paste_dst.join("gamma.txt").is_file());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -7921,13 +7887,11 @@ mod tests {
             assert!(s.go_back(PaneSide::Left, tx));
         });
         assert_eq!(rt.state.left.cwd, dir_b);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn quick_filter_keyboard_flow_esc_priority_pane_switch_and_quick_look() {
-        let (root, left, right) = temp_workspace("quick-filter-flow");
+        let (_root, left, right) = temp_workspace("quick-filter-flow");
         let sub_dir = left.join("docs_sub");
         std::fs::create_dir_all(&sub_dir).expect("create sub dir");
         std::fs::write(sub_dir.join("inside.txt"), "inside\n").expect("write inside");
@@ -8086,194 +8050,98 @@ mod tests {
         assert_eq!(rt.state.left.cwd, sub_dir);
         assert!(!rt.state.left.has_active_filter());
         assert!(!rt.state.left.filter_open);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn bookmarks_toggle_popover_keyboard_flow_and_finder_quick_access_shortcuts() {
-        let (root, left, right) = temp_workspace("bookmarks-flow");
+    fn bookmarks_toggle_and_finder_quick_access_shortcuts() {
+        let (root, left, right) = temp_workspace("bookmarks-shortcuts");
         let fake_home = root.join("home");
         let desktop = fake_home.join("Desktop");
         let documents = fake_home.join("Documents");
         let downloads = fake_home.join("Downloads");
-        let proj = root.join("proj");
         std::fs::create_dir_all(&desktop).expect("create desktop");
         std::fs::create_dir_all(&documents).expect("create documents");
         std::fs::create_dir_all(&downloads).expect("create downloads");
-        std::fs::create_dir_all(&proj).expect("create proj");
 
         let mut state = real_dir_state(&left, &right);
         state.home_dir = Some(fake_home.clone());
         let mut rt = runtime_with_keys(state);
 
         // Cmd+D adds active pane directory to bookmarks, second Cmd+D removes it (no duplicates).
-        rt.update(|s, tx| {
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Command('d'),
-                    mods: rune::Mods::CMD,
-                },
-                tx,
-            ));
-        });
-        assert_eq!(rt.state.bookmarks, vec![left.clone()]);
+        assert_key_captured(&mut rt, Key::Command('d'), Mods::CMD);
+        assert_eq!(rt.state.bookmarks, vec![left]);
         assert!(rt.state.is_active_dir_bookmarked());
 
-        rt.update(|s, tx| {
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Command('d'),
-                    mods: rune::Mods::CMD,
-                },
-                tx,
-            ));
-        });
+        assert_key_captured(&mut rt, Key::Command('d'), Mods::CMD);
         assert!(rt.state.bookmarks.is_empty());
 
-        // Add two bookmarks (`left` and `proj`).
-        rt.state.bookmarks.push(left.clone());
-        rt.state.bookmarks.push(proj.clone());
-
         // Finder shortcuts jump active pane directly without affecting right pane.
-        rt.update(|s, tx| {
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Command('d'),
-                    mods: rune::Mods::CMD | rune::Mods::SHIFT,
-                },
-                tx,
-            ));
-        });
+        assert_key_captured(&mut rt, Key::Command('d'), Mods::CMD | Mods::SHIFT);
         assert_eq!(rt.state.left.cwd, desktop);
         assert_eq!(rt.state.right.cwd, right);
 
-        rt.update(|s, tx| {
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Command('l'),
-                    mods: rune::Mods::CMD | rune::Mods::ALT,
-                },
-                tx,
-            ));
-        });
+        assert_key_captured(&mut rt, Key::Command('l'), Mods::CMD | Mods::ALT);
         assert_eq!(rt.state.left.cwd, downloads);
 
-        rt.update(|s, tx| {
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Command('o'),
-                    mods: rune::Mods::CMD | rune::Mods::SHIFT,
-                },
-                tx,
-            ));
-        });
+        assert_key_captured(&mut rt, Key::Command('o'), Mods::CMD | Mods::SHIFT);
         assert_eq!(rt.state.left.cwd, documents);
 
-        rt.update(|s, tx| {
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Command('h'),
-                    mods: rune::Mods::CMD | rune::Mods::SHIFT,
-                },
-                tx,
-            ));
-        });
+        assert_key_captured(&mut rt, Key::Command('h'), Mods::CMD | Mods::SHIFT);
         assert_eq!(rt.state.left.cwd, fake_home);
+    }
+
+    #[test]
+    fn bookmarks_popover_keyboard_jump_delete_and_escape() {
+        let (root, left, right) = temp_workspace("bookmarks-popover-keys");
+        let fake_home = root.join("home");
+        let desktop = fake_home.join("Desktop");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&desktop).expect("create desktop");
+        std::fs::create_dir_all(&proj).expect("create proj");
+
+        let mut state = real_dir_state(&left, &right);
+        state.home_dir = Some(fake_home.clone());
+        state.bookmarks.push(left);
+        state.bookmarks.push(proj.clone());
+        let mut rt = runtime_with_keys(state);
 
         // Cmd+B opens Bookmarks popover; digit '2' jumps immediately to 2nd item (Desktop) and closes.
-        rt.update(|s, tx| {
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Command('b'),
-                    mods: rune::Mods::CMD,
-                },
-                tx,
-            ));
-        });
+        assert_key_captured(&mut rt, Key::Command('b'), Mods::CMD);
         assert!(rt.state.bookmarks_popover.is_some());
-        rt.update(|s, tx| {
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Text("2".to_owned()),
-                    mods: rune::Mods::NONE,
-                },
-                tx,
-            ));
-        });
+        assert_key_captured(&mut rt, Key::Text("2".to_owned()), Mods::NONE);
         assert!(rt.state.bookmarks_popover.is_none());
         assert_eq!(rt.state.left.cwd, desktop);
 
-        // Re-open with deterministic 2 quick access + 2 bookmarks, navigate with Down, Backspace removes
-        // selected user bookmark, Return jumps to remaining bookmark.
+        // Re-open with deterministic 2 quick access + 2 bookmarks; Down + Backspace removes first bookmark.
         rt.state.open_bookmarks_popover_with_items(vec![
             QuickAccessItem {
                 kind: QuickAccessKind::Home,
-                path: fake_home.clone(),
+                path: fake_home,
             },
             QuickAccessItem {
                 kind: QuickAccessKind::Desktop,
-                path: desktop.clone(),
+                path: desktop,
             },
         ]);
-        // Move to index 2 (first bookmark: `left`) and press Backspace to remove it.
-        rt.update(|s, tx| {
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Down,
-                    mods: rune::Mods::NONE,
-                },
-                tx,
-            ));
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Down,
-                    mods: rune::Mods::NONE,
-                },
-                tx,
-            ));
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Backspace,
-                    mods: rune::Mods::NONE,
-                },
-                tx,
-            ));
-        });
+        assert_key_captured(&mut rt, Key::Down, Mods::NONE);
+        assert_key_captured(&mut rt, Key::Down, Mods::NONE);
+        assert_key_captured(&mut rt, Key::Backspace, Mods::NONE);
         assert_eq!(rt.state.bookmarks, vec![proj.clone()]);
         assert_eq!(
             rt.state.bookmarks_popover.as_ref().map(|p| p.selected),
             Some(2)
         );
 
-        // Press Return to jump to remaining bookmark (`proj`) and close popover.
-        rt.update(|s, tx| {
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Enter,
-                    mods: rune::Mods::NONE,
-                },
-                tx,
-            ));
-        });
+        // Return jumps to remaining bookmark (`proj`) and closes popover.
+        assert_key_captured(&mut rt, Key::Enter, Mods::NONE);
         assert!(rt.state.bookmarks_popover.is_none());
         assert_eq!(rt.state.left.cwd, proj);
 
-        // Opening popover and pressing Escape closes cleanly without changing directories.
-        rt.update(|s, tx| {
-            assert!(s.toggle_bookmarks_popover(tx));
-            assert!(s.on_key_capture(
-                &KeyEvent {
-                    key: Key::Escape,
-                    mods: rune::Mods::NONE,
-                },
-                tx,
-            ));
-        });
+        // Escape closes without changing directories.
+        rt.update(|s, tx| assert!(s.toggle_bookmarks_popover(tx)));
+        assert_key_captured(&mut rt, Key::Escape, Mods::NONE);
         assert!(rt.state.bookmarks_popover.is_none());
         assert_eq!(rt.state.left.cwd, proj);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -8298,7 +8166,7 @@ mod tests {
         let loaded = state_store::load_from_path(&state_file);
         let mut rt = runtime_with_keys(AppState::from_persisted(
             right.clone(),
-            Some(root.clone()),
+            Some(root.to_path_buf()),
             None,
             loaded,
             Some(state_file.clone()),
@@ -8336,14 +8204,12 @@ mod tests {
         assert_eq!(reloaded.left_dir, Some(left));
         assert_eq!(reloaded.right_dir, Some(right));
         assert_eq!(reloaded.window_size, Some((1440, 900)));
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn fs_watch_event_quietly_refreshes_preserves_notice_syncs_quick_look_and_defers_inline_edits()
     {
-        let (root, left, right) = temp_workspace("fs-watch-app");
+        let (_root, left, right) = temp_workspace("fs-watch-app");
         std::fs::write(left.join("alpha.txt"), "v1\n").expect("write alpha");
         std::fs::write(right.join("beta.txt"), "b1\n").expect("write beta");
 
@@ -8421,8 +8287,6 @@ mod tests {
             assert!(!s.handle_fs_watch_event(false, true, tx));
         });
         assert_eq!(rt.state.right.item_count(), 2);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -8521,7 +8385,7 @@ mod tests {
         rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
             kind: TransferKind::Copy,
             src: left.join("left.txt"),
-            dst_dir: right.clone(),
+            dst_dir: right,
             target_name: "right.txt".to_owned(),
             allow_overwrite: true,
         }));
@@ -8530,8 +8394,6 @@ mod tests {
         });
         assert_eq!(rt.state.left.cwd, second_target);
         assert!(rt.state.pending_conflict.is_some());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -8585,8 +8447,6 @@ mod tests {
         rt.update(|s, tx| s.reopen_window(tx));
         assert!(!rt.state.window_closed);
         assert_eq!(rt.state.right.item_count(), 4);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -8597,12 +8457,7 @@ mod tests {
 
         let mut state = real_dir_state(&left, &right);
         state.persistence_path = Some(state_file.clone());
-        let spec = AppSpec::new("test", (1200.0, 760.0), fixture_state, crate::ui::view);
-        let mut rt = App::new(spec)
-            .init(move || state)
-            .on_key_capture(AppState::on_key_capture)
-            .headless_runtime((1200.0, 760.0), Env::new(true, 1.0));
-        rt.frame(0.0);
+        let mut rt = runtime_with_view(state);
         assert!(rt.state.preview_wrap, "preview wrap must default to true");
 
         // Open Quick Look on notes.md.
@@ -8612,10 +8467,7 @@ mod tests {
         let rev_before = rt.state.preview.as_ref().expect("preview open").revision;
 
         // Option+Z toggles wrap off, bumps preview revision, and persists to state.conf.
-        let alt_mods = Mods {
-            alt: true,
-            ..Default::default()
-        };
+        let alt_mods = Mods::ALT;
         send_key(&mut rt, Key::Text("z".into()), alt_mods);
         assert!(!rt.state.preview_wrap);
         assert_eq!(
@@ -8633,7 +8485,7 @@ mod tests {
         rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
             kind: TransferKind::Copy,
             src: left.join("notes.md"),
-            dst_dir: right.clone(),
+            dst_dir: right,
             target_name: "notes.md".to_owned(),
             allow_overwrite: true,
         }));
@@ -8649,64 +8501,15 @@ mod tests {
             rt.state.preview_wrap,
             "Option+Z must not toggle preview wrap while an inline text field has focus"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    fn build_test_pdf(page_count: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(b"%PDF-1.4\n");
-        let mut offsets = Vec::with_capacity(2 + page_count);
-        offsets.push(out.len());
-        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-        offsets.push(out.len());
-        let kids: String = (0..page_count)
-            .map(|i| format!("{} 0 R", 3 + i))
-            .collect::<Vec<_>>()
-            .join(" ");
-        out.extend_from_slice(
-            format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n")
-                .as_bytes(),
-        );
-        for i in 0..page_count {
-            offsets.push(out.len());
-            let obj_num = 3 + i;
-            out.extend_from_slice(
-                format!(
-                    "{obj_num} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 280] >>\nendobj\n"
-                )
-                .as_bytes(),
-            );
-        }
-        let xref_offset = out.len();
-        let total_objs = 1 + offsets.len();
-        out.extend_from_slice(format!("xref\n0 {total_objs}\n").as_bytes());
-        out.extend_from_slice(b"0000000000 65535 f \n");
-        for off in &offsets {
-            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-        }
-        out.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
-            )
-            .as_bytes(),
-        );
-        out
     }
 
     #[test]
     fn pdf_preview_paginates_clamps_discards_stale_and_respects_focus_guards() {
-        let (root, left, right) = temp_workspace("pdf-preview-pagination");
+        let (_root, left, right) = temp_workspace("pdf-preview-pagination");
         let pdf_path = left.join("manual.pdf");
         std::fs::write(&pdf_path, build_test_pdf(3)).expect("write 3-page pdf");
 
-        let state = real_dir_state(&left, &right);
-        let spec = AppSpec::new("test", (1200.0, 760.0), fixture_state, crate::ui::view);
-        let mut rt = App::new(spec)
-            .init(move || state)
-            .on_key_capture(AppState::on_key_capture)
-            .headless_runtime((1200.0, 760.0), Env::new(true, 1.0));
-        rt.frame(0.0);
+        let mut rt = runtime_with_view(real_dir_state(&left, &right));
 
         // Select manual.pdf (index 1 after `..`) and open Quick Look.
         let _ = rt.state.left.select_index(1);
@@ -8766,7 +8569,7 @@ mod tests {
         });
 
         // Matching page 1 outcome applies cleanly and settles.
-        let fresh_page1 = preview::rasterize_pdf_page(pdf_path.clone(), Arc::clone(&doc), 1);
+        let fresh_page1 = preview::rasterize_pdf_page(pdf_path, Arc::clone(&doc), 1);
         rt.update(|s, tx| {
             assert!(s.apply_pdf_page_outcome(fresh_page1, tx));
         });
@@ -8813,17 +8616,44 @@ mod tests {
         // Closing Quick Look releases the PDF preview payload.
         rt.update(|s, tx| s.close_preview(tx));
         assert!(rt.state.preview.is_none());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn developer_rich_previews_apply_toggle_modes_sync_wrap_and_clear_buffers() {
-        let (root, left, right) = temp_workspace("dev-rich-app");
+    fn mermaid_preview_toggles_rendered_and_lazy_source_modes() {
+        let (_root, left, right) = temp_workspace("mermaid-app");
         let mmd_path = left.join("diagram.mmd");
+        std::fs::write(&mmd_path, "flowchart LR\n  A --> B\n").expect("write mmd");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        let mmd_idx = entry_index(&rt.state.left, "diagram.mmd");
+        let _ = rt.state.left.select_index(mmd_idx);
+        rt.update(|s, tx| s.toggle_preview(tx));
+        let mmd_outcome =
+            preview::load_preview(&mmd_path, EntryKind::File, None, SystemTime::now());
+        rt.update(|s, tx| assert!(s.apply_preview_outcome(mmd_outcome, tx)));
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Mermaid(m) if m.mode == MermaidViewMode::Rendered && m.source_cache.is_none()
+        ));
+
+        rt.update(|s, tx| s.toggle_mermaid_view_mode(tx));
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Mermaid(m) if m.mode == MermaidViewMode::Source && m.source_cache.is_some()
+        ));
+
+        rt.update(|s, tx| s.toggle_mermaid_view_mode(tx));
+        assert!(matches!(
+            &rt.state.preview.as_ref().expect("preview").content,
+            PreviewContent::Mermaid(m) if m.mode == MermaidViewMode::Rendered
+        ));
+    }
+
+    #[test]
+    fn diff_and_ansi_log_previews_sync_wrap_toggle_mode_and_clear_buffers() {
+        let (_root, left, right) = temp_workspace("diff-ansi-app");
         let diff_path = left.join("fix.diff");
         let log_path = left.join("build.log");
-        std::fs::write(&mmd_path, "flowchart LR\n  A --> B\n").expect("write mmd");
         std::fs::write(
             &diff_path,
             concat!(
@@ -8842,59 +8672,15 @@ mod tests {
         std::fs::write(&log_path, "\x1b[32mPASS\x1b[0m a\n\x1b[31mFAIL\x1b[0m b\n")
             .expect("write log");
 
-        let state = real_dir_state(&left, &right);
-        let spec = AppSpec::new("test", (1200.0, 760.0), fixture_state, crate::ui::view);
-        let mut rt = App::new(spec)
-            .init(move || state)
-            .on_key_capture(AppState::on_key_capture)
-            .headless_runtime((1200.0, 760.0), Env::new(true, 1.0));
-        rt.frame(0.0);
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
 
-        // 1. Standalone Mermaid: defaults to Rendered, toggles lazily to Source and back.
-        let mmd_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "diagram.mmd")
-            .expect("diagram.mmd index");
-        let _ = rt.state.left.select_index(mmd_idx);
-        rt.update(|s, tx| s.toggle_preview(tx));
-        let mmd_outcome =
-            preview::load_preview(&mmd_path, EntryKind::File, None, SystemTime::now());
-        rt.update(|s, tx| {
-            assert!(s.apply_preview_outcome(mmd_outcome, tx));
-        });
-        assert!(matches!(
-            &rt.state.preview.as_ref().expect("preview").content,
-            PreviewContent::Mermaid(m) if m.mode == MermaidViewMode::Rendered && m.source_cache.is_none()
-        ));
-        rt.update(|s, tx| s.toggle_mermaid_view_mode(tx));
-        assert!(matches!(
-            &rt.state.preview.as_ref().expect("preview").content,
-            PreviewContent::Mermaid(m) if m.mode == MermaidViewMode::Source && m.source_cache.is_some()
-        ));
-        rt.update(|s, tx| s.toggle_mermaid_view_mode(tx));
-        assert!(matches!(
-            &rt.state.preview.as_ref().expect("preview").content,
-            PreviewContent::Mermaid(m) if m.mode == MermaidViewMode::Rendered
-        ));
-
-        // 2. Diff: applies files into diff_preview_state, toggles Unified <-> Split, syncs Wrap.
-        let diff_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "fix.diff")
-            .expect("fix.diff index");
+        // 1. Diff: applies files into diff_preview_state, toggles Unified <-> Split, syncs Wrap.
+        let diff_idx = entry_index(&rt.state.left, "fix.diff");
         let _ = rt.state.left.select_index(diff_idx);
-        rt.update(|s, tx| s.refresh_preview_for_active(tx));
+        rt.update(|s, tx| s.toggle_preview(tx));
         let diff_outcome =
             preview::load_preview(&diff_path, EntryKind::File, None, SystemTime::now());
-        rt.update(|s, tx| {
-            assert!(s.apply_preview_outcome(diff_outcome, tx));
-        });
+        rt.update(|s, tx| assert!(s.apply_preview_outcome(diff_outcome, tx)));
         assert_eq!(rt.state.diff_preview_state.files().len(), 1);
         assert_eq!(rt.state.diff_preview_state.mode(), DiffMode::Unified);
         assert!(rt.state.diff_preview_state.wrap());
@@ -8918,14 +8704,8 @@ mod tests {
         assert!(!rt.state.preview_wrap);
         assert!(!rt.state.diff_preview_state.wrap());
 
-        // 3. ANSI log: clears previous diff_preview_state and populates ansi_log_state.
-        let log_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "build.log")
-            .expect("build.log index");
+        // 2. Switching to ANSI log clears stale diff_preview_state and populates ansi_log_state.
+        let log_idx = entry_index(&rt.state.left, "build.log");
         let _ = rt.state.left.select_index(log_idx);
         rt.update(|s, tx| s.refresh_preview_for_active(tx));
         assert!(
@@ -8934,47 +8714,30 @@ mod tests {
         );
         let log_outcome =
             preview::load_preview(&log_path, EntryKind::File, None, SystemTime::now());
-        rt.update(|s, tx| {
-            assert!(s.apply_preview_outcome(log_outcome, tx));
-        });
+        rt.update(|s, tx| assert!(s.apply_preview_outcome(log_outcome, tx)));
         assert_eq!(rt.state.ansi_log_state.line_count(), 2);
         assert!(matches!(
             &rt.state.preview.as_ref().expect("preview").content,
             PreviewContent::AnsiLog(_)
         ));
 
-        // 4. Closing Quick Look clears ansi_log_state and diff_preview_state cleanly.
+        // 3. Closing Quick Look clears both buffers cleanly.
         rt.update(|s, tx| s.close_preview(tx));
         assert!(rt.state.preview.is_none());
         assert!(rt.state.ansi_log_state.is_empty());
         assert!(rt.state.diff_preview_state.files().is_empty());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn media_preview_lifecycle_controls_polling_and_keyboard_guards() {
-        let (root, left, right) = temp_workspace("media-preview");
+        let (_root, left, right) = temp_workspace("media-preview");
         let wav_path = left.join("track.wav");
         // 10-second 8 kHz mono PCM WAV (160 KB) for deterministic real AVFoundation probing/playback.
         std::fs::write(&wav_path, preview::synth_pcm_wav_bytes(8_000, 80_000))
             .expect("write test wav");
 
-        let state = real_dir_state(&left, &right);
-        let spec = AppSpec::new("test", (1200.0, 760.0), fixture_state, crate::ui::view);
-        let mut rt = App::new(spec)
-            .init(move || state)
-            .on_key_capture(AppState::on_key_capture)
-            .headless_runtime((1200.0, 760.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-
-        let wav_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "track.wav")
-            .expect("track.wav index");
+        let mut rt = runtime_with_view(real_dir_state(&left, &right));
+        let wav_idx = entry_index(&rt.state.left, "track.wav");
         let _ = rt.state.left.select_index(wav_idx);
 
         // Open Quick Look and apply off-thread probe outcome synchronously without racing
@@ -9096,8 +8859,6 @@ mod tests {
             !cloned_player.is_playing(),
             "closing Quick Look must immediately pause the active Player"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -9207,7 +8968,7 @@ mod tests {
 
     #[test]
     fn drag_lifecycle_selection_guards_single_batch_drop_and_conflict_handoff() {
-        let (root, left, right) = temp_workspace("drag-lifecycle");
+        let (_root, left, right) = temp_workspace("drag-lifecycle");
         let left_sub = left.join("sub");
         std::fs::create_dir(&left_sub).expect("create left sub");
         std::fs::write(left.join("alpha.txt"), b"alpha").expect("write alpha");
@@ -9394,12 +9155,10 @@ mod tests {
         assert!(left.join("alpha.txt").is_file());
         assert!(left.join("beta.txt").is_file());
         assert_eq!(rt.state.status_notice.as_deref(), Some("Copied 2 items"));
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn external_drop_validation_allows_same_parent_and_enforces_guards() {
+    fn is_valid_external_drop_destination_allows_same_parent_and_rejects_self_or_descendant() {
         let dir = PathBuf::from("/tmp/ext-folder");
         let file_in_dir = dir.join("note.txt");
         let child_dir = dir.join("nested");
@@ -9426,29 +9185,21 @@ mod tests {
         ));
         // Any invalid item in a batch rejects the whole batch.
         assert!(!is_valid_external_drop_destination(
-            &[external_file.clone(), dir.clone()],
+            &[external_file, dir],
             &child_dir
         ));
+    }
 
-        let root = std::env::temp_dir().join(format!("zeropane-ext-val-{}", std::process::id()));
-        let left = root.join("left");
-        let right = root.join("right");
+    #[test]
+    fn external_drop_target_guards_and_hover_state() {
+        let (_root, left, right) = temp_workspace("ext-val");
         let left_sub = left.join("sub");
-        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&left_sub).expect("create left/sub");
-        std::fs::create_dir_all(&right).expect("create right");
         std::fs::write(left.join("a.txt"), b"a").expect("write a");
         std::fs::write(right.join("b.txt"), b"b").expect("write b");
 
-        let mut rt = rune::Runtime::new(
-            real_dir_state(&left, &right),
-            |_, _| rune::el(),
-            (800.0, 600.0),
-            rune::Env::new(true, 1.0),
-        );
-        rt.frame(0.0);
-
-        let ext = vec![external_file];
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        let ext = vec![PathBuf::from("/tmp/elsewhere/photo.png")];
         assert!(
             rt.state
                 .accepts_external_drop_target(&ext, &DropTarget::Pane(PaneSide::Left))
@@ -9514,19 +9265,12 @@ mod tests {
             rt.state.hovered_drop_target().map(|h| &h.target),
             Some(&target)
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn external_drop_lifecycle_activates_pane_copies_and_routes_same_parent_conflict() {
-        let root = std::env::temp_dir().join(format!("zeropane-ext-life-{}", std::process::id()));
-        let left = root.join("left");
-        let right = root.join("right");
+        let (root, left, right) = temp_workspace("ext-life");
         let external = root.join("external");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&left).expect("create left");
-        std::fs::create_dir_all(&right).expect("create right");
         std::fs::create_dir_all(&external).expect("create external");
         std::fs::write(left.join("keep.txt"), b"keep").expect("write keep");
         std::fs::write(left.join("keep2.txt"), b"keep2").expect("write keep2");
@@ -9534,29 +9278,11 @@ mod tests {
         std::fs::write(external.join("ext1.txt"), b"one").expect("write ext1");
         std::fs::write(external.join("ext2.txt"), b"two").expect("write ext2");
 
-        let mut rt = rune::Runtime::new(
-            real_dir_state(&left, &right),
-            |_, _| rune::el(),
-            (800.0, 600.0),
-            rune::Env::new(true, 1.0),
-        );
-        rt.frame(0.0);
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
 
         // Multi-select items in Left pane so we can verify external drop on Right does not clear Left selection.
-        let keep_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "keep.txt")
-            .expect("keep idx");
-        let keep2_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "keep2.txt")
-            .expect("keep2 idx");
+        let keep_idx = entry_index(&rt.state.left, "keep.txt");
+        let keep2_idx = entry_index(&rt.state.left, "keep2.txt");
         rt.update(|s, tx| {
             s.click_row(PaneSide::Left, keep_idx, Instant::now(), tx);
             s.cmd_click_row(PaneSide::Left, keep2_idx, tx);
@@ -9637,29 +9363,15 @@ mod tests {
         assert!(rt.state.pending_conflict.is_none());
         assert!(right.join("existing.txt").is_file());
         assert!(right.join("existing 2.txt").is_file());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn drag_out_item_builds_single_and_multi_selection_copy_only_and_no_within_app() {
-        let root =
-            std::env::temp_dir().join(format!("zeropane-drag-out-item-{}", std::process::id()));
-        let left = root.join("left");
-        let right = root.join("right");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&left).expect("create left");
-        std::fs::create_dir_all(&right).expect("create right");
+        let (_root, left, right) = temp_workspace("drag-out-item");
         std::fs::write(left.join("a.txt"), b"a").expect("write a");
         std::fs::write(left.join("b.txt"), b"b").expect("write b");
 
-        let mut rt = rune::Runtime::new(
-            real_dir_state(&left, &right),
-            |_, _| rune::el(),
-            (800.0, 600.0),
-            rune::Env::new(true, 1.0),
-        );
-        rt.frame(0.0);
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
 
         // Synthetic parent row `..` produces no DragItem.
         assert!(
@@ -9668,20 +9380,8 @@ mod tests {
                 .is_none()
         );
 
-        let a_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "a.txt")
-            .expect("a idx");
-        let b_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "b.txt")
-            .expect("b idx");
+        let a_idx = entry_index(&rt.state.left, "a.txt");
+        let b_idx = entry_index(&rt.state.left, "b.txt");
 
         // Single row fallback path offers Copy only without Move or within_app.
         let single = rt
@@ -9727,45 +9427,19 @@ mod tests {
             rt.state
                 .is_path_dragged(PaneSide::Left, &left.join("b.txt"))
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn drag_out_lifecycle_handles_handoff_moved_copied_linked_and_cancelled() {
-        let root =
-            std::env::temp_dir().join(format!("zeropane-drag-out-life-{}", std::process::id()));
-        let left = root.join("left");
-        let right = root.join("right");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&left).expect("create left");
-        std::fs::create_dir_all(&right).expect("create right");
+        let (_root, left, right) = temp_workspace("drag-out-life");
         std::fs::write(left.join("one.txt"), b"one").expect("write one");
         std::fs::write(left.join("two.txt"), b"two").expect("write two");
         std::fs::write(left.join("three.txt"), b"three").expect("write three");
 
-        let mut rt = rune::Runtime::new(
-            real_dir_state(&left, &right),
-            |_, _| rune::el(),
-            (800.0, 600.0),
-            rune::Env::new(true, 1.0),
-        );
-        rt.frame(0.0);
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
 
-        let one_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "one.txt")
-            .expect("one idx");
-        let two_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "two.txt")
-            .expect("two idx");
+        let one_idx = entry_index(&rt.state.left, "one.txt");
+        let two_idx = entry_index(&rt.state.left, "two.txt");
 
         // 1. Cancelled drag-out restores dimming and preserves multi-selection & files.
         rt.update(|s, tx| {
@@ -9854,15 +9528,13 @@ mod tests {
         rt.update(|s, tx| s.begin_external_drag_out(PaneSide::Left, two_now, tx));
         rt.update(|s, tx| s.end_external_drag_out(DragOutcome::Moved, tx));
         assert!(left.join("two.txt").is_file());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn terminal_context_menus_expose_open_in_terminal_for_pane_and_directories_only() {
         use crate::terminal::KnownTerminal;
 
-        let (root, left, right) = temp_workspace("term-ctx");
+        let (_root, left, right) = temp_workspace("term-ctx");
         let sub_dir = left.join("subdir");
         let app_bundle = left.join("Sample.app");
         std::fs::create_dir_all(&sub_dir).expect("create subdir");
@@ -9985,23 +9657,14 @@ mod tests {
         );
 
         // 5. Dispatching directory-row action opens that specific subdirectory; pane action opens pane cwd.
-        let dir_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "subdir")
-            .expect("subdir idx");
+        let dir_idx = entry_index(&rt.state.left, "subdir");
         rt.state.left.select_index(dir_idx);
         rt.update(|s, tx| {
             s.handle_context_menu_action(PaneSide::Left, CTX_OPEN_TERMINAL_ENTRY, tx);
         });
         assert_eq!(
             rt.state.last_terminal_launch,
-            Some((
-                TerminalPreference::Known(KnownTerminal::Ghostty),
-                sub_dir.clone()
-            ))
+            Some((TerminalPreference::Known(KnownTerminal::Ghostty), sub_dir))
         );
 
         rt.update(|s, tx| {
@@ -10010,44 +9673,25 @@ mod tests {
         assert_eq!(rt.state.active, PaneSide::Right);
         assert_eq!(
             rt.state.last_terminal_launch,
-            Some((
-                TerminalPreference::Known(KnownTerminal::Ghostty),
-                right.clone()
-            ))
+            Some((TerminalPreference::Known(KnownTerminal::Ghostty), right))
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn ctrl_cmd_t_always_opens_active_pane_cwd_and_respects_modals_and_errors() {
         use crate::terminal::KnownTerminal;
 
-        let (root, left, right) = temp_workspace("term-shortcut");
+        let (_root, left, right) = temp_workspace("term-shortcut");
         let sub_dir = left.join("alpha");
         std::fs::create_dir_all(&sub_dir).expect("create alpha dir");
 
         let mut rt = runtime_with_keys(real_dir_state(&left, &right));
-        let alpha_idx = rt
-            .state
-            .left
-            .entries
-            .iter()
-            .position(|e| e.name == "alpha")
-            .expect("alpha idx");
+        let alpha_idx = entry_index(&rt.state.left, "alpha");
         rt.state.left.select_index(alpha_idx);
 
         // Even with cursor resting on subdirectory `alpha`, `⌃⌘T` opens the active pane's cwd (`left`).
-        let ctrl_cmd = Mods {
-            cmd: true,
-            ctrl: true,
-            ..Mods::default()
-        };
-        rt.key(KeyEvent {
-            key: Key::Text("t".into()),
-            mods: ctrl_cmd,
-        });
-        rt.frame(0.0);
+        let ctrl_cmd = Mods::CMD | Mods::CTRL;
+        send_key(&mut rt, Key::Text("t".into()), ctrl_cmd);
         assert_eq!(
             rt.state.last_terminal_launch,
             Some((TerminalPreference::default(), left.clone()))
@@ -10058,21 +9702,13 @@ mod tests {
         rt.update(|s, tx| {
             let _ = s.open_bookmarks_popover(tx);
         });
-        rt.key(KeyEvent {
-            key: Key::Text("t".into()),
-            mods: ctrl_cmd,
-        });
-        rt.frame(0.0);
+        send_key(&mut rt, Key::Text("t".into()), ctrl_cmd);
         assert!(rt.state.last_terminal_launch.is_none());
         rt.state.close_bookmarks_popover();
 
         // When the active pane is in an error state, `⌃⌘T` reports error and does not launch.
         rt.state.left.load_state = PaneLoadState::Error("No access".to_owned());
-        rt.key(KeyEvent {
-            key: Key::Text("t".into()),
-            mods: ctrl_cmd,
-        });
-        rt.frame(0.0);
+        send_key(&mut rt, Key::Text("t".into()), ctrl_cmd);
         assert!(rt.state.last_terminal_launch.is_none());
         assert!(
             rt.state
@@ -10096,8 +9732,6 @@ mod tests {
             .expect("missing app notice");
         assert!(notice.contains("Ghostty"));
         assert!(notice.contains("Terminal App"));
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -10112,8 +9746,8 @@ mod tests {
         std::fs::write(&invalid_file, "nope").expect("plain file");
 
         let mut rt = runtime_with_keys(AppState::from_persisted(
-            left.clone(),
-            Some(root.clone()),
+            left,
+            Some(root.to_path_buf()),
             None,
             PersistedState::default(),
             Some(state_file.clone()),
@@ -10251,7 +9885,5 @@ mod tests {
             state_store::load_from_path(&state_file).terminal_app,
             TerminalPreference::Custom(custom_app)
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -500,24 +500,8 @@ pub fn launch_in_terminal_with_roots(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_root(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "zeropane-terminal-{tag}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp root");
-        dir
-    }
 
     fn make_bundle(parent: &Path, name: &str) -> PathBuf {
         let bundle = parent.join(name);
@@ -580,7 +564,7 @@ mod tests {
 
     #[test]
     fn scan_installed_terminals_detects_catalog_apps_and_marks_missing_configured_app() {
-        let root = temp_root("scan");
+        let root = TestDir::new("terminal-scan");
         let sys_utils = root.join("SystemUtilities");
         let sys_apps = root.join("Applications");
         let user_apps = root.join("UserApplications");
@@ -638,13 +622,11 @@ mod tests {
             .expect("missing custom app should appear in picker");
         assert!(!custom_opt.available);
         assert_eq!(custom_opt.display_name, "Gone");
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn normalize_selected_app_normalizes_known_apps_and_rejects_non_app_paths() {
-        let root = temp_root("normalize");
+        let root = TestDir::new("terminal-normalize");
         let sys_utils = root.join("SystemUtilities");
         let sys_apps = root.join("Applications");
         let other_dir = root.join("Other");
@@ -675,8 +657,6 @@ mod tests {
         assert!(normalize_selected_app_in_roots(&plain_file, &roots).is_err());
         assert!(normalize_selected_app_in_roots(&plain_dir, &roots).is_err());
         assert!(normalize_selected_app_in_roots(&other_dir.join("Missing.app"), &roots).is_err());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -736,7 +716,7 @@ mod tests {
 
     #[test]
     fn launch_in_terminal_reports_explicit_errors_without_fallback_or_spawning() {
-        let root = temp_root("launch-err");
+        let root = TestDir::new("terminal-launch-err");
         let work_dir = root.join("workspace");
         fs::create_dir_all(&work_dir).expect("workspace dir");
         let empty_roots = SearchRoots {
@@ -773,7 +753,5 @@ mod tests {
                 dir: root.join("does-not-exist")
             }
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

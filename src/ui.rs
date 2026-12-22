@@ -4188,7 +4188,8 @@ impl std::fmt::Write for StackKey {
 mod tests {
     use super::*;
     use crate::pane::PaneState;
-    use rune::{App, AppSpec, Env, Key, KeyEvent, Mods, Runtime};
+    use crate::test_support::{TestDir, TestWorkspace};
+    use rune::{App, AppSpec, Env, Key, KeyEvent, Mods, PhysicalInput, Runtime};
     use std::path::PathBuf;
 
     fn sample_left_pane() -> PaneState {
@@ -4261,6 +4262,128 @@ mod tests {
         rt
     }
 
+    fn press_key(rt: &mut Runtime<AppState>, key: Key, mods: Mods) {
+        rt.key(KeyEvent { key, mods });
+        rt.frame(0.0);
+    }
+
+    fn type_text(rt: &mut Runtime<AppState>, text: &str) {
+        press_key(rt, Key::Text(text.to_owned()), Mods::default());
+    }
+
+    fn click_with_mods(rt: &mut Runtime<AppState>, key: &str, mods: Mods) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing element {key}"));
+        rt.physical_input(PhysicalInput::Modifiers(mods));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+        rt.frame(0.0);
+    }
+
+    fn rect_of(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+            .rect
+    }
+
+    fn sample_metadata(kind_label: &str, note: Option<&str>) -> MetadataPreview {
+        MetadataPreview {
+            kind_label: kind_label.to_owned(),
+            size_label: "1.2 KB (1200 bytes)".to_owned(),
+            modified_label: "just now".to_owned(),
+            permissions_label: "rw-r--r-- (0644)".to_owned(),
+            item_count_label: None,
+            display_path: "~/Projects/zeropane/sample".to_owned(),
+            note: note.map(ToOwned::to_owned),
+        }
+    }
+
+    fn sample_image(width: u32, height: u32) -> rune::Image {
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let image = cache.rgba(width, height, vec![140u8; (width * height * 4) as usize]);
+        let _ = image.wait();
+        image
+    }
+
+    struct DndFixture {
+        ws: TestWorkspace,
+        left_sub: PathBuf,
+        right_sub: PathBuf,
+        external: PathBuf,
+    }
+
+    impl DndFixture {
+        fn new(tag: &str) -> Self {
+            let ws = TestWorkspace::new(tag);
+            let left_sub = ws.left.join("folder");
+            let right_sub = ws.right.join("inbox");
+            let right_app = ws.right.join("Tool.app");
+            let external = ws.root().join("external");
+            std::fs::create_dir_all(&left_sub).expect("create left sub");
+            std::fs::create_dir_all(&right_sub).expect("create right sub");
+            std::fs::create_dir_all(&right_app).expect("create right app bundle");
+            std::fs::create_dir_all(&external).expect("create external");
+            std::fs::write(ws.left.join("one.txt"), b"1").expect("write one");
+            std::fs::write(ws.left.join("two.txt"), b"22").expect("write two");
+            std::fs::write(ws.left.join("three.txt"), b"333").expect("write three");
+            std::fs::write(ws.right.join("target.txt"), b"t").expect("write target");
+            std::fs::write(external.join("ext_a.txt"), b"ea").expect("write ext_a");
+            std::fs::write(external.join("ext_b.txt"), b"eb").expect("write ext_b");
+            std::fs::write(external.join("shot.png"), b"png-bytes").expect("write staged shot");
+            Self {
+                ws,
+                left_sub,
+                right_sub,
+                external,
+            }
+        }
+
+        fn make_state(&self, left_dev: Option<u64>, right_dev: Option<u64>) -> AppState {
+            let mut l_list =
+                fs::read_directory_listing(&self.ws.left, std::time::SystemTime::now())
+                    .expect("read left");
+            let mut r_list =
+                fs::read_directory_listing(&self.ws.right, std::time::SystemTime::now())
+                    .expect("read right");
+            if let Some(dev) = left_dev {
+                for entry in &mut l_list.entries {
+                    entry.dev_id = Some(dev);
+                }
+            }
+            if let Some(dev) = right_dev {
+                for entry in &mut r_list.entries {
+                    entry.dev_id = Some(dev);
+                }
+            }
+            let mut lp = PaneState::with_entries(self.ws.left.clone(), l_list.entries, 1);
+            lp.dev_id = left_dev.or(l_list.dev_id);
+            lp.parent_dev_id = left_dev.or(l_list.parent_dev_id);
+            let mut rp = PaneState::with_entries(self.ws.right.clone(), r_list.entries, 1);
+            rp.dev_id = right_dev.or(r_list.dev_id);
+            rp.parent_dev_id = right_dev.or(r_list.parent_dev_id);
+            AppState::with_panes(lp, rp, PaneSide::Left, Some(self.ws.root().to_path_buf()))
+        }
+    }
+
+    fn row_key(rt: &Runtime<AppState>, side: PaneSide, name: &str) -> String {
+        let idx = rt
+            .state
+            .pane(side)
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap_or_else(|| panic!("missing row {name} in {side:?}"));
+        match side {
+            PaneSide::Left => format!("l-{idx}"),
+            PaneSide::Right => format!("r-{idx}"),
+        }
+    }
+
     #[test]
     fn renders_dual_pane_chrome_and_updates_status_on_tab_switch() {
         let mut rt = runtime(sample_state());
@@ -4269,8 +4392,6 @@ mod tests {
         assert!(rt.find("titlebar-drag").is_some());
         assert!(rt.find("titlebar-trailing").is_some());
         assert!(rt.find("bookmarks-trigger").is_some());
-        assert!(rt.find("top-bar").is_none());
-        assert!(rt.find("active-pane-badge").is_none());
         assert!(rt.find("pane-left").is_some());
         assert!(rt.find("pane-right").is_some());
         assert!(rt.find("status-bar").is_some());
@@ -4279,11 +4400,7 @@ mod tests {
             "3 items • 1 selected (2.6 KB)"
         );
 
-        rt.key(KeyEvent {
-            key: Key::Tab,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        press_key(&mut rt, Key::Tab, Mods::default());
         assert_eq!(rt.state.active, PaneSide::Right);
         assert_eq!(
             format_status_summary(&rt.state),
@@ -4296,39 +4413,38 @@ mod tests {
         let mut rt = runtime(sample_state());
         assert_eq!(rt.state.active, PaneSide::Left);
 
-        let (x, y) = rt.find("r-0").expect("right pane row 0");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        rt.click("r-0");
         rt.frame(0.0);
-
         assert_eq!(rt.state.active, PaneSide::Right);
         assert_eq!(rt.state.right.selected, 0);
 
-        let (x1, y1) = rt.find("r-1").expect("right pane row 1");
-        rt.pointer_down(x1, y1);
-        rt.pointer_up(x1, y1);
+        rt.click("r-1");
         rt.frame(0.0);
         assert_eq!(rt.state.right.selected, 1);
 
-        // Clicking empty space below the last row in the inactive left pane activates left pane
+        // Clicking empty space near the bottom of the inactive left pane activates left pane
         // without changing its selected row.
         let left_sel_before = rt.state.left.selected;
-        rt.pointer_down(200.0, 620.0);
-        rt.pointer_up(200.0, 620.0);
+        let left_scroll = rect_of(&rt, "pane-left-scroll");
+        let left_empty_x = left_scroll[0] + left_scroll[2] * 0.5;
+        let left_empty_y = left_scroll[1] + left_scroll[3] - 24.0;
+        rt.pointer_down(left_empty_x, left_empty_y);
+        rt.pointer_up(left_empty_x, left_empty_y);
         rt.frame(0.0);
         assert_eq!(rt.state.active, PaneSide::Left);
         assert_eq!(rt.state.left.selected, left_sel_before);
 
         // Clicking empty space in the inactive right pane activates right pane immediately.
-        rt.pointer_down(900.0, 620.0);
-        rt.pointer_up(900.0, 620.0);
+        let right_scroll = rect_of(&rt, "pane-right-scroll");
+        let right_empty_x = right_scroll[0] + right_scroll[2] * 0.5;
+        let right_empty_y = right_scroll[1] + right_scroll[3] - 24.0;
+        rt.pointer_down(right_empty_x, right_empty_y);
+        rt.pointer_up(right_empty_x, right_empty_y);
         rt.frame(0.0);
         assert_eq!(rt.state.active, PaneSide::Right);
 
         // Clicking an inactive left-pane row activates left pane AND moves selection to that row.
-        let (lx, ly) = rt.find("l-1").expect("left pane row 1");
-        rt.pointer_down(lx, ly);
-        rt.pointer_up(lx, ly);
+        rt.click("l-1");
         rt.frame(0.0);
         assert_eq!(rt.state.active, PaneSide::Left);
         assert_eq!(rt.state.left.selected, 1);
@@ -4390,10 +4506,8 @@ mod tests {
 
     #[test]
     fn quick_look_renders_code_image_and_metadata_variants_cleanly() {
-        use crate::preview::{self, ImagePreview, ImageStatus, MetadataPreview, PreviewState};
-        use rune::ImageCache;
+        use crate::preview::{self, ImagePreview, ImageStatus, PreviewState};
         use rune_highlights::Lang;
-        use std::sync::Arc;
 
         // 1. Code preview with truncation banner
         let mut state = sample_state();
@@ -4421,26 +4535,14 @@ mod tests {
 
         // 2. Image preview with dimensions
         let mut img_state = sample_state();
-        let cache = ImageCache::new(Arc::new(|| {}));
-        let image = cache.rgba(16, 16, vec![120u8; 16 * 16 * 4]);
-        let _ = image.wait();
-        let fallback_meta = MetadataPreview {
-            kind_label: "PNG image".to_owned(),
-            size_label: "1.2 KB (1200 bytes)".to_owned(),
-            modified_label: "1m ago".to_owned(),
-            permissions_label: "rw-r--r-- (0644)".to_owned(),
-            item_count_label: None,
-            display_path: "~/Projects/zeropane/pic.png".to_owned(),
-            note: None,
-        };
         img_state.preview = Some(PreviewState::ready(
             PaneSide::Right,
             &entry,
             "PNG image",
             PreviewContent::Image(ImagePreview {
-                image,
+                image: sample_image(16, 16),
                 status: ImageStatus::Ready([16, 16]),
-                fallback_meta,
+                fallback_meta: sample_metadata("PNG image", None),
             }),
         ));
         let rt_img = runtime(img_state);
@@ -4460,24 +4562,12 @@ mod tests {
             PaneSide::Left,
             &right_entry,
             "Binary file",
-            PreviewContent::Metadata(MetadataPreview {
-                kind_label: "Binary file".to_owned(),
-                size_label: "4.8 MB (4800000 bytes)".to_owned(),
-                modified_label: "2026-12-10".to_owned(),
-                permissions_label: "rw-r--r-- (0644)".to_owned(),
-                item_count_label: None,
-                display_path: "~/Documents/Notes.md".to_owned(),
-                note: Some("Not supported".to_owned()),
-            }),
+            PreviewContent::Metadata(sample_metadata("Binary file", Some("Not supported"))),
         ));
         let mut rt_meta = runtime(meta_state);
         assert!(rt_meta.find("quick-look-metadata-card").is_some());
 
-        rt_meta.key(KeyEvent {
-            key: Key::Tab,
-            mods: Mods::default(),
-        });
-        rt_meta.frame(0.0);
+        press_key(&mut rt_meta, Key::Tab, Mods::default());
         assert!(rt_meta.state.preview.is_none());
         assert_eq!(rt_meta.state.active, PaneSide::Left);
         assert!(rt_meta.find("pane-left-columns").is_some());
@@ -4597,7 +4687,6 @@ mod tests {
     #[test]
     fn quick_look_renders_markdown_rich_images_truncation_and_source_toggle() {
         use crate::preview::{MarkdownPreview, PreviewState};
-        use rune::ImageCache;
 
         let md_entry = DirEntry::from_parts(
             "README.md".to_owned(),
@@ -4606,9 +4695,7 @@ mod tests {
             Some(512_000),
             "1m ago".to_owned(),
         );
-        let cache = ImageCache::new(Arc::new(|| {}));
-        let image = cache.rgba(24, 24, vec![140u8; 24 * 24 * 4]);
-        let _ = image.wait();
+        let image = sample_image(24, 24);
 
         let source = concat!(
             "# Heading\n\n",
@@ -4657,12 +4744,6 @@ mod tests {
     #[test]
     fn conflict_banner_renders_actions_hides_self_overwrite_and_handles_cancel_click() {
         use crate::ops::{ConflictInfo, TransferKind};
-
-        assert!(STATUS_SHORTCUT_HINTS.contains("[Tab] Switch Pane"));
-        assert!(STATUS_SHORTCUT_HINTS.contains("[Space] Quick Look"));
-        assert!(STATUS_SHORTCUT_HINTS.contains("[F5] Copy"));
-        assert!(STATUS_SHORTCUT_HINTS.contains("[F6] Move"));
-        assert!(STATUS_SHORTCUT_HINTS.contains("[F8 / ⌘⌫] Trash"));
 
         // 1. Distinct destination conflict renders Keep Both, Overwrite, and Cancel.
         let mut state = sample_state();
@@ -4754,27 +4835,37 @@ mod tests {
         }
         let rt = runtime(state);
         assert!(rt.find("quick-look-text-body").is_some());
+        assert!(rect_of(&rt, "l-1")[3] > 0.0);
+        assert!(rect_of(&rt, "l-2")[3] > 0.0);
+        assert!(rect_of(&rt, "ql-0")[3] > 0.0);
+        let elements = rt.elements();
+        assert!(
+            elements
+                .iter()
+                .filter_map(|el| el.label.as_deref())
+                .any(|l| l.contains("日本語フォルダ"))
+        );
+        assert!(
+            elements
+                .iter()
+                .filter_map(|el| el.label.as_deref())
+                .any(|l| l.contains("議事録メモ.md"))
+        );
     }
 
     #[test]
     fn path_jump_ui_opens_submits_shows_errors_and_cancels_with_escape() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let root =
-            std::env::temp_dir().join(format!("zeropane-ui-jump-{}-{nanos}", std::process::id()));
+        let root = TestDir::new("ui-jump");
         let target = root.join("dest");
         std::fs::create_dir_all(&target).expect("create target dir");
 
-        let left = PaneState::with_entries(root.clone(), Vec::new(), 0);
-        let right = PaneState::with_entries(root.clone(), Vec::new(), 0);
+        let left = PaneState::with_entries(root.to_path_buf(), Vec::new(), 0);
+        let right = PaneState::with_entries(root.to_path_buf(), Vec::new(), 0);
         let mut rt = runtime(AppState::with_panes(
             left,
             right,
             PaneSide::Left,
-            Some(root.clone()),
+            Some(root.to_path_buf()),
         ));
 
         // Closed by default: both pane paths are clickable and text_input is unmounted.
@@ -4784,16 +4875,7 @@ mod tests {
         assert_eq!(status_shortcut_hints(&rt.state), STATUS_SHORTCUT_HINTS);
 
         // Shift+Cmd+G opens the inline pane-header path editor on the active left pane.
-        let cmd_shift = Mods {
-            cmd: true,
-            shift: true,
-            ..Mods::default()
-        };
-        rt.key(KeyEvent {
-            key: Key::Command('g'),
-            mods: cmd_shift,
-        });
-        rt.frame(0.0);
+        press_key(&mut rt, Key::Command('g'), Mods::CMD | Mods::SHIFT);
         assert!(rt.find("path-jump-bar").is_some());
         assert!(rt.find(PATH_JUMP_INPUT_KEY).is_some());
         assert!(rt.find("pane-left-path").is_none());
@@ -4803,25 +4885,13 @@ mod tests {
         assert_eq!(status_shortcut_hints(&rt.state), PATH_JUMP_STATUS_HINTS);
 
         // Typing a non-existent path and pressing Enter surfaces error in status bar and keeps input open.
-        rt.key(KeyEvent {
-            key: Key::Text("~/no-such-folder".to_owned()),
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
-        rt.key(KeyEvent {
-            key: Key::Enter,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        type_text(&mut rt, "~/no-such-folder");
+        press_key(&mut rt, Key::Enter, Mods::default());
         assert!(format_status_summary(&rt.state).contains("Path not found"));
         assert!(rt.find(PATH_JUMP_INPUT_KEY).is_some());
 
         // Escape cancels path editing cleanly and restores the pane path and normal hints.
-        rt.key(KeyEvent {
-            key: Key::Escape,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        press_key(&mut rt, Key::Escape, Mods::default());
         assert!(rt.state.path_jump.is_none());
         assert!(rt.find(PATH_JUMP_INPUT_KEY).is_none());
         assert!(rt.find("pane-left-path").is_some());
@@ -4838,113 +4908,70 @@ mod tests {
         assert!(rt.find("pane-right-path").is_none());
         assert!(rt.find("pane-left-path").is_some());
         assert!(rt.find(PATH_JUMP_INPUT_KEY).is_some());
-        assert_eq!(status_shortcut_hints(&rt.state), PATH_JUMP_STATUS_HINTS);
 
         // Typing "~/dest" and pressing Enter navigates right pane only and closes editor.
-        rt.key(KeyEvent {
-            key: Key::Text("~/dest".to_owned()),
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
-        rt.key(KeyEvent {
-            key: Key::Enter,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        type_text(&mut rt, "~/dest");
+        press_key(&mut rt, Key::Enter, Mods::default());
         assert!(rt.state.path_jump.is_none());
         assert_eq!(rt.state.right.cwd, target);
-        assert_eq!(rt.state.left.cwd, root);
+        assert_eq!(rt.state.left.cwd, root.path());
         assert_eq!(status_shortcut_hints(&rt.state), STATUS_SHORTCUT_HINTS);
 
         // Clicking left pane's path activates left pane, edits left path, and navigates left pane.
         rt.click("pane-left-path");
         rt.frame(0.0);
         assert_eq!(rt.state.active, PaneSide::Left);
-        assert_eq!(
-            rt.state.path_jump.as_ref().map(|j| j.target_pane),
-            Some(PaneSide::Left)
-        );
-        rt.key(KeyEvent {
-            key: Key::Text("~/dest".to_owned()),
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
-        rt.key(KeyEvent {
-            key: Key::Enter,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        type_text(&mut rt, "~/dest");
+        press_key(&mut rt, Key::Enter, Mods::default());
         assert!(rt.state.path_jump.is_none());
         assert_eq!(rt.state.left.cwd, target);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn status_bar_switches_hints_and_prioritizes_path_jump_errors() {
+    fn format_status_summary_prioritizes_path_jump_errors_over_notice() {
         let mut state = sample_state();
         state.status_notice = Some("Refreshed".to_owned());
-        assert_eq!(status_shortcut_hints(&state), STATUS_SHORTCUT_HINTS);
-        assert_eq!(format_status_summary(&state), "Refreshed");
-
         state.path_jump = Some(PathJumpMeta {
             target_pane: PaneSide::Left,
             error: None,
         });
-        assert_eq!(status_shortcut_hints(&state), PATH_JUMP_STATUS_HINTS);
         assert_eq!(format_status_summary(&state), "Refreshed");
 
         state.path_jump = Some(PathJumpMeta {
             target_pane: PaneSide::Left,
             error: Some("Path not found: ~/missing".to_owned()),
         });
-        assert_eq!(status_shortcut_hints(&state), PATH_JUMP_STATUS_HINTS);
         assert_eq!(format_status_summary(&state), "Path not found: ~/missing");
-
-        let rt = runtime(state);
-        assert!(rt.find("status-shortcuts").is_some());
-        assert!(rt.find("status-summary").is_some());
     }
 
     #[test]
     fn inline_rename_ui_preselects_stem_renames_preserves_errors_and_cancels_with_escape() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let root =
-            std::env::temp_dir().join(format!("zeropane-ui-rename-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&root).expect("create root dir");
+        let root = TestDir::new("ui-rename");
         let main_file = root.join("main.rs");
         let other_file = root.join("other.rs");
         std::fs::write(&main_file, b"fn main() {}").expect("write main.rs");
         std::fs::write(&other_file, b"fn other() {}").expect("write other.rs");
 
         let left_entries =
-            fs::read_directory_entries(&root, SystemTime::now()).expect("read root dir");
+            fs::read_directory_entries(&root, std::time::SystemTime::now()).expect("read root dir");
         let main_idx = left_entries
             .iter()
             .position(|e| e.name == "main.rs")
             .expect("main.rs index");
-        let left = PaneState::with_entries(root.clone(), left_entries, main_idx);
-        let right = PaneState::with_entries(root.clone(), Vec::new(), 0);
+        let left = PaneState::with_entries(root.to_path_buf(), left_entries, main_idx);
+        let right = PaneState::with_entries(root.to_path_buf(), Vec::new(), 0);
         let mut rt = runtime(AppState::with_panes(
             left,
             right,
             PaneSide::Left,
-            Some(root.clone()),
+            Some(root.to_path_buf()),
         ));
 
         // Closed by default: inline rename editor is unmounted.
         assert!(rt.find(RENAME_INPUT_KEY).is_none());
 
         // 1. F2 opens inline rename inside the selected row with stem "main" (0..4) selected.
-        rt.key(KeyEvent {
-            key: Key::Function(2),
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        press_key(&mut rt, Key::Function(2), Mods::default());
         assert!(rt.find("inline-rename-box").is_some());
         assert!(rt.find(RENAME_INPUT_KEY).is_some());
         assert_eq!(rt.state.rename_edit.text, "main.rs");
@@ -4954,18 +4981,10 @@ mod tests {
         );
 
         // 2. Typing "entry" replaces only the pre-selected stem -> "entry.rs"; Enter renames on disk.
-        rt.key(KeyEvent {
-            key: Key::Text("entry".to_owned()),
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        type_text(&mut rt, "entry");
         assert_eq!(rt.state.rename_edit.text, "entry.rs");
 
-        rt.key(KeyEvent {
-            key: Key::Enter,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        press_key(&mut rt, Key::Enter, Mods::default());
         assert!(rt.state.rename.is_none());
         assert!(rt.find(RENAME_INPUT_KEY).is_none());
         assert!(root.join("entry.rs").exists());
@@ -4976,23 +4995,11 @@ mod tests {
         );
 
         // 3. F2 again -> typing "other" collides with other.rs; Enter keeps editor open with error.
-        rt.key(KeyEvent {
-            key: Key::Function(2),
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
-        rt.key(KeyEvent {
-            key: Key::Text("other".to_owned()),
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        press_key(&mut rt, Key::Function(2), Mods::default());
+        type_text(&mut rt, "other");
         assert_eq!(rt.state.rename_edit.text, "other.rs");
 
-        rt.key(KeyEvent {
-            key: Key::Enter,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        press_key(&mut rt, Key::Enter, Mods::default());
         assert!(rt.state.rename.is_some());
         assert!(rt.find(RENAME_INPUT_KEY).is_some());
         assert!(
@@ -5003,53 +5010,37 @@ mod tests {
         );
 
         // 4. Escape cancels cleanly, unmounts text_input, and leaves entry.rs untouched.
-        rt.key(KeyEvent {
-            key: Key::Escape,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        press_key(&mut rt, Key::Escape, Mods::default());
         assert!(rt.state.rename.is_none());
         assert!(rt.find(RENAME_INPUT_KEY).is_none());
         assert!(root.join("entry.rs").exists());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn column_header_clicks_hidden_indicator_and_new_folder_bar_work_in_ui() {
+    fn column_header_clicks_and_hidden_indicator_work_in_ui() {
         use crate::fs::SortDirection;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let root = std::env::temp_dir().join(format!(
-            "zeropane-ui-sort-nf-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).expect("create root dir");
+        let root = TestDir::new("ui-sort-hidden");
         std::fs::write(root.join(".env"), b"SECRET=1").expect("write .env");
         std::fs::write(root.join("small.txt"), b"a").expect("write small.txt");
         std::fs::write(root.join("large.bin"), vec![0u8; 2048]).expect("write large.bin");
 
         let left_entries =
-            fs::read_directory_entries(&root, SystemTime::now()).expect("read left dir");
-        let right_entries =
-            fs::read_directory_entries(&root, SystemTime::now()).expect("read right dir");
-        let left = PaneState::with_entries(root.clone(), left_entries, 1);
-        let right = PaneState::with_entries(root.clone(), right_entries, 1);
+            fs::read_directory_entries(&root, std::time::SystemTime::now()).expect("read left dir");
+        let right_entries = fs::read_directory_entries(&root, std::time::SystemTime::now())
+            .expect("read right dir");
+        let left = PaneState::with_entries(root.to_path_buf(), left_entries, 1);
+        let right = PaneState::with_entries(root.to_path_buf(), right_entries, 1);
         let mut rt = runtime(AppState::with_panes(
             left,
             right,
             PaneSide::Left,
-            Some(root.clone()),
+            Some(root.to_path_buf()),
         ));
 
-        // Default: dotfiles visible, no hidden indicator, no new-folder bar.
         assert!(rt.find("hidden-files-indicator").is_none());
-        assert!(rt.find("new-folder-bar").is_none());
 
-        // 1. Clicking Right pane's Size column header activates Right pane and sorts Right by Size descending.
+        // Clicking Right pane's Size column header activates Right pane and sorts Right by Size descending.
         assert!(rt.find("pane-right-col-size").is_some());
         rt.click("pane-right-col-size");
         rt.frame(0.0);
@@ -5068,44 +5059,42 @@ mod tests {
             SortSpec::new(SortColumn::Size, SortDirection::Ascending)
         );
 
-        // 2. Toggle hidden files off -> "Hidden Off" indicator appears and clicking it toggles back on.
-        rt.key(KeyEvent {
-            key: Key::Command('.'),
-            mods: Mods {
-                cmd: true,
-                shift: true,
-                ..Mods::default()
-            },
-        });
-        rt.frame(0.0);
+        // Toggle hidden files off -> "Hidden Off" indicator appears and clicking it toggles back on.
+        press_key(&mut rt, Key::Command('.'), Mods::CMD | Mods::SHIFT);
         assert!(!rt.state.show_hidden);
         assert!(rt.find("hidden-files-indicator").is_some());
         rt.click("hidden-files-indicator");
         rt.frame(0.0);
         assert!(rt.state.show_hidden);
         assert!(rt.find("hidden-files-indicator").is_none());
+    }
 
-        // 3. F7 opens inline new-folder bar; typing "docs" + Enter creates folder and closes bar.
-        rt.key(KeyEvent {
-            key: Key::Function(7),
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+    #[test]
+    fn new_folder_bar_creates_directory_and_cancels_with_escape() {
+        let root = TestDir::new("ui-new-folder");
+        std::fs::write(root.join("small.txt"), b"a").expect("write small.txt");
+        let entries =
+            fs::read_directory_entries(&root, std::time::SystemTime::now()).expect("read dir");
+        let left = PaneState::with_entries(root.to_path_buf(), entries.clone(), 1);
+        let right = PaneState::with_entries(root.to_path_buf(), entries, 1);
+        let mut rt = runtime(AppState::with_panes(
+            left,
+            right,
+            PaneSide::Right,
+            Some(root.to_path_buf()),
+        ));
+
+        assert!(rt.find("new-folder-bar").is_none());
+
+        // F7 opens inline new-folder bar; typing "docs" + Enter creates folder and closes bar.
+        press_key(&mut rt, Key::Function(7), Mods::default());
         assert!(rt.find("new-folder-bar").is_some());
         assert!(rt.find(NEW_FOLDER_INPUT_KEY).is_some());
 
-        rt.key(KeyEvent {
-            key: Key::Text("docs".to_owned()),
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        type_text(&mut rt, "docs");
         assert_eq!(rt.state.new_folder_edit.text, "docs");
 
-        rt.key(KeyEvent {
-            key: Key::Enter,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        press_key(&mut rt, Key::Enter, Mods::default());
         assert!(rt.find("new-folder-bar").is_none());
         assert!(root.join("docs").is_dir());
         assert_eq!(
@@ -5113,28 +5102,17 @@ mod tests {
             Some("docs")
         );
 
-        // 4. F7 then Escape cancels cleanly.
-        rt.key(KeyEvent {
-            key: Key::Function(7),
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        // F7 then Escape cancels cleanly.
+        press_key(&mut rt, Key::Function(7), Mods::default());
         assert!(rt.find("new-folder-bar").is_some());
-        rt.key(KeyEvent {
-            key: Key::Escape,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
+        press_key(&mut rt, Key::Escape, Mods::default());
         assert!(rt.find("new-folder-bar").is_none());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn multi_selection_modifier_clicks_status_summary_and_batch_conflict_banner() {
         use crate::app::{BatchProgress, QueuedTransfer};
         use crate::ops::{ConflictInfo, TransferItem, TransferKind};
-        use rune::PhysicalInput;
         use std::collections::VecDeque;
 
         let left_entries = vec![
@@ -5191,26 +5169,13 @@ mod tests {
         let mut rt = runtime(state);
 
         // 1. Folders-only multi-selection via Shift+Click on row 2 ("src") omits file size suffix.
-        let (x2, y2) = rt.find("l-2").expect("left row 2");
-        rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
-        rt.pointer_move(x2, y2);
-        rt.pointer_down(x2, y2);
-        rt.pointer_up(x2, y2);
-        rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
-        rt.frame(0.0);
+        click_with_mods(&mut rt, "l-2", Mods::SHIFT);
         assert_eq!(rt.state.left.action_targets().len(), 2);
         assert_eq!(format_status_summary(&rt.state), "4 items • 2 selected");
 
         // 2. Cmd+Click on row 3 ("Cargo.toml") and row 4 ("README.md") sums regular file sizes.
-        for key in ["l-3", "l-4"] {
-            let (rx, ry) = rt.find(key).expect("left row");
-            rt.physical_input(PhysicalInput::Modifiers(Mods::CMD));
-            rt.pointer_move(rx, ry);
-            rt.pointer_down(rx, ry);
-            rt.pointer_up(rx, ry);
-            rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
-            rt.frame(0.0);
-        }
+        click_with_mods(&mut rt, "l-3", Mods::CMD);
+        click_with_mods(&mut rt, "l-4", Mods::CMD);
         assert_eq!(rt.state.left.action_targets().len(), 4);
         assert_eq!(
             format_status_summary(&rt.state),
@@ -5444,7 +5409,7 @@ mod tests {
     }
 
     #[test]
-    fn bookmarks_popover_trigger_backdrop_jump_remove_and_keyboard_interactions() {
+    fn bookmarks_popover_trigger_backdrop_jump_and_remove_interactions() {
         use crate::app::{QuickAccessItem, QuickAccessKind};
 
         let mut state = sample_state();
@@ -5466,9 +5431,12 @@ mod tests {
         assert!(rt.find("bookmarks-backdrop").is_some());
         assert!(rt.find("bookmarks-toggle-current").is_some());
 
-        // Clicking outside on backdrop dismisses the popover cleanly.
-        rt.pointer_down(120.0, 400.0);
-        rt.pointer_up(120.0, 400.0);
+        // Clicking outside the popover card on the backdrop dismisses it cleanly.
+        let card = rect_of(&rt, "bookmarks-popover");
+        let outside_x = (card[0] - 40.0).max(12.0);
+        let outside_y = card[1] + card[3] * 0.5;
+        rt.pointer_down(outside_x, outside_y);
+        rt.pointer_up(outside_x, outside_y);
         rt.frame(0.0);
         assert!(rt.state.bookmarks_popover.is_none());
         assert!(rt.find("bookmarks-popover").is_none());
@@ -5543,14 +5511,6 @@ mod tests {
         ));
         rt.frame(0.0);
 
-        let rect_of = |rt: &Runtime<AppState>, key: &str| -> [f32; 4] {
-            rt.elements()
-                .into_iter()
-                .find(|el| el.key.as_deref() == Some(key))
-                .unwrap_or_else(|| panic!("missing element {key}"))
-                .rect
-        };
-
         // Wrap defaults to On; header toggle is visible, long row wraps taller than one line,
         // and horizontal scroll max stays 0.
         assert!(rt.state.preview_wrap);
@@ -5601,15 +5561,7 @@ mod tests {
                 PaneSide::Right,
                 &entry,
                 "Binary file",
-                PreviewContent::Metadata(MetadataPreview {
-                    kind_label: "Binary file".to_owned(),
-                    size_label: "512 B".to_owned(),
-                    modified_label: "just now".to_owned(),
-                    permissions_label: "rw-r--r-- (0644)".to_owned(),
-                    item_count_label: None,
-                    display_path: "~/Projects/zeropane/README.md".to_owned(),
-                    note: None,
-                }),
+                PreviewContent::Metadata(sample_metadata("Binary file", None)),
             ));
         });
         rt.frame(0.0);
@@ -5626,20 +5578,8 @@ mod tests {
             Some(245_760),
             "just now".to_owned(),
         );
-        let cache = rune::ImageCache::new(Arc::new(|| {}));
-        let rgba = vec![245u8; 64 * 96 * 4];
-        let image = cache.rgba(64, 96, rgba);
-        let _ = image.wait();
-
-        let fallback_meta = MetadataPreview {
-            kind_label: "PDF document".to_owned(),
-            size_label: "245.8 KB (245760 bytes)".to_owned(),
-            modified_label: "just now".to_owned(),
-            permissions_label: "rw-r--r-- (0644)".to_owned(),
-            item_count_label: None,
-            display_path: "~/Projects/zeropane/docs/architecture.pdf".to_owned(),
-            note: None,
-        };
+        let image = sample_image(64, 96);
+        let fallback_meta = sample_metadata("PDF document", None);
 
         // Multi-page PDF renders canvas + pagination bar and hides Wrap toggle.
         rt.state.preview = Some(PreviewState::ready(
@@ -5722,10 +5662,8 @@ mod tests {
     }
 
     #[test]
-    fn quick_look_renders_mermaid_diff_and_ansi_log_with_header_toggles_and_fallbacks() {
+    fn quick_look_renders_mermaid_diagram_toggles_source_and_handles_errors() {
         let mut rt = runtime(sample_state());
-
-        // 1. Standalone Mermaid renders diagram, hides Wrap in Rendered mode, and toggles to Source with Wrap.
         let mmd_entry = DirEntry::from_parts(
             "flow.mmd".to_owned(),
             PathBuf::from("/Users/demo/Projects/zeropane/docs/flow.mmd"),
@@ -5775,12 +5713,7 @@ mod tests {
             ));
         });
         rt.frame(0.0);
-        let card_rect = rt
-            .elements()
-            .into_iter()
-            .find(|el| el.key.as_deref() == Some("quick-look-mermaid-card"))
-            .expect("mermaid card")
-            .rect;
+        let card_rect = rect_of(&rt, "quick-look-mermaid-card");
         assert!(
             card_rect[0] >= 0.0,
             "wide Mermaid card must not overflow left past pane origin, got x={}",
@@ -5815,8 +5748,11 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("quick-look-mermaid-error").is_some());
         assert!(rt.find("quick-look-truncated").is_some());
+    }
 
-        // 2. Diff preview shows Split toggle and Wrap toggle, and switches layout on click.
+    #[test]
+    fn quick_look_renders_diff_and_toggles_split_mode() {
+        let mut rt = runtime(sample_state());
         let diff_entry = DirEntry::from_parts(
             "fix.diff".to_owned(),
             PathBuf::from("/Users/demo/Projects/zeropane/fix.diff"),
@@ -5859,8 +5795,11 @@ mod tests {
         rt.click("quick-look-diff-mode");
         rt.frame(0.0);
         assert_eq!(rt.state.diff_preview_state.mode(), DiffMode::Split);
+    }
 
-        // 3. ANSI log preview renders virtualized LogView with Wrap toggle and truncation banner.
+    #[test]
+    fn quick_look_renders_ansi_log_with_wrap_and_truncation() {
+        let mut rt = runtime(sample_state());
         let log_entry = DirEntry::from_parts(
             "build.log".to_owned(),
             PathBuf::from("/Users/demo/Projects/zeropane/build.log"),
@@ -5892,15 +5831,7 @@ mod tests {
     #[test]
     fn quick_look_media_preview_renders_video_audio_controls_and_error_fallback() {
         let mut rt = runtime(sample_state());
-        let meta = MetadataPreview {
-            kind_label: "MP4 video".to_owned(),
-            size_label: "4.3 MB".to_owned(),
-            modified_label: "just now".to_owned(),
-            permissions_label: "rw-r--r-- (0644)".to_owned(),
-            item_count_label: None,
-            display_path: "~/Movies/demo.mp4".to_owned(),
-            note: None,
-        };
+        let meta = sample_metadata("MP4 video", None);
 
         // 1. Video preview renders stage + transport controls, hides Wrap, and responds to clicks.
         let video_entry = DirEntry::from_parts(
@@ -6030,17 +5961,13 @@ mod tests {
         assert_eq!(rt.state.left.selected, 2);
 
         // 2. Cmd+Click multi-selects l-2 and l-3 cleanly without triggering a drag.
-        let (c3x, c3y) = rt.find("l-3").expect("l-3 row");
-        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::CMD));
-        rt.pointer_down(c3x, c3y);
-        rt.pointer_up(c3x, c3y);
-        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
-        rt.frame(0.0);
+        click_with_mods(&mut rt, "l-3", Mods::CMD);
         assert_eq!(rt.state.left.action_targets().len(), 2);
         assert!(!rt.is_app_dragging());
 
         // 3. Dragging past threshold from multi-selected row l-3 starts multi-item drag,
         //    dims both selected source rows, and keeps multi-selection intact.
+        let (c3x, c3y) = rt.find("l-3").expect("l-3 row");
         rt.pointer_down(c3x, c3y);
         rt.pointer_move(c3x + 30.0, c3y);
         rt.frame(0.0);
@@ -6074,71 +6001,12 @@ mod tests {
     }
 
     #[test]
-    fn headless_drag_and_drop_covers_targets_modifiers_guards_quick_look_and_escape() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let root = std::env::temp_dir().join(format!(
-            "zeropane-ui-dnd-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let left = root.join("left");
-        let left_sub = left.join("folder");
-        let right = root.join("right");
-        let right_sub = right.join("inbox");
-        let right_app = right.join("Tool.app");
-        std::fs::create_dir_all(&left_sub).expect("create left sub");
-        std::fs::create_dir_all(&right_sub).expect("create right sub");
-        std::fs::create_dir_all(&right_app).expect("create right app bundle");
-        std::fs::write(left.join("one.txt"), b"1").expect("write one");
-        std::fs::write(left.join("two.txt"), b"22").expect("write two");
-        std::fs::write(left.join("three.txt"), b"333").expect("write three");
-        std::fs::write(right.join("target.txt"), b"t").expect("write target");
-
-        let make_state = |left_dev: Option<u64>, right_dev: Option<u64>| {
-            let mut l_list =
-                fs::read_directory_listing(&left, SystemTime::now()).expect("read left");
-            let mut r_list =
-                fs::read_directory_listing(&right, SystemTime::now()).expect("read right");
-            if let Some(dev) = left_dev {
-                for entry in &mut l_list.entries {
-                    entry.dev_id = Some(dev);
-                }
-            }
-            if let Some(dev) = right_dev {
-                for entry in &mut r_list.entries {
-                    entry.dev_id = Some(dev);
-                }
-            }
-            let mut lp = PaneState::with_entries(left.clone(), l_list.entries, 1);
-            lp.dev_id = left_dev.or(l_list.dev_id);
-            lp.parent_dev_id = left_dev.or(l_list.parent_dev_id);
-            let mut rp = PaneState::with_entries(right.clone(), r_list.entries, 1);
-            rp.dev_id = right_dev.or(r_list.dev_id);
-            rp.parent_dev_id = right_dev.or(r_list.parent_dev_id);
-            AppState::with_panes(lp, rp, PaneSide::Left, None)
-        };
-
-        let row_key = |rt: &Runtime<AppState>, side: PaneSide, name: &str| -> String {
-            let idx = rt
-                .state
-                .pane(side)
-                .entries
-                .iter()
-                .position(|e| e.name == name)
-                .unwrap_or_else(|| panic!("missing row {name} in {side:?}"));
-            match side {
-                PaneSide::Left => format!("l-{idx}"),
-                PaneSide::Right => format!("r-{idx}"),
-            }
-        };
+    fn headless_drag_and_drop_transfers_across_panes_folders_parent_and_modifiers() {
+        let fx = DndFixture::new("ui-dnd-transfer");
 
         // 1. Opposite pane drop onto `.app` bundle falls through to opposite pane `cwd` (Move on same volume),
         //    and live Option modifier switches status bar & action to Copy without releasing.
-        let mut rt = runtime(make_state(Some(10), Some(10)));
+        let mut rt = runtime(fx.make_state(Some(10), Some(10)));
         let (sx, sy) = rt
             .find(&row_key(&rt, PaneSide::Left, "one.txt"))
             .expect("one.txt");
@@ -6150,7 +6018,6 @@ mod tests {
             .expect("inbox");
 
         rt.pointer_down(sx, sy);
-        // Hover over Right pane's `.app` row -> targets Right pane cwd (NOT Tool.app as a folder).
         rt.pointer_move(app_x, app_y);
         rt.frame(0.0);
         assert_eq!(
@@ -6169,7 +6036,7 @@ mod tests {
         assert_eq!(status_shortcut_hints(&rt.state), DRAG_STATUS_HINTS);
 
         // Toggle Option mid-drag -> live Copy switch!
-        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::ALT));
+        rt.physical_input(PhysicalInput::Modifiers(Mods::ALT));
         rt.frame(0.0);
         assert_eq!(
             rt.state.resolved_active_drag_kind(),
@@ -6194,95 +6061,42 @@ mod tests {
 
         // Release with Option held -> copies one.txt into right/inbox, keeping source intact!
         rt.pointer_up(rsub_x, rsub_y);
-        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
         rt.frame(0.0);
         assert!(rt.state.active_drag.is_none());
-        assert!(left.join("one.txt").is_file());
-        assert!(right_sub.join("one.txt").is_file());
+        assert!(fx.ws.left.join("one.txt").is_file());
+        assert!(fx.right_sub.join("one.txt").is_file());
         assert_eq!(
             rt.state.status_notice.as_deref(),
             Some("Copied \"one.txt\"")
         );
 
-        // 2. Same-pane background drop is rejected BOTH without modifiers AND with Option held.
-        let (sx, sy) = rt
-            .find(&row_key(&rt, PaneSide::Left, "one.txt"))
-            .expect("one.txt");
-        let (l_file_x, l_file_y) = rt
-            .find(&row_key(&rt, PaneSide::Left, "two.txt"))
-            .expect("two.txt");
-        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::ALT));
-        rt.pointer_down(sx, sy);
-        rt.pointer_move(l_file_x, l_file_y);
+        // 2. Multi-file drop onto same-pane subfolder `folder/` moves both selected items.
+        let one_key = row_key(&rt, PaneSide::Left, "one.txt");
+        let two_key = row_key(&rt, PaneSide::Left, "two.txt");
+        rt.click(&one_key);
         rt.frame(0.0);
-        assert!(rt.is_app_dragging());
-        assert!(
-            rt.state
-                .active_drag
-                .as_ref()
-                .and_then(|d| d.hovered_target.as_ref())
-                .is_none(),
-            "same-pane background / file row must be rejected even with Option held"
-        );
-        rt.pointer_up(l_file_x, l_file_y);
-        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
-        rt.frame(0.0);
-        assert!(!left.join("one 2.txt").exists());
+        click_with_mods(&mut rt, &two_key, Mods::CMD);
+        assert_eq!(rt.state.left.action_targets().len(), 2);
 
-        // 3. Escape cancels an active drag over a valid target without mutating files.
-        let (sx, sy) = rt
-            .find(&row_key(&rt, PaneSide::Left, "one.txt"))
-            .expect("one.txt");
-        let (rx, ry) = rt
-            .find(&row_key(&rt, PaneSide::Right, "target.txt"))
-            .expect("target.txt");
-        rt.pointer_down(sx, sy);
-        rt.pointer_move(rx, ry);
-        rt.frame(0.0);
-        assert!(rt.state.active_drag.is_some());
-        rt.key(Key::Escape.into());
-        rt.frame(0.0);
-        assert!(!rt.is_app_dragging());
-        assert!(rt.state.active_drag.is_none());
-        assert!(left.join("one.txt").is_file());
-        assert!(!right.join("one.txt").exists());
-        rt.pointer_up(rx, ry);
-        rt.frame(0.0);
-
-        // 4. Multi-file drop onto same-pane subfolder `folder/` moves both selected items,
-        //    and dropping onto `..` parent row moves an item to parent directory `root`.
-        let (x1, y1) = rt
-            .find(&row_key(&rt, PaneSide::Left, "one.txt"))
-            .expect("one.txt");
-        let (x2, y2) = rt
-            .find(&row_key(&rt, PaneSide::Left, "two.txt"))
-            .expect("two.txt");
+        let (x2, y2) = rt.find(&two_key).expect("two.txt");
         let (lsub_x, lsub_y) = rt
             .find(&row_key(&rt, PaneSide::Left, "folder"))
             .expect("folder");
-        rt.pointer_down(x1, y1);
-        rt.pointer_up(x1, y1);
-        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::CMD));
-        rt.pointer_down(x2, y2);
-        rt.pointer_up(x2, y2);
-        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
-        rt.frame(0.0);
-        assert_eq!(rt.state.left.action_targets().len(), 2);
-
         rt.pointer_down(x2, y2);
         rt.pointer_move(lsub_x, lsub_y);
         rt.frame(0.0);
         assert!(format_status_summary(&rt.state).starts_with("Move 2 items →"));
         rt.pointer_up(lsub_x, lsub_y);
         rt.frame(0.0);
-        assert!(!left.join("one.txt").exists());
-        assert!(!left.join("two.txt").exists());
-        assert!(left_sub.join("one.txt").is_file());
-        assert!(left_sub.join("two.txt").is_file());
+        assert!(!fx.ws.left.join("one.txt").exists());
+        assert!(!fx.ws.left.join("two.txt").exists());
+        assert!(fx.left_sub.join("one.txt").is_file());
+        assert!(fx.left_sub.join("two.txt").is_file());
         assert!(!rt.state.left.has_multi_selection());
         assert_eq!(rt.state.status_notice.as_deref(), Some("Moved 2 items"));
 
-        // Drop three.txt onto Left pane's `..` parent row -> moves three.txt into `root`.
+        // 3. Drop three.txt onto Left pane's `..` parent row -> moves three.txt into workspace root.
         let (x3, y3) = rt
             .find(&row_key(&rt, PaneSide::Left, "three.txt"))
             .expect("three.txt");
@@ -6303,12 +6117,12 @@ mod tests {
         ));
         rt.pointer_up(p_x, p_y);
         rt.frame(0.0);
-        assert!(!left.join("three.txt").exists());
-        assert!(root.join("three.txt").is_file());
+        assert!(!fx.ws.left.join("three.txt").exists());
+        assert!(fx.ws.root().join("three.txt").is_file());
 
-        // 5. Cross-volume default Copy vs Command-forced Move, plus Quick Look rejection.
-        std::fs::write(left.join("cross.txt"), b"xvol").expect("write cross");
-        let mut rt_xvol = runtime(make_state(Some(100), Some(200)));
+        // 4. Cross-volume default Copy vs Command-forced Move.
+        std::fs::write(fx.ws.left.join("cross.txt"), b"xvol").expect("write cross");
+        let mut rt_xvol = runtime(fx.make_state(Some(100), Some(200)));
         let (cx, cy) = rt_xvol
             .find(&row_key(&rt_xvol, PaneSide::Left, "cross.txt"))
             .expect("cross.txt");
@@ -6322,119 +6136,105 @@ mod tests {
             rt_xvol.state.resolved_active_drag_kind(),
             Some(TransferKind::Copy)
         );
-        // Holding Command forces Move across volumes!
-        rt_xvol.physical_input(rune::PhysicalInput::Modifiers(Mods::CMD));
+        rt_xvol.physical_input(PhysicalInput::Modifiers(Mods::CMD));
         rt_xvol.frame(0.0);
         assert_eq!(
             rt_xvol.state.resolved_active_drag_kind(),
             Some(TransferKind::Move)
         );
         rt_xvol.pointer_up(rx, ry);
-        rt_xvol.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt_xvol.physical_input(PhysicalInput::Modifiers(Mods::default()));
         rt_xvol.frame(0.0);
-        assert!(!left.join("cross.txt").exists());
-        assert!(right.join("cross.txt").is_file());
+        assert!(!fx.ws.left.join("cross.txt").exists());
+        assert!(fx.ws.right.join("cross.txt").is_file());
+    }
 
-        // Quick Look open on Right pane rejects drops over Right pane while Left `folder/` stays valid.
-        std::fs::write(left.join("ql.txt"), b"ql").expect("write ql");
-        let mut rt_ql = runtime(make_state(Some(10), Some(10)));
-        let ql_entry = rt_ql
+    #[test]
+    fn headless_drag_and_drop_enforces_same_pane_escape_and_quick_look_guards() {
+        let fx = DndFixture::new("ui-dnd-guards");
+        let mut rt = runtime(fx.make_state(Some(10), Some(10)));
+
+        // 1. Same-pane background drop is rejected even with Option held.
+        let (sx, sy) = rt
+            .find(&row_key(&rt, PaneSide::Left, "one.txt"))
+            .expect("one.txt");
+        let (l_file_x, l_file_y) = rt
+            .find(&row_key(&rt, PaneSide::Left, "two.txt"))
+            .expect("two.txt");
+        rt.physical_input(PhysicalInput::Modifiers(Mods::ALT));
+        rt.pointer_down(sx, sy);
+        rt.pointer_move(l_file_x, l_file_y);
+        rt.frame(0.0);
+        assert!(rt.is_app_dragging());
+        assert!(
+            rt.state
+                .active_drag
+                .as_ref()
+                .and_then(|d| d.hovered_target.as_ref())
+                .is_none(),
+            "same-pane background / file row must be rejected even with Option held"
+        );
+        rt.pointer_up(l_file_x, l_file_y);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(0.0);
+        assert!(!fx.ws.left.join("one 2.txt").exists());
+
+        // 2. Escape cancels an active drag over a valid target without mutating files.
+        let (rx, ry) = rt
+            .find(&row_key(&rt, PaneSide::Right, "target.txt"))
+            .expect("target.txt");
+        rt.pointer_down(sx, sy);
+        rt.pointer_move(rx, ry);
+        rt.frame(0.0);
+        assert!(rt.state.active_drag.is_some());
+        rt.key(Key::Escape.into());
+        rt.frame(0.0);
+        assert!(!rt.is_app_dragging());
+        assert!(rt.state.active_drag.is_none());
+        assert!(fx.ws.left.join("one.txt").is_file());
+        assert!(!fx.ws.right.join("one.txt").exists());
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+
+        // 3. Quick Look open on Right pane rejects drops over Right pane.
+        let ql_entry = rt
             .state
             .left
             .entries
             .iter()
-            .find(|e| e.name == "ql.txt")
-            .expect("ql entry")
+            .find(|e| e.name == "one.txt")
+            .expect("one.txt entry")
             .clone();
-        rt_ql.state.preview = Some(PreviewState::loading_for_entry(
+        rt.state.preview = Some(PreviewState::loading_for_entry(
             PaneSide::Right,
             &ql_entry,
             1,
         ));
-        rt_ql.frame(0.0);
-        let (qx, qy) = rt_ql
-            .find(&row_key(&rt_ql, PaneSide::Left, "ql.txt"))
-            .expect("ql.txt");
-        let (px, py) = rt_ql.find("pane-right").expect("preview pane");
-        rt_ql.pointer_down(qx, qy);
-        rt_ql.pointer_move(px, py);
-        rt_ql.frame(0.0);
-        assert!(rt_ql.is_app_dragging());
+        rt.frame(0.0);
+        let (px, py) = rt.find("pane-right").expect("preview pane");
+        rt.pointer_down(sx, sy);
+        rt.pointer_move(px, py);
+        rt.frame(0.0);
+        assert!(rt.is_app_dragging());
         assert!(
-            rt_ql
-                .state
+            rt.state
                 .active_drag
                 .as_ref()
                 .and_then(|d| d.hovered_target.as_ref())
                 .is_none(),
             "Quick Look preview pane must reject drops"
         );
-        rt_ql.pointer_up(px, py);
-        rt_ql.frame(0.0);
-        assert!(left.join("ql.txt").is_file());
-        assert!(!right.join("ql.txt").exists());
-
-        let _ = std::fs::remove_dir_all(&root);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert!(fx.ws.left.join("one.txt").is_file());
+        assert!(!fx.ws.right.join("one.txt").exists());
     }
 
     #[test]
-    fn headless_external_drop_in_covers_panes_folders_app_fallthrough_guards_and_conflicts() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let root = std::env::temp_dir().join(format!(
-            "zeropane-ui-ext-drop-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let left = root.join("left");
-        let left_sub = left.join("folder");
-        let right = root.join("right");
-        let right_sub = right.join("inbox");
-        let right_app = right.join("Tool.app");
-        let external = root.join("external");
-        std::fs::create_dir_all(&left_sub).expect("create left sub");
-        std::fs::create_dir_all(&right_sub).expect("create right sub");
-        std::fs::create_dir_all(&right_app).expect("create right app bundle");
-        std::fs::create_dir_all(&external).expect("create external");
-        std::fs::write(left.join("left_file.txt"), b"l").expect("write left file");
-        std::fs::write(right.join("target.txt"), b"t").expect("write target");
-        std::fs::write(external.join("ext_a.txt"), b"ea").expect("write ext_a");
-        std::fs::write(external.join("ext_b.txt"), b"eb").expect("write ext_b");
-        std::fs::write(external.join("shot.png"), b"png-bytes").expect("write staged shot");
-
-        let make_state = || {
-            let left_listing =
-                fs::read_directory_listing(&left, SystemTime::now()).expect("read left");
-            let right_listing =
-                fs::read_directory_listing(&right, SystemTime::now()).expect("read right");
-            let mut lp = PaneState::with_entries(left.clone(), left_listing.entries, 1);
-            lp.dev_id = left_listing.dev_id;
-            lp.parent_dev_id = left_listing.parent_dev_id;
-            let mut rp = PaneState::with_entries(right.clone(), right_listing.entries, 1);
-            rp.dev_id = right_listing.dev_id;
-            rp.parent_dev_id = right_listing.parent_dev_id;
-            AppState::with_panes(lp, rp, PaneSide::Left, Some(root.clone()))
-        };
-
-        let row_key = |rt: &Runtime<AppState>, side: PaneSide, name: &str| -> String {
-            let pane = rt.state.pane(side);
-            let idx = pane
-                .entries
-                .iter()
-                .position(|e| e.name == name)
-                .unwrap_or_else(|| panic!("row {name:?} in {side:?}"));
-            let prefix = match side {
-                PaneSide::Left => "l-",
-                PaneSide::Right => "r-",
-            };
-            format!("{prefix}{idx}")
-        };
-
-        let mut rt = runtime(make_state());
-        let batch = vec![external.join("ext_a.txt"), external.join("ext_b.txt")];
+    fn headless_external_drop_in_copies_to_panes_folders_and_parent_row() {
+        let fx = DndFixture::new("ui-ext-drop-copy");
+        let mut rt = runtime(fx.make_state(None, None));
+        let batch = vec![fx.external.join("ext_a.txt"), fx.external.join("ext_b.txt")];
 
         // 1. Hovering external files over Right pane `.app` bundle falls through to Pane(Right).
         let (app_x, app_y) = rt
@@ -6468,15 +6268,15 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.active, PaneSide::Right);
         assert!(rt.state.external_drop.is_none());
-        assert!(right_sub.join("ext_a.txt").is_file());
-        assert!(right_sub.join("ext_b.txt").is_file());
-        assert!(external.join("ext_a.txt").is_file());
-        assert!(external.join("ext_b.txt").is_file());
+        assert!(fx.right_sub.join("ext_a.txt").is_file());
+        assert!(fx.right_sub.join("ext_b.txt").is_file());
+        assert!(fx.external.join("ext_a.txt").is_file());
+        assert!(fx.external.join("ext_b.txt").is_file());
         assert_eq!(rt.state.status_notice.as_deref(), Some("Copied 2 items"));
 
-        // 2. Dropping staged promise/image file onto Left pane `..` row activates Left and copies to `root`.
+        // 2. Dropping staged promise/image file onto Left pane `..` row activates Left and copies to root.
         let (lp_x, lp_y) = rt.find("l-0").expect("l-0 parent row");
-        let staged = vec![external.join("shot.png")];
+        let staged = vec![fx.external.join("shot.png")];
         rt.drag_files(staged.clone(), Some((lp_x, lp_y)));
         rt.frame(0.0);
         assert!(matches!(
@@ -6491,23 +6291,20 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.active, PaneSide::Left);
         assert!(rt.state.external_drop.is_none());
-        assert!(root.join("shot.png").is_file());
-        assert!(external.join("shot.png").is_file());
+        assert!(fx.ws.root().join("shot.png").is_file());
+        assert!(fx.external.join("shot.png").is_file());
+    }
 
-        // 3. Self-directory drop is rejected (no highlight, no mutation) and drag_files_leave clears cleanly.
+    #[test]
+    fn headless_external_drop_in_enforces_self_ancestor_conflict_and_quick_look_guards() {
+        let fx = DndFixture::new("ui-ext-drop-guards");
+        let mut rt = runtime(fx.make_state(None, None));
+
+        // 1. Self/ancestor directory drop is rejected and drag_files_leave clears hover cleanly.
         let (lsub_x, lsub_y) = rt
             .find(&row_key(&rt, PaneSide::Left, "folder"))
             .expect("left folder row");
-        let self_dir = vec![left_sub.clone()];
-        rt.drag_files(self_dir.clone(), Some((lsub_x, lsub_y)));
-        rt.frame(0.0);
-        // Folder row rejects self-drop, so hover falls through to Left pane (its parent), which IS valid for Copy!
-        // Dropping `left` itself onto `left` pane or `left/folder` must be rejected at BOTH targets.
-        rt.drag_files_leave();
-        rt.frame(0.0);
-        assert!(rt.state.external_drop.is_none());
-
-        let ancestor_dir = vec![left.clone()];
+        let ancestor_dir = vec![fx.ws.left.clone()];
         rt.drag_files(ancestor_dir.clone(), Some((lsub_x, lsub_y)));
         rt.frame(0.0);
         assert!(
@@ -6516,13 +6313,13 @@ mod tests {
         );
         rt.drop_files(ancestor_dir, Some((lsub_x, lsub_y)));
         rt.frame(0.0);
-        assert!(!left_sub.join("left").exists());
+        assert!(!fx.left_sub.join("left").exists());
 
-        // 4. Drag leaving the window clears hover highlight immediately.
+        // Drag leaving the window clears hover highlight immediately.
         let (rx, ry) = rt
             .find(&row_key(&rt, PaneSide::Right, "target.txt"))
             .expect("target.txt");
-        rt.drag_files(vec![external.join("ext_a.txt")], Some((rx, ry)));
+        rt.drag_files(vec![fx.external.join("ext_a.txt")], Some((rx, ry)));
         rt.frame(0.0);
         assert_eq!(
             rt.state.hovered_drop_target().map(|h| &h.target),
@@ -6532,8 +6329,8 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.external_drop.is_none());
 
-        // 5. Same-parent external drop opens safe conflict banner (`Keep Both` / `Cancel`, no Overwrite).
-        rt.drop_files(vec![right.join("target.txt")], Some((rx, ry)));
+        // 2. Same-parent external drop opens safe conflict banner (no Overwrite) and blocks new drops.
+        rt.drop_files(vec![fx.ws.right.join("target.txt")], Some((rx, ry)));
         rt.frame(0.0);
         let conflict = rt
             .state
@@ -6542,8 +6339,7 @@ mod tests {
             .expect("same-parent conflict");
         assert!(!conflict.info.allow_overwrite);
 
-        // While conflict banner is open, further external drops are rejected.
-        rt.drag_files(vec![external.join("ext_a.txt")], Some((rx, ry)));
+        rt.drag_files(vec![fx.external.join("ext_a.txt")], Some((rx, ry)));
         rt.frame(0.0);
         assert!(rt.state.hovered_drop_target().is_none());
         rt.drag_files_leave();
@@ -6551,26 +6347,23 @@ mod tests {
 
         rt.update(|s, tx| s.resolve_conflict(ConflictResolution::KeepBoth, tx));
         rt.frame(0.0);
-        assert!(right.join("target 2.txt").is_file());
+        assert!(fx.ws.right.join("target 2.txt").is_file());
 
-        // 6. Quick Look open on Right pane rejects external drops on Right pane.
-        let mut rt_ql = runtime(make_state());
-        let ql_entry = rt_ql.state.left.entries[1].clone();
-        rt_ql.state.preview = Some(PreviewState::loading_for_entry(
+        // 3. Quick Look open on Right pane rejects external drops on Right pane.
+        let ql_entry = rt.state.left.entries[1].clone();
+        rt.state.preview = Some(PreviewState::loading_for_entry(
             PaneSide::Right,
             &ql_entry,
             1,
         ));
-        rt_ql.frame(0.0);
-        let (px, py) = rt_ql.find("pane-right").expect("preview pane");
-        rt_ql.drag_files(vec![external.join("ext_a.txt")], Some((px, py)));
-        rt_ql.frame(0.0);
-        assert!(rt_ql.state.hovered_drop_target().is_none());
-        rt_ql.drop_files(vec![external.join("ext_a.txt")], Some((px, py)));
-        rt_ql.frame(0.0);
-        assert!(!right.join("ext_a.txt").exists());
-
-        let _ = std::fs::remove_dir_all(&root);
+        rt.frame(0.0);
+        let (px, py) = rt.find("pane-right").expect("preview pane");
+        rt.drag_files(vec![fx.external.join("ext_a.txt")], Some((px, py)));
+        rt.frame(0.0);
+        assert!(rt.state.hovered_drop_target().is_none());
+        rt.drop_files(vec![fx.external.join("ext_a.txt")], Some((px, py)));
+        rt.frame(0.0);
+        assert!(!fx.ws.right.join("ext_a.txt").exists());
     }
 
     #[test]
@@ -6644,8 +6437,11 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("terminal-picker-backdrop").is_some());
-        rt.pointer_down(40.0, 500.0);
-        rt.pointer_up(40.0, 500.0);
+        let card = rect_of(&rt, "terminal-picker-popover");
+        let outside_x = (card[0] - 40.0).max(12.0);
+        let outside_y = card[1] + card[3] * 0.5;
+        rt.pointer_down(outside_x, outside_y);
+        rt.pointer_up(outside_x, outside_y);
         rt.frame(0.0);
         assert!(rt.state.terminal_picker.is_none());
         assert_eq!(

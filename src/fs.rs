@@ -583,28 +583,11 @@ fn format_io_error(dir: &Path, err: &std::io::Error) -> String {
     }
 }
 
-/// Compares two directory entries using the standard directories-first, case-insensitive ordering.
-#[cfg(test)]
-fn compare_entries(a: &DirEntry, b: &DirEntry) -> Ordering {
-    compare_entries_with_spec(a, b, SortSpec::default())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
     use std::time::Duration;
-
-    fn temp_test_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "zeropane-fs-test-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
-    }
 
     #[test]
     fn abbreviate_home_replaces_prefix_with_tilde() {
@@ -648,16 +631,11 @@ mod tests {
         assert!(!is_app_bundle_name(".app"));
         assert!(is_app_bundle_name("アプリ.app"));
         assert!(is_app_bundle_name("アプリ.APP"));
-        assert_eq!(
-            classify_entry("会社関連ドキュメント", true),
-            EntryKind::Directory
-        );
-        assert_eq!(classify_entry("アプリ.app", true), EntryKind::AppBundle);
     }
 
     #[test]
     fn read_directory_handles_multibyte_folder_and_app_names() {
-        let dir = temp_test_dir("multibyte");
+        let dir = TestDir::new("fs-multibyte");
         fs::create_dir(dir.join("会社関連ドキュメント")).expect("create jp dir");
         fs::create_dir(dir.join("アプリ.app")).expect("create jp app bundle");
         fs::write(dir.join("議事録.md"), b"# notes").expect("write jp file");
@@ -680,13 +658,11 @@ mod tests {
             .find(|e| e.name == "議事録.md")
             .expect("jp file present");
         assert_eq!(file_entry.kind, EntryKind::File);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn read_directory_sorts_parent_then_dirs_then_files_case_insensitively() {
-        let dir = temp_test_dir("sort");
+        let dir = TestDir::new("fs-sort");
         fs::create_dir(dir.join("zeta")).expect("create zeta dir");
         fs::create_dir(dir.join("Alpha")).expect("create Alpha dir");
         fs::create_dir(dir.join("Calculator.app")).expect("create app bundle dir");
@@ -711,18 +687,11 @@ mod tests {
         assert_eq!(entries[4].kind, EntryKind::AppBundle);
         assert_eq!(entries[4].size_label, "--");
         assert_eq!(entries[5].kind, EntryKind::File);
-        assert!(
-            entries
-                .windows(2)
-                .all(|w| compare_entries(&w[0], &w[1]) != Ordering::Greater)
-        );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn read_directory_handles_broken_symlink_gracefully() {
-        let dir = temp_test_dir("broken-link");
+        let dir = TestDir::new("fs-broken-link");
         fs::write(dir.join("ok.txt"), b"123").expect("write ok.txt");
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("does-not-exist"), dir.join("broken.link"))
@@ -732,8 +701,6 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"ok.txt"));
         assert!(names.contains(&"broken.link"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -791,7 +758,7 @@ mod tests {
 
     #[test]
     fn resolve_jump_path_handles_absolute_tilde_relative_files_apps_and_errors() {
-        let root = temp_test_dir("jump");
+        let root = TestDir::new("fs-jump");
         let sub = root.join("projects").join("zeropane");
         let sibling = root.join("docs");
         let app_bundle = root.join("Tool.app");
@@ -810,7 +777,7 @@ mod tests {
         // Exact tilde and tilde subpath expansion.
         assert_eq!(
             resolve_jump_path("~", &sub, Some(&root)),
-            Ok(JumpTarget::Directory(root.clone()))
+            Ok(JumpTarget::Directory(root.to_path_buf()))
         );
         assert_eq!(
             resolve_jump_path("~/docs/", &sub, Some(&root)),
@@ -836,7 +803,7 @@ mod tests {
         assert_eq!(
             resolve_jump_path("~/Tool.app/", &sub, Some(&root)),
             Ok(JumpTarget::SelectInParent {
-                dir: root.clone(),
+                dir: root.to_path_buf(),
                 entry_name: "Tool.app".to_owned(),
             })
         );
@@ -853,8 +820,6 @@ mod tests {
         // Tilde without home returns a clear error.
         let no_home = resolve_jump_path("~", &sub, None).expect_err("expected home error");
         assert!(no_home.contains("Home directory is unavailable"));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1017,14 +982,7 @@ mod tests {
 
     #[test]
     fn read_directory_listing_populates_device_ids_for_dir_parent_and_entries() {
-        let dir = std::env::temp_dir().join(format!(
-            "zeropane-dev-id-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let dir = TestDir::new("fs-dev-id");
         let sub = dir.join("sub");
         fs::create_dir_all(&sub).expect("create temp dir");
         fs::write(dir.join("note.txt"), b"hi").expect("write note");
@@ -1069,7 +1027,5 @@ mod tests {
         );
         assert_eq!(synthetic.dev_id, None);
         assert_eq!(synthetic.with_dev_id(Some(42)).dev_id, Some(42));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

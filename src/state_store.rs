@@ -325,17 +325,7 @@ fn unescape_value(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_state_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        std::env::temp_dir().join(format!(
-            "zeropane-state-{tag}-{}-{nanos}",
-            std::process::id()
-        ))
-    }
+    use crate::test_support::TestDir;
 
     #[test]
     fn default_state_path_uses_macos_application_support() {
@@ -426,7 +416,7 @@ bookmark=/Users/demo/B
 
     #[test]
     fn atomic_save_and_load_round_trip_and_leaves_no_temp_files() {
-        let dir = temp_state_dir("atomic");
+        let dir = TestDir::uncreated("state-atomic");
         let path = dir.join("nested").join("state.conf");
 
         // Missing file loads defaults cleanly.
@@ -461,7 +451,5 @@ bookmark=/Users/demo/B
             .filter_map(|e| e.file_name().into_string().ok())
             .collect();
         assert_eq!(entries, vec!["state.conf"]);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -76,18 +76,19 @@ mod tests {
     }
 
     #[test]
-    fn about_panel_uses_cargo_package_name_and_version() {
-        assert_eq!(APP_NAME, "zeropane");
-        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
+    fn about_panel_populates_metadata_from_package() {
         assert!(!APP_VERSION.is_empty());
-
-        let expected = AboutPanel::new()
-            .name("zeropane")
-            .version(env!("CARGO_PKG_VERSION"))
-            .build("")
-            .copyright(APP_COPYRIGHT)
-            .credits(APP_CREDITS)
-            .icon(APP_ICON_PNG);
-        assert_eq!(about_panel(), expected);
+        assert!(!APP_COPYRIGHT.is_empty());
+        assert!(!APP_CREDITS.is_empty());
+        assert_eq!(
+            about_panel(),
+            AboutPanel::new()
+                .name("zeropane")
+                .version(env!("CARGO_PKG_VERSION"))
+                .build("")
+                .copyright(APP_COPYRIGHT)
+                .credits(APP_CREDITS)
+                .icon(APP_ICON_PNG)
+        );
     }
 }

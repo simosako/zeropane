@@ -98,28 +98,16 @@ mod tests {
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::Path;
 
     use super::{
         CloneAttempt, ENOSYS, ENOTSUP, EOPNOTSUPP, EXDEV, classify_clone_error, try_clone_file,
     };
-
-    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "zeropane-clone-test-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
+    use crate::test_support::TestDir;
 
     #[test]
     fn try_clone_file_clones_regular_file_independently_on_apfs() {
-        let root = temp_dir("cow");
+        let root = TestDir::new("clone-cow");
         let src = root.join("source.bin");
         let dst = root.join("cloned.bin");
 
@@ -154,13 +142,11 @@ mod tests {
                 panic!("source and destination in same temp_dir should not report CrossDevice");
             }
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn try_clone_file_refuses_to_overwrite_existing_destination() {
-        let root = temp_dir("eexist");
+        let root = TestDir::new("clone-eexist");
         let src = root.join("source.txt");
         let dst = root.join("existing.txt");
 
@@ -174,13 +160,11 @@ mod tests {
             Ok(other) => panic!("expected AlreadyExists or Unsupported, got {other:?}"),
         }
         assert_eq!(fs::read(&dst).expect("read existing"), b"keep me");
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn try_clone_file_does_not_dereference_symlink_sources() {
-        let root = temp_dir("nofollow");
+        let root = TestDir::new("clone-nofollow");
         let target = root.join("target.txt");
         let link = root.join("link.txt");
         let dst = root.join("cloned-link.txt");
@@ -201,8 +185,6 @@ mod tests {
                 panic!("same temp_dir should not report CrossDevice");
             }
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

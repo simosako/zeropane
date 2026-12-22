@@ -349,13 +349,10 @@ mod tests {
                 Some(expected)
             );
             assert!(item.is_keys_first());
+            if id == "file-open-in-terminal" {
+                assert_eq!(item.title(), "Open in Terminal");
+            }
         }
-
-        let open_term = items
-            .iter()
-            .find(|i| i.item_id() == "file-open-in-terminal")
-            .expect("file-open-in-terminal item");
-        assert_eq!(open_term.title(), "Open in Terminal");
 
         let app_picker = items
             .iter()

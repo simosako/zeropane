@@ -10,6 +10,8 @@ mod pane;
 mod preview;
 mod state_store;
 mod terminal;
+#[cfg(test)]
+mod test_support;
 mod theme;
 mod ui;
 mod watcher;

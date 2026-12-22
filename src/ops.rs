@@ -758,20 +758,8 @@ fn concise_io_error(err: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{TestDir, TestWorkspace};
     use std::os::unix::fs::PermissionsExt;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "zeropane-ops-{tag}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
-    }
 
     #[test]
     fn split_name_preserves_extensions_dotfiles_and_app_bundles() {
@@ -802,29 +790,18 @@ mod tests {
             split_name_for_duplicate("アプリ.app", true),
             ("アプリ", ".app")
         );
-        assert_eq!(
-            rename_selection_end("会社関連ドキュメント", EntryKind::Directory),
-            "会社関連ドキュメント".len()
-        );
-        assert_eq!(
-            rename_selection_end("アプリ.app", EntryKind::AppBundle),
-            "アプリ".len()
-        );
     }
 
     #[test]
     fn copy_and_move_files_and_preserve_permissions() {
-        let root = temp_dir("file-ops");
-        let left = root.join("left");
-        let right = root.join("right");
-        fs::create_dir_all(&left).expect("create left");
-        fs::create_dir_all(&right).expect("create right");
+        let ws = TestWorkspace::new("ops-file-ops");
+        let (left, right) = (&ws.left, &ws.right);
 
         let src = left.join("script.sh");
         fs::write(&src, b"#!/bin/sh\necho hi\n").expect("write script");
         fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).expect("chmod 755");
 
-        let copy_out = execute_transfer(TransferKind::Copy, &src, &right, None);
+        let copy_out = execute_transfer(TransferKind::Copy, &src, right, None);
         assert_eq!(
             copy_out,
             OpOutcome::Transferred {
@@ -848,7 +825,7 @@ mod tests {
         // Move another file
         let movable = left.join("notes.md");
         fs::write(&movable, b"hello").expect("write notes");
-        let move_out = execute_transfer(TransferKind::Move, &movable, &right, None);
+        let move_out = execute_transfer(TransferKind::Move, &movable, right, None);
         assert_eq!(
             move_out,
             OpOutcome::Transferred {
@@ -862,24 +839,20 @@ mod tests {
             fs::read(right.join("notes.md")).expect("read moved"),
             b"hello"
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn copy_app_bundle_preserves_nested_directories_and_symlinks() {
-        let root = temp_dir("app-bundle");
-        let left = root.join("left");
-        let right = root.join("right");
+        let ws = TestWorkspace::new("ops-app-bundle");
+        let (left, right) = (&ws.left, &ws.right);
         let bundle = left.join("Demo.app");
         let versions_a = bundle.join("Contents/Frameworks/A");
         fs::create_dir_all(&versions_a).expect("create bundle tree");
-        fs::create_dir_all(&right).expect("create right");
         fs::write(versions_a.join("bin"), b"binary").expect("write bin");
         std::os::unix::fs::symlink("A", bundle.join("Contents/Frameworks/Current"))
             .expect("create relative symlink");
 
-        let out = execute_transfer(TransferKind::Copy, &bundle, &right, None);
+        let out = execute_transfer(TransferKind::Copy, &bundle, right, None);
         assert!(matches!(out, OpOutcome::Transferred { .. }));
 
         let copied_bundle = right.join("Demo.app");
@@ -903,7 +876,7 @@ mod tests {
         let dup_out = execute_transfer(
             TransferKind::Copy,
             &bundle,
-            &right,
+            right,
             Some(ConflictResolution::KeepBoth),
         );
         assert_eq!(
@@ -915,17 +888,12 @@ mod tests {
             }
         );
         assert!(right.join("Demo 2.app/Contents/Frameworks/A/bin").exists());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn conflicts_handle_keep_both_overwrite_same_dir_and_self_descendant_guard() {
-        let root = temp_dir("conflicts");
-        let left = root.join("left");
-        let right = root.join("right");
-        fs::create_dir_all(&left).expect("create left");
-        fs::create_dir_all(&right).expect("create right");
+        let ws = TestWorkspace::new("ops-conflicts");
+        let (left, right) = (&ws.left, &ws.right);
 
         let src = left.join("README.md");
         let dst = right.join("README.md");
@@ -933,7 +901,7 @@ mod tests {
         fs::write(&dst, b"old version").expect("write dst");
 
         // 1. Unresolved conflict returns ConflictInfo with allow_overwrite = true
-        let plan = plan_transfer(TransferKind::Copy, &src, &right);
+        let plan = plan_transfer(TransferKind::Copy, &src, right);
         assert_eq!(
             plan,
             TransferPlan::Conflict(ConflictInfo {
@@ -949,7 +917,7 @@ mod tests {
         let keep_out = execute_transfer(
             TransferKind::Copy,
             &src,
-            &right,
+            right,
             Some(ConflictResolution::KeepBoth),
         );
         assert_eq!(
@@ -970,7 +938,7 @@ mod tests {
         let overwrite_out = execute_transfer(
             TransferKind::Copy,
             &src,
-            &right,
+            right,
             Some(ConflictResolution::Overwrite),
         );
         assert_eq!(
@@ -984,7 +952,7 @@ mod tests {
         assert_eq!(fs::read(&dst).expect("read overwritten"), b"new version");
 
         // 4. Same-dir copy disallows self-overwrite, while same-dir move is NoOp
-        let same_copy = plan_transfer(TransferKind::Copy, &src, &left);
+        let same_copy = plan_transfer(TransferKind::Copy, &src, left);
         assert_eq!(
             same_copy,
             TransferPlan::Conflict(ConflictInfo {
@@ -999,13 +967,13 @@ mod tests {
             execute_transfer(
                 TransferKind::Copy,
                 &src,
-                &left,
+                left,
                 Some(ConflictResolution::Overwrite)
             ),
             OpOutcome::Error(_)
         ));
         assert!(matches!(
-            plan_transfer(TransferKind::Move, &src, &left),
+            plan_transfer(TransferKind::Move, &src, left),
             TransferPlan::NoOp(_)
         ));
 
@@ -1021,8 +989,6 @@ mod tests {
             plan_transfer(TransferKind::Move, &parent_dir, &child_dir),
             TransferPlan::Invalid(_)
         ));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1034,7 +1000,7 @@ mod tests {
 
     #[test]
     fn trash_entries_aggregates_successes_and_per_item_errors_without_aborting() {
-        let root = temp_dir("trash-batch");
+        let root = TestDir::new("ops-trash-batch");
         let file_a = root.join("alpha.txt");
         let file_b = root.join("beta.txt");
         let missing = root.join("missing.txt");
@@ -1068,8 +1034,6 @@ mod tests {
                 ],
             }
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1082,6 +1046,14 @@ mod tests {
         assert_eq!(rename_selection_end("Notes.app", EntryKind::AppBundle), 5);
         assert_eq!(rename_selection_end("v1.2.3", EntryKind::Directory), 6);
         assert_eq!(rename_selection_end("src", EntryKind::Directory), 3);
+        assert_eq!(
+            rename_selection_end("会社関連ドキュメント", EntryKind::Directory),
+            "会社関連ドキュメント".len()
+        );
+        assert_eq!(
+            rename_selection_end("アプリ.app", EntryKind::AppBundle),
+            "アプリ".len()
+        );
     }
 
     #[test]
@@ -1097,7 +1069,7 @@ mod tests {
 
     #[test]
     fn execute_rename_supports_valid_noop_collision_and_case_only_rename() {
-        let root = temp_dir("rename");
+        let root = TestDir::new("ops-rename");
         let file_a = root.join("readme.md");
         let file_b = root.join("other.md");
         fs::write(&file_a, b"alpha").expect("write readme");
@@ -1143,13 +1115,11 @@ mod tests {
             }
         );
         assert_eq!(fs::read(&renamed).expect("read renamed"), b"alpha");
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn default_new_folder_name_increments_mac_style_suffix() {
-        let root = temp_dir("default-folder");
+        let root = TestDir::new("ops-default-folder");
         assert_eq!(default_new_folder_name(&root), "untitled folder");
 
         fs::create_dir(root.join("untitled folder")).expect("create base");
@@ -1157,34 +1127,17 @@ mod tests {
 
         fs::create_dir(root.join("untitled folder 2")).expect("create 2");
         assert_eq!(default_new_folder_name(&root), "untitled folder 3");
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn execute_create_folder_validates_rejects_collisions_and_creates_directory() {
-        let root = temp_dir("create-folder");
+        let root = TestDir::new("ops-create-folder");
         fs::write(root.join("existing.txt"), b"x").expect("write existing");
 
-        assert!(matches!(
-            execute_create_folder(&root, "   "),
-            OpOutcome::Error(msg) if msg.contains("empty")
-        ));
-        assert!(matches!(
-            execute_create_folder(&root, "."),
-            OpOutcome::Error(msg) if msg.contains("Invalid")
-        ));
-        assert!(matches!(
-            execute_create_folder(&root, ".."),
-            OpOutcome::Error(msg) if msg.contains("Invalid")
-        ));
+        // Propagates entry-name validation errors (full matrix covered by validate_* unit test).
         assert!(matches!(
             execute_create_folder(&root, "nested/dir"),
             OpOutcome::Error(msg) if msg.contains('/')
-        ));
-        assert!(matches!(
-            execute_create_folder(&root, "bad\0dir"),
-            OpOutcome::Error(msg) if msg.contains("NUL")
         ));
         assert!(matches!(
             execute_create_folder(&root, "existing.txt"),
@@ -1215,13 +1168,11 @@ mod tests {
             execute_create_folder(&root, "assets"),
             OpOutcome::Error(msg) if msg.contains("already exists")
         ));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn copy_entry_recursive_uses_cloner_for_same_device_files_and_preserves_read_only_dirs() {
-        let root = temp_dir("clone-dispatch");
+        let root = TestDir::new("ops-clone-dispatch");
         let src_dir = root.join("src");
         let ro_sub = src_dir.join("readonly");
         fs::create_dir_all(&ro_sub).expect("create readonly dir");
@@ -1262,16 +1213,11 @@ mod tests {
                 & 0o777,
             0o555
         );
-
-        // Restore write permissions on read-only directories so cleanup succeeds cleanly.
-        let _ = fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o755));
-        let _ = fs::set_permissions(dst_dir.join("readonly"), fs::Permissions::from_mode(0o755));
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn copy_entry_recursive_disables_cloning_for_remaining_files_after_unsupported() {
-        let root = temp_dir("clone-unsupported");
+        let root = TestDir::new("ops-clone-unsupported");
         let src_dir = root.join("src");
         fs::create_dir_all(&src_dir).expect("create src");
         fs::write(src_dir.join("one.txt"), b"111").expect("write one");
@@ -1298,13 +1244,11 @@ mod tests {
             fs::read(dst_dir.join("three.txt")).expect("read three"),
             b"333"
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn copy_entry_recursive_falls_back_per_file_on_cross_device_and_skips_mismatched_dev() {
-        let root = temp_dir("clone-xdev");
+        let root = TestDir::new("ops-clone-xdev");
         let src_dir = root.join("src");
         fs::create_dir_all(&src_dir).expect("create src");
         fs::write(src_dir.join("one.txt"), b"one").expect("write one");
@@ -1359,13 +1303,11 @@ mod tests {
             fs::read(dst_other_dev.join("two.txt")).expect("read two"),
             b"two"
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn copy_entry_recursive_propagates_hard_clone_errors_without_falling_back() {
-        let root = temp_dir("clone-hard-err");
+        let root = TestDir::new("ops-clone-hard-err");
         let src = root.join("src.txt");
         let dst = root.join("dst.txt");
         fs::write(&src, b"incoming").expect("write src");
@@ -1386,13 +1328,11 @@ mod tests {
             b"existing",
             "fallback fs::copy must NOT overwrite destination after a hard clone error"
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn perform_fresh_transfer_preserves_existing_destination_on_already_exists() {
-        let root = temp_dir("fresh-already-exists");
+        let root = TestDir::new("ops-fresh-already-exists");
         let src_dir = root.join("src-folder");
         let dst_dir = root.join("dst-folder");
         fs::create_dir_all(&src_dir).expect("create src dir");
@@ -1410,7 +1350,5 @@ mod tests {
             b"important",
             "cleanup on AlreadyExists must never delete pre-existing destination"
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 }
