@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn build_open_args_handles_standard_alacritty_custom_and_special_paths() {
-        let dir = Path::new("/Users/sim/Projects/My Repo (日本語) -v");
+        let dir = Path::new("/Users/demo/Projects/My Repo (日本語) -v");
 
         let ghostty_path = Path::new("/Applications/Ghostty.app");
         let ghostty_pref = TerminalPreference::Known(KnownTerminal::Ghostty);
@@ -695,7 +695,7 @@ mod tests {
             vec![
                 OsString::from("-a"),
                 OsString::from("/Applications/Ghostty.app"),
-                OsString::from("/Users/sim/Projects/My Repo (日本語) -v"),
+                OsString::from("/Users/demo/Projects/My Repo (日本語) -v"),
             ]
         );
 
@@ -713,12 +713,12 @@ mod tests {
                 OsString::from("/Applications/Alacritty.app"),
                 OsString::from("--args"),
                 OsString::from("--working-directory"),
-                OsString::from("/Users/sim/Projects/My Repo (日本語) -v"),
+                OsString::from("/Users/demo/Projects/My Repo (日本語) -v"),
             ]
         );
 
         // Custom-located Alacritty.app also receives `--working-directory`.
-        let custom_alacritty_path = Path::new("/Users/sim/Tools/Alacritty.app");
+        let custom_alacritty_path = Path::new("/Users/demo/Tools/Alacritty.app");
         let custom_alacritty = TerminalPreference::Custom(custom_alacritty_path.to_path_buf());
         assert_eq!(
             launch_strategy_for(&custom_alacritty, custom_alacritty_path),
@@ -726,7 +726,7 @@ mod tests {
         );
 
         // Other custom `.app` bundles use standard `open -a <app> <dir>`.
-        let custom_term_path = Path::new("/Users/sim/Tools/CustomTerm.app");
+        let custom_term_path = Path::new("/Users/demo/Tools/CustomTerm.app");
         let custom_term = TerminalPreference::Custom(custom_term_path.to_path_buf());
         assert_eq!(
             launch_strategy_for(&custom_term, custom_term_path),

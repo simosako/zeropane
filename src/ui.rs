@@ -4192,11 +4192,11 @@ mod tests {
     use std::path::PathBuf;
 
     fn sample_left_pane() -> PaneState {
-        let base = PathBuf::from("/Users/sim/Projects/zeropane");
+        let base = PathBuf::from("/Users/demo/Projects/zeropane");
         PaneState::with_entries(
             base.clone(),
             vec![
-                DirEntry::parent_row(PathBuf::from("/Users/sim/Projects")),
+                DirEntry::parent_row(PathBuf::from("/Users/demo/Projects")),
                 DirEntry::from_parts(
                     "src".to_owned(),
                     base.join("src"),
@@ -4224,11 +4224,11 @@ mod tests {
     }
 
     fn sample_right_pane() -> PaneState {
-        let base = PathBuf::from("/Users/sim/Documents");
+        let base = PathBuf::from("/Users/demo/Documents");
         PaneState::with_entries(
             base.clone(),
             vec![
-                DirEntry::parent_row(PathBuf::from("/Users/sim")),
+                DirEntry::parent_row(PathBuf::from("/Users/demo")),
                 DirEntry::from_parts(
                     "Notes.md".to_owned(),
                     base.join("Notes.md"),
@@ -4246,7 +4246,7 @@ mod tests {
             sample_left_pane(),
             sample_right_pane(),
             PaneSide::Left,
-            Some(PathBuf::from("/Users/sim")),
+            Some(PathBuf::from("/Users/demo")),
         )
     }
 
@@ -4339,11 +4339,11 @@ mod tests {
         let mut state = sample_state();
         let generation = state
             .right
-            .begin_navigation(PathBuf::from("/Users/sim/Secret"), None);
+            .begin_navigation(PathBuf::from("/Users/demo/Secret"), None);
         state.apply_load_result(
             PaneSide::Right,
             generation,
-            Err("Permission denied: /Users/sim/Secret".to_owned()),
+            Err("Permission denied: /Users/demo/Secret".to_owned()),
         );
 
         let mut rt = runtime(state);
@@ -4356,7 +4356,7 @@ mod tests {
         rt.frame(0.0);
 
         assert_eq!(rt.state.active, PaneSide::Right);
-        assert_eq!(rt.state.right.cwd, PathBuf::from("/Users/sim"));
+        assert_eq!(rt.state.right.cwd, PathBuf::from("/Users/demo"));
     }
 
     #[test]
@@ -4489,7 +4489,7 @@ mod tests {
 
         let zip_entry = DirEntry::from_parts(
             "release.zip".to_owned(),
-            PathBuf::from("/Users/sim/Projects/zeropane/release.zip"),
+            PathBuf::from("/Users/demo/Projects/zeropane/release.zip"),
             EntryKind::File,
             Some(4_100_000),
             "1m ago".to_owned(),
@@ -4601,7 +4601,7 @@ mod tests {
 
         let md_entry = DirEntry::from_parts(
             "README.md".to_owned(),
-            PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+            PathBuf::from("/Users/demo/Projects/zeropane/README.md"),
             EntryKind::File,
             Some(512_000),
             "1m ago".to_owned(),
@@ -4668,8 +4668,8 @@ mod tests {
         let mut state = sample_state();
         state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
             kind: TransferKind::Copy,
-            src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
-            dst_dir: PathBuf::from("/Users/sim/Documents"),
+            src: PathBuf::from("/Users/demo/Projects/zeropane/main.rs"),
+            dst_dir: PathBuf::from("/Users/demo/Documents"),
             target_name: "main.rs".to_owned(),
             allow_overwrite: true,
         }));
@@ -4693,8 +4693,8 @@ mod tests {
         let mut same_state = sample_state();
         same_state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
             kind: TransferKind::Copy,
-            src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
-            dst_dir: PathBuf::from("/Users/sim/Projects/zeropane"),
+            src: PathBuf::from("/Users/demo/Projects/zeropane/main.rs"),
+            dst_dir: PathBuf::from("/Users/demo/Projects/zeropane"),
             target_name: "main.rs".to_owned(),
             allow_overwrite: false,
         }));
@@ -4710,11 +4710,11 @@ mod tests {
         use crate::preview::{self, PreviewState};
         use rune_highlights::Lang;
 
-        let base = PathBuf::from("/Users/sim/ドキュメント");
+        let base = PathBuf::from("/Users/demo/ドキュメント");
         let left = PaneState::with_entries(
             base.clone(),
             vec![
-                DirEntry::parent_row(PathBuf::from("/Users/sim")),
+                DirEntry::parent_row(PathBuf::from("/Users/demo")),
                 DirEntry::from_parts(
                     "日本語フォルダ".to_owned(),
                     base.join("日本語フォルダ"),
@@ -4736,7 +4736,7 @@ mod tests {
             left,
             sample_right_pane(),
             PaneSide::Left,
-            Some(PathBuf::from("/Users/sim")),
+            Some(PathBuf::from("/Users/demo")),
         );
         if let Some(entry) = state.left.selected_entry().cloned() {
             let tp = preview::highlight_text_source(
@@ -5138,41 +5138,41 @@ mod tests {
         use std::collections::VecDeque;
 
         let left_entries = vec![
-            DirEntry::parent_row(PathBuf::from("/Users/sim/Projects")),
+            DirEntry::parent_row(PathBuf::from("/Users/demo/Projects")),
             DirEntry::from_parts(
                 "docs".to_owned(),
-                PathBuf::from("/Users/sim/Projects/zeropane/docs"),
+                PathBuf::from("/Users/demo/Projects/zeropane/docs"),
                 EntryKind::Directory,
                 None,
                 "5m ago".to_owned(),
             ),
             DirEntry::from_parts(
                 "src".to_owned(),
-                PathBuf::from("/Users/sim/Projects/zeropane/src"),
+                PathBuf::from("/Users/demo/Projects/zeropane/src"),
                 EntryKind::Directory,
                 None,
                 "5m ago".to_owned(),
             ),
             DirEntry::from_parts(
                 "Cargo.toml".to_owned(),
-                PathBuf::from("/Users/sim/Projects/zeropane/Cargo.toml"),
+                PathBuf::from("/Users/demo/Projects/zeropane/Cargo.toml"),
                 EntryKind::File,
                 Some(1_024),
                 "2m ago".to_owned(),
             ),
             DirEntry::from_parts(
                 "README.md".to_owned(),
-                PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+                PathBuf::from("/Users/demo/Projects/zeropane/README.md"),
                 EntryKind::File,
                 Some(2_048),
                 "1m ago".to_owned(),
             ),
         ];
         let right_entries = vec![
-            DirEntry::parent_row(PathBuf::from("/Users/sim")),
+            DirEntry::parent_row(PathBuf::from("/Users/demo")),
             DirEntry::from_parts(
                 "notes.md".to_owned(),
-                PathBuf::from("/Users/sim/Documents/notes.md"),
+                PathBuf::from("/Users/demo/Documents/notes.md"),
                 EntryKind::File,
                 Some(512),
                 "1d ago".to_owned(),
@@ -5180,13 +5180,13 @@ mod tests {
         ];
         let state = AppState::with_panes(
             PaneState::with_entries(
-                PathBuf::from("/Users/sim/Projects/zeropane"),
+                PathBuf::from("/Users/demo/Projects/zeropane"),
                 left_entries,
                 1,
             ),
-            PaneState::with_entries(PathBuf::from("/Users/sim/Documents"), right_entries, 1),
+            PaneState::with_entries(PathBuf::from("/Users/demo/Documents"), right_entries, 1),
             PaneSide::Left,
-            Some(PathBuf::from("/Users/sim")),
+            Some(PathBuf::from("/Users/demo")),
         );
         let mut rt = runtime(state);
 
@@ -5222,16 +5222,16 @@ mod tests {
             s.pending_conflict = Some(ConflictPrompt {
                 info: ConflictInfo {
                     kind: TransferKind::Copy,
-                    src: PathBuf::from("/Users/sim/Projects/zeropane/Cargo.toml"),
-                    dst_dir: PathBuf::from("/Users/sim/Documents"),
+                    src: PathBuf::from("/Users/demo/Projects/zeropane/Cargo.toml"),
+                    dst_dir: PathBuf::from("/Users/demo/Documents"),
                     target_name: "Cargo.toml".to_owned(),
                     allow_overwrite: true,
                 },
                 remaining: VecDeque::from([QueuedTransfer {
                     kind: TransferKind::Copy,
                     item: TransferItem {
-                        src: PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
-                        dst_dir: PathBuf::from("/Users/sim/Documents"),
+                        src: PathBuf::from("/Users/demo/Projects/zeropane/README.md"),
+                        dst_dir: PathBuf::from("/Users/demo/Documents"),
                     },
                 }]),
                 progress: BatchProgress::batch(TransferKind::Copy, 2, Some(PaneSide::Left)),
@@ -5360,7 +5360,7 @@ mod tests {
         let mut state = sample_state();
         state
             .left
-            .record_history(std::path::Path::new("/Users/sim/Projects/other"));
+            .record_history(std::path::Path::new("/Users/demo/Projects/other"));
         let mut rt = runtime(state);
 
         // Default view hides filter bars and renders Back/Forward buttons in both pane headers.
@@ -5437,7 +5437,7 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(
             rt.state.left.cwd,
-            PathBuf::from("/Users/sim/Projects/zeropane/src")
+            PathBuf::from("/Users/demo/Projects/zeropane/src")
         );
         assert!(!rt.state.left.has_active_filter());
         assert!(rt.find("pane-left-filter-bar").is_none());
@@ -5449,8 +5449,8 @@ mod tests {
 
         let mut state = sample_state();
         state.bookmarks = vec![
-            PathBuf::from("/Users/sim/Projects/zeropane"),
-            PathBuf::from("/Users/sim/Documents"),
+            PathBuf::from("/Users/demo/Projects/zeropane"),
+            PathBuf::from("/Users/demo/Documents"),
         ];
         let mut rt = runtime(state);
 
@@ -5478,7 +5478,7 @@ mod tests {
             s.open_bookmarks_popover_with_items(vec![
                 QuickAccessItem {
                     kind: QuickAccessKind::Home,
-                    path: PathBuf::from("/Users/sim"),
+                    path: PathBuf::from("/Users/demo"),
                 },
                 QuickAccessItem {
                     kind: QuickAccessKind::Applications,
@@ -5498,7 +5498,7 @@ mod tests {
         assert_eq!(rt.state.left.cwd, before_cwd);
         assert_eq!(
             rt.state.bookmarks,
-            vec![PathBuf::from("/Users/sim/Documents")]
+            vec![PathBuf::from("/Users/demo/Documents")]
         );
         assert!(rt.state.bookmarks_popover.is_some());
 
@@ -5506,9 +5506,9 @@ mod tests {
         rt.click("bookmarks-jump-0");
         rt.frame(0.0);
         assert!(rt.state.bookmarks_popover.is_none());
-        assert_eq!(rt.state.left.cwd, PathBuf::from("/Users/sim/Documents"));
+        assert_eq!(rt.state.left.cwd, PathBuf::from("/Users/demo/Documents"));
 
-        // Re-open and click footer toggle button to bookmark current folder (`/Users/sim/Documents` is already
+        // Re-open and click footer toggle button to bookmark current folder (`/Users/demo/Documents` is already
         // bookmarked -> removes it -> shows empty hint).
         rt.click("bookmarks-trigger");
         rt.frame(0.0);
@@ -5523,7 +5523,7 @@ mod tests {
         let mut rt = runtime(sample_state());
         let entry = DirEntry::from_parts(
             "README.md".to_owned(),
-            PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+            PathBuf::from("/Users/demo/Projects/zeropane/README.md"),
             EntryKind::File,
             Some(512),
             "just now".to_owned(),
@@ -5621,7 +5621,7 @@ mod tests {
         let mut rt = runtime(sample_state());
         let entry = DirEntry::from_parts(
             "architecture.pdf".to_owned(),
-            PathBuf::from("/Users/sim/Projects/zeropane/docs/architecture.pdf"),
+            PathBuf::from("/Users/demo/Projects/zeropane/docs/architecture.pdf"),
             EntryKind::File,
             Some(245_760),
             "just now".to_owned(),
@@ -5728,7 +5728,7 @@ mod tests {
         // 1. Standalone Mermaid renders diagram, hides Wrap in Rendered mode, and toggles to Source with Wrap.
         let mmd_entry = DirEntry::from_parts(
             "flow.mmd".to_owned(),
-            PathBuf::from("/Users/sim/Projects/zeropane/docs/flow.mmd"),
+            PathBuf::from("/Users/demo/Projects/zeropane/docs/flow.mmd"),
             EntryKind::File,
             Some(96),
             "just now".to_owned(),
@@ -5819,7 +5819,7 @@ mod tests {
         // 2. Diff preview shows Split toggle and Wrap toggle, and switches layout on click.
         let diff_entry = DirEntry::from_parts(
             "fix.diff".to_owned(),
-            PathBuf::from("/Users/sim/Projects/zeropane/fix.diff"),
+            PathBuf::from("/Users/demo/Projects/zeropane/fix.diff"),
             EntryKind::File,
             Some(320),
             "just now".to_owned(),
@@ -5863,7 +5863,7 @@ mod tests {
         // 3. ANSI log preview renders virtualized LogView with Wrap toggle and truncation banner.
         let log_entry = DirEntry::from_parts(
             "build.log".to_owned(),
-            PathBuf::from("/Users/sim/Projects/zeropane/build.log"),
+            PathBuf::from("/Users/demo/Projects/zeropane/build.log"),
             EntryKind::File,
             Some(1_024),
             "just now".to_owned(),
@@ -5905,7 +5905,7 @@ mod tests {
         // 1. Video preview renders stage + transport controls, hides Wrap, and responds to clicks.
         let video_entry = DirEntry::from_parts(
             "demo.mp4".to_owned(),
-            PathBuf::from("/Users/sim/Movies/demo.mp4"),
+            PathBuf::from("/Users/demo/Movies/demo.mp4"),
             EntryKind::File,
             Some(4_280_000),
             "just now".to_owned(),
@@ -5963,7 +5963,7 @@ mod tests {
         // 2. Audio preview backed by real in-memory WAV Player renders audio card + controls.
         let audio_entry = DirEntry::from_parts(
             "jingle.wav".to_owned(),
-            PathBuf::from("/Users/sim/Music/jingle.wav"),
+            PathBuf::from("/Users/demo/Music/jingle.wav"),
             EntryKind::File,
             Some(32_044),
             "just now".to_owned(),

@@ -1790,8 +1790,8 @@ fn load_pdf_preview_with_limit(
         };
     }
 
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match File::open(path) {
+        Ok(file) => file,
         Err(err) => {
             return PreviewOutcome {
                 path: path.to_path_buf(),
@@ -1801,13 +1801,32 @@ fn load_pdf_preview_with_limit(
             };
         }
     };
+    let mut bytes = Vec::with_capacity(
+        file_size
+            .and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(0)
+            .min(max_bytes),
+    );
+    if let Err(err) = file
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        return PreviewOutcome {
+            path: path.to_path_buf(),
+            kind_label: kind_label.to_owned(),
+            file_size: None,
+            payload: PreviewPayload::Error(format_read_error(path, &err)),
+        };
+    }
 
     if bytes.len() > max_bytes {
         fallback_meta.note = Some(pdf_size_limit_note(max_bytes));
         return PreviewOutcome {
             path: path.to_path_buf(),
             kind_label: kind_label.to_owned(),
-            file_size: Some(bytes.len() as u64),
+            file_size: file_size
+                .filter(|&len| len > max_bytes as u64)
+                .or(Some(bytes.len() as u64)),
             payload: PreviewPayload::Metadata(fallback_meta),
         };
     }

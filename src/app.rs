@@ -5525,7 +5525,7 @@ mod tests {
 
     fn fixture_entries(base: &str) -> Vec<DirEntry> {
         vec![
-            DirEntry::parent_row(PathBuf::from("/Users/sim")),
+            DirEntry::parent_row(PathBuf::from("/Users/demo")),
             DirEntry::from_parts(
                 "src".to_owned(),
                 PathBuf::from(base).join("src"),
@@ -5552,20 +5552,20 @@ mod tests {
 
     fn fixture_state() -> AppState {
         let left = PaneState::with_entries(
-            PathBuf::from("/Users/sim/Projects/zeropane"),
-            fixture_entries("/Users/sim/Projects/zeropane"),
+            PathBuf::from("/Users/demo/Projects/zeropane"),
+            fixture_entries("/Users/demo/Projects/zeropane"),
             1,
         );
         let right = PaneState::with_entries(
-            PathBuf::from("/Users/sim/Documents"),
-            fixture_entries("/Users/sim/Documents"),
+            PathBuf::from("/Users/demo/Documents"),
+            fixture_entries("/Users/demo/Documents"),
             0,
         );
         AppState::with_panes(
             left,
             right,
             PaneSide::Left,
-            Some(PathBuf::from("/Users/sim")),
+            Some(PathBuf::from("/Users/demo")),
         )
     }
 
@@ -5611,7 +5611,7 @@ mod tests {
         send_key(&mut rt, Key::Enter, Mods::default());
         assert_eq!(
             rt.state.left.cwd,
-            PathBuf::from("/Users/sim/Projects/zeropane/src")
+            PathBuf::from("/Users/demo/Projects/zeropane/src")
         );
         assert_eq!(rt.state.left.load_state, PaneLoadState::Loading);
         assert_eq!(rt.state.right.cwd, right_before);
@@ -5623,7 +5623,7 @@ mod tests {
         let mut rt = runtime_with_keys(fixture_state());
 
         send_key(&mut rt, Key::Backspace, Mods::default());
-        assert_eq!(rt.state.left.cwd, PathBuf::from("/Users/sim/Projects"));
+        assert_eq!(rt.state.left.cwd, PathBuf::from("/Users/demo/Projects"));
         assert_eq!(
             rt.state.left.pending_select_name.as_deref(),
             Some("zeropane")
@@ -5634,7 +5634,7 @@ mod tests {
             ..Mods::default()
         };
         send_key(&mut rt, Key::Up, cmd_mods);
-        assert_eq!(rt.state.left.cwd, PathBuf::from("/Users/sim"));
+        assert_eq!(rt.state.left.cwd, PathBuf::from("/Users/demo"));
         assert_eq!(
             rt.state.left.pending_select_name.as_deref(),
             Some("Projects")
@@ -5650,14 +5650,14 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.active, PaneSide::Right);
         assert_eq!(rt.state.right.selected, 1);
-        assert_eq!(rt.state.right.cwd, PathBuf::from("/Users/sim/Documents"));
+        assert_eq!(rt.state.right.cwd, PathBuf::from("/Users/demo/Documents"));
 
         let t1 = t0 + Duration::from_millis(120);
         rt.update(|state, tx| state.click_row(PaneSide::Right, 1, t1, tx));
         rt.frame(0.0);
         assert_eq!(
             rt.state.right.cwd,
-            PathBuf::from("/Users/sim/Documents/src")
+            PathBuf::from("/Users/demo/Documents/src")
         );
     }
 
@@ -5693,10 +5693,10 @@ mod tests {
         let mut state = fixture_state();
         let first_gen = state
             .left
-            .begin_navigation(PathBuf::from("/Users/sim/A"), None);
+            .begin_navigation(PathBuf::from("/Users/demo/A"), None);
         let second_gen = state
             .left
-            .begin_navigation(PathBuf::from("/Users/sim/B"), None);
+            .begin_navigation(PathBuf::from("/Users/demo/B"), None);
 
         assert!(!state.apply_load_result(PaneSide::Left, first_gen, Ok(Vec::new())));
         assert_eq!(state.left.load_state, PaneLoadState::Loading);
@@ -5704,7 +5704,7 @@ mod tests {
         assert!(state.apply_load_result(
             PaneSide::Left,
             second_gen,
-            Ok(fixture_entries("/Users/sim/B"))
+            Ok(fixture_entries("/Users/demo/B"))
         ));
         assert_eq!(state.left.load_state, PaneLoadState::Ready);
     }
@@ -5768,7 +5768,7 @@ mod tests {
         send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
 
         let stale = PreviewOutcome {
-            path: PathBuf::from("/Users/sim/Projects/zeropane/other.rs"),
+            path: PathBuf::from("/Users/demo/Projects/zeropane/other.rs"),
             kind_label: "Rust source file".to_owned(),
             file_size: Some(10),
             payload: PreviewPayload::Text(preview::highlight_text_source(
@@ -5786,7 +5786,7 @@ mod tests {
         assert!(!applied_stale);
 
         let fresh = PreviewOutcome {
-            path: PathBuf::from("/Users/sim/Projects/zeropane/Cargo.toml"),
+            path: PathBuf::from("/Users/demo/Projects/zeropane/Cargo.toml"),
             kind_label: "TOML configuration".to_owned(),
             file_size: Some(342),
             payload: PreviewPayload::Text(preview::highlight_text_source(
@@ -5813,9 +5813,9 @@ mod tests {
         use crate::preview::{ArchiveEntry, ArchivePreview};
 
         let mut state = fixture_state();
-        let zip_path = PathBuf::from("/Users/sim/Projects/zeropane/release.zip");
+        let zip_path = PathBuf::from("/Users/demo/Projects/zeropane/release.zip");
         state.left = PaneState::with_entries(
-            PathBuf::from("/Users/sim/Projects/zeropane"),
+            PathBuf::from("/Users/demo/Projects/zeropane"),
             vec![
                 DirEntry::from_parts(
                     "release.zip".to_owned(),
@@ -5826,7 +5826,7 @@ mod tests {
                 ),
                 DirEntry::from_parts(
                     "README.md".to_owned(),
-                    PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+                    PathBuf::from("/Users/demo/Projects/zeropane/README.md"),
                     EntryKind::File,
                     Some(512),
                     "2m ago".to_owned(),
@@ -6305,7 +6305,7 @@ mod tests {
     }
 
     fn type_ahead_entries(base: &str, names: &[(&str, EntryKind)]) -> Vec<DirEntry> {
-        let mut entries = vec![DirEntry::parent_row(PathBuf::from("/Users/sim"))];
+        let mut entries = vec![DirEntry::parent_row(PathBuf::from("/Users/demo"))];
         for &(name, kind) in names {
             entries.push(DirEntry::from_parts(
                 name.to_owned(),
@@ -6330,22 +6330,22 @@ mod tests {
             ("zebra.rs", EntryKind::File),
         ];
         let mut left = PaneState::with_entries(
-            PathBuf::from("/Users/sim/work"),
-            type_ahead_entries("/Users/sim/work", &names),
+            PathBuf::from("/Users/demo/work"),
+            type_ahead_entries("/Users/demo/work", &names),
             0,
         );
         // Make viewport small (3 rows) so jumping to zebra.rs (index 7) must scroll.
         left.viewport_height = crate::pane::ROW_HEIGHT * 3.0;
         let right = PaneState::with_entries(
-            PathBuf::from("/Users/sim/other"),
-            type_ahead_entries("/Users/sim/other", &names),
+            PathBuf::from("/Users/demo/other"),
+            type_ahead_entries("/Users/demo/other", &names),
             0,
         );
         let mut rt = runtime_with_keys(AppState::with_panes(
             left,
             right,
             PaneSide::Left,
-            Some(PathBuf::from("/Users/sim")),
+            Some(PathBuf::from("/Users/demo")),
         ));
 
         let t0 = Instant::now();
@@ -6403,11 +6403,11 @@ mod tests {
         ];
         let mut rt = runtime_with_keys(AppState::with_panes(
             PaneState::with_entries(
-                PathBuf::from("/Users/sim/work"),
-                type_ahead_entries("/Users/sim/work", &cycle_names),
+                PathBuf::from("/Users/demo/work"),
+                type_ahead_entries("/Users/demo/work", &cycle_names),
                 0,
             ),
-            PaneState::with_entries(PathBuf::from("/Users/sim/other"), Vec::new(), 0),
+            PaneState::with_entries(PathBuf::from("/Users/demo/other"), Vec::new(), 0),
             PaneSide::Left,
             None,
         ));
@@ -6441,11 +6441,11 @@ mod tests {
         ];
         let mut rt_doubled = runtime_with_keys(AppState::with_panes(
             PaneState::with_entries(
-                PathBuf::from("/Users/sim/work"),
-                type_ahead_entries("/Users/sim/work", &doubled_names),
+                PathBuf::from("/Users/demo/work"),
+                type_ahead_entries("/Users/demo/work", &doubled_names),
                 0,
             ),
-            PaneState::with_entries(PathBuf::from("/Users/sim/other"), Vec::new(), 0),
+            PaneState::with_entries(PathBuf::from("/Users/demo/other"), Vec::new(), 0),
             PaneSide::Left,
             None,
         ));
@@ -6481,13 +6481,13 @@ mod tests {
         ];
         let mut rt = runtime_with_keys(AppState::with_panes(
             PaneState::with_entries(
-                PathBuf::from("/Users/sim/work"),
-                type_ahead_entries("/Users/sim/work", &names),
+                PathBuf::from("/Users/demo/work"),
+                type_ahead_entries("/Users/demo/work", &names),
                 0,
             ),
             PaneState::with_entries(
-                PathBuf::from("/Users/sim/other"),
-                type_ahead_entries("/Users/sim/other", &names),
+                PathBuf::from("/Users/demo/other"),
+                type_ahead_entries("/Users/demo/other", &names),
                 0,
             ),
             PaneSide::Left,

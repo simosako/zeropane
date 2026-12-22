@@ -340,9 +340,9 @@ mod tests {
     #[test]
     fn default_state_path_uses_macos_application_support() {
         assert_eq!(
-            default_state_path(Some(Path::new("/Users/sim"))),
+            default_state_path(Some(Path::new("/Users/demo"))),
             Some(PathBuf::from(
-                "/Users/sim/Library/Application Support/zeropane/state.conf"
+                "/Users/demo/Library/Application Support/zeropane/state.conf"
             ))
         );
         assert_eq!(default_state_path(None), None);
@@ -356,14 +356,14 @@ mod tests {
             show_hidden: false,
             preview_wrap: false,
             terminal_app: TerminalPreference::Known(KnownTerminal::Ghostty),
-            left_dir: Some(PathBuf::from("/Users/sim/ドキュメント/Work Space")),
-            right_dir: Some(PathBuf::from("/Users/sim/dir\\with\\slash\nline")),
+            left_dir: Some(PathBuf::from("/Users/demo/ドキュメント/Work Space")),
+            right_dir: Some(PathBuf::from("/Users/demo/dir\\with\\slash\nline")),
             left_sort: SortSpec::new(SortColumn::Modified, SortDirection::Descending),
             right_sort: SortSpec::new(SortColumn::Size, SortDirection::Ascending),
             window_size: Some((1440, 900)),
             bookmarks: vec![
-                PathBuf::from("/Users/sim/Projects/zeropane"),
-                PathBuf::from("/Users/sim/日本語 フォルダ"),
+                PathBuf::from("/Users/demo/Projects/zeropane"),
+                PathBuf::from("/Users/demo/日本語 フォルダ"),
             ],
         };
 
@@ -374,7 +374,7 @@ mod tests {
         // Custom `.app` paths with spaces and Unicode also round-trip cleanly.
         let custom = PersistedState {
             terminal_app: TerminalPreference::Custom(PathBuf::from(
-                "/Users/sim/アプリ/My Terminal.app",
+                "/Users/demo/アプリ/My Terminal.app",
             )),
             ..original
         };
@@ -394,17 +394,17 @@ show_hidden=false
 preview_wrap=invalid_bool
 terminal_app=not-a-valid-terminal
 window_size=100x99999
-left_dir=/Users/sim/Projects
+left_dir=/Users/demo/Projects
 right_dir=
 left_sort=bad:sort
 right_sort=size:desc
-bookmark=/Users/sim/A
-bookmark=/Users/sim/A
-bookmark=/Users/sim/B
+bookmark=/Users/demo/A
+bookmark=/Users/demo/A
+bookmark=/Users/demo/B
 ",
         );
         for i in 0..80 {
-            let _ = writeln!(raw, "bookmark=/Users/sim/extra-{i}");
+            let _ = writeln!(raw, "bookmark=/Users/demo/extra-{i}");
         }
 
         let parsed = parse_state(&raw);
@@ -412,7 +412,7 @@ bookmark=/Users/sim/B
         assert!(parsed.preview_wrap);
         assert_eq!(parsed.terminal_app, TerminalPreference::default());
         assert_eq!(parsed.window_size, Some((640, 2560)));
-        assert_eq!(parsed.left_dir, Some(PathBuf::from("/Users/sim/Projects")));
+        assert_eq!(parsed.left_dir, Some(PathBuf::from("/Users/demo/Projects")));
         assert_eq!(parsed.right_dir, None);
         assert_eq!(parsed.left_sort, SortSpec::default());
         assert_eq!(
@@ -420,8 +420,8 @@ bookmark=/Users/sim/B
             SortSpec::new(SortColumn::Size, SortDirection::Descending)
         );
         assert_eq!(parsed.bookmarks.len(), MAX_BOOKMARKS);
-        assert_eq!(parsed.bookmarks[0], PathBuf::from("/Users/sim/A"));
-        assert_eq!(parsed.bookmarks[1], PathBuf::from("/Users/sim/B"));
+        assert_eq!(parsed.bookmarks[0], PathBuf::from("/Users/demo/A"));
+        assert_eq!(parsed.bookmarks[1], PathBuf::from("/Users/demo/B"));
     }
 
     #[test]
@@ -443,7 +443,7 @@ bookmark=/Users/sim/B
             left_sort: SortSpec::new(SortColumn::Name, SortDirection::Descending),
             right_sort: SortSpec::new(SortColumn::Modified, SortDirection::Descending),
             window_size: Some((1360, 820)),
-            bookmarks: vec![PathBuf::from("/Users/sim/Projects")],
+            bookmarks: vec![PathBuf::from("/Users/demo/Projects")],
         };
         save_to_path(&path, &first).expect("save first state");
         assert_eq!(load_from_path(&path), first);

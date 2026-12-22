@@ -506,8 +506,11 @@ fn build_trash_context() -> trash::TrashContext {
 
 fn perform_fresh_transfer(kind: TransferKind, src: &Path, dst: &Path) -> OpOutcome {
     let result = match kind {
-        TransferKind::Copy => copy_entry_recursive(src, dst).inspect_err(|_| {
-            let _ = remove_entry(dst);
+        TransferKind::Copy => copy_entry_recursive(src, dst).inspect_err(|err| {
+            // Never remove a pre-existing destination if a concurrent writer created `dst` first.
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                let _ = remove_entry(dst);
+            }
         }),
         TransferKind::Move => move_entry(src, dst),
     };
@@ -602,8 +605,10 @@ fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-            copy_entry_recursive(src, dst).inspect_err(|_| {
-                let _ = remove_entry(dst);
+            copy_entry_recursive(src, dst).inspect_err(|copy_err| {
+                if copy_err.kind() != io::ErrorKind::AlreadyExists {
+                    let _ = remove_entry(dst);
+                }
             })?;
             remove_entry(src)
         }
@@ -1380,6 +1385,30 @@ mod tests {
             fs::read(&dst).expect("existing dst preserved"),
             b"existing",
             "fallback fs::copy must NOT overwrite destination after a hard clone error"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn perform_fresh_transfer_preserves_existing_destination_on_already_exists() {
+        let root = temp_dir("fresh-already-exists");
+        let src_dir = root.join("src-folder");
+        let dst_dir = root.join("dst-folder");
+        fs::create_dir_all(&src_dir).expect("create src dir");
+        fs::create_dir_all(&dst_dir).expect("create existing dst dir");
+        fs::write(src_dir.join("new.txt"), b"incoming").expect("write src child");
+        fs::write(dst_dir.join("keep.txt"), b"important").expect("write existing dst child");
+
+        let outcome = perform_fresh_transfer(TransferKind::Copy, &src_dir, &dst_dir);
+        assert!(
+            matches!(outcome, OpOutcome::Error(_)),
+            "fresh transfer into pre-existing destination must fail with error"
+        );
+        assert_eq!(
+            fs::read(dst_dir.join("keep.txt")).expect("existing dst preserved"),
+            b"important",
+            "cleanup on AlreadyExists must never delete pre-existing destination"
         );
 
         let _ = fs::remove_dir_all(&root);

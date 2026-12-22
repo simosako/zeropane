@@ -43,11 +43,11 @@ use crate::terminal::{KnownTerminal, TerminalOption, TerminalPreference};
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1200.0, 760.0);
 
 fn demo_left_pane() -> PaneState {
-    let base = PathBuf::from("/Users/sim/Projects/zeropane");
+    let base = PathBuf::from("/Users/demo/Projects/zeropane");
     PaneState::with_entries(
         base.clone(),
         vec![
-            DirEntry::parent_row(PathBuf::from("/Users/sim/Projects")),
+            DirEntry::parent_row(PathBuf::from("/Users/demo/Projects")),
             DirEntry::from_parts(
                 "assets".to_owned(),
                 base.join("assets"),
@@ -124,11 +124,11 @@ fn demo_left_pane() -> PaneState {
 }
 
 fn demo_right_pane() -> PaneState {
-    let base = PathBuf::from("/Users/sim/Applications");
+    let base = PathBuf::from("/Users/demo/Applications");
     PaneState::with_entries(
         base.clone(),
         vec![
-            DirEntry::parent_row(PathBuf::from("/Users/sim")),
+            DirEntry::parent_row(PathBuf::from("/Users/demo")),
             DirEntry::from_parts(
                 "Utilities".to_owned(),
                 base.join("Utilities"),
@@ -170,7 +170,7 @@ fn demo_right_pane() -> PaneState {
 }
 
 fn apply_demo_scene(state: &mut AppState, active: PaneSide) {
-    state.home_dir = Some(PathBuf::from("/Users/sim"));
+    state.home_dir = Some(PathBuf::from("/Users/demo"));
     state.left = demo_left_pane();
     state.right = demo_right_pane();
     state.active = active;
@@ -203,11 +203,11 @@ fn scene_error(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Right);
     let generation = state
         .right
-        .begin_navigation(PathBuf::from("/Users/sim/Library/Protected"), None);
+        .begin_navigation(PathBuf::from("/Users/demo/Library/Protected"), None);
     state.apply_load_result(
         PaneSide::Right,
         generation,
-        Err("Permission denied: /Users/sim/Library/Protected".to_owned()),
+        Err("Permission denied: /Users/demo/Library/Protected".to_owned()),
     );
 }
 
@@ -218,21 +218,7 @@ fn scene_preview_code(state: &mut AppState) {
         "use std::path::PathBuf;\n",
         "\n",
         "/// Launches the lightweight dual-pane macOS file manager.\n",
-        "fn menu_item_with_shortcut(
-    title: &str,
-    id: &str,
-    menu: &str,
-    accelerator: &str,
-    action: fn(&mut AppState, &mut rune::Tx),
-) -> MenuItem<AppState> {
-    let mut item = MenuItem::new(title, action).id(id).menu(menu);
-    if let Ok(shortcut) = accelerator.parse::<Shortcut>() {
-        item = item.key_equivalent(shortcut).keys_first();
-    }
-    item
-}
-
-fn main() {\n",
+        "fn main() {\n",
         "    rune::prewarm_gpu();\n",
         "    let start_dir = PathBuf::from(\"/Users/demo/Projects/zeropane\");\n",
         "    let spec = AppSpec::new(\"zeropane\", (1200.0, 760.0), init, view);\n",
@@ -264,7 +250,7 @@ fn scene_preview_image(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     let entry = DirEntry::from_parts(
         "wallpaper-dark.png".to_owned(),
-        PathBuf::from("/Users/sim/Projects/zeropane/design/wallpaper-dark.png"),
+        PathBuf::from("/Users/demo/Projects/zeropane/design/wallpaper-dark.png"),
         EntryKind::File,
         Some(184_200),
         "5m ago".to_owned(),
@@ -313,7 +299,7 @@ fn scene_preview_pdf(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     let entry = DirEntry::from_parts(
         "zeropane-architecture.pdf".to_owned(),
-        PathBuf::from("/Users/sim/Projects/zeropane/docs/zeropane-architecture.pdf"),
+        PathBuf::from("/Users/demo/Projects/zeropane/docs/zeropane-architecture.pdf"),
         EntryKind::File,
         Some(428_400),
         "4m ago".to_owned(),
@@ -379,7 +365,7 @@ fn scene_preview_video(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     let entry = DirEntry::from_parts(
         "zeropane-demo.mp4".to_owned(),
-        PathBuf::from("/Users/sim/Projects/zeropane/design/zeropane-demo.mp4"),
+        PathBuf::from("/Users/demo/Projects/zeropane/design/zeropane-demo.mp4"),
         EntryKind::File,
         Some(4_280_000),
         "2m ago".to_owned(),
@@ -445,7 +431,7 @@ fn scene_preview_audio(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     let entry = DirEntry::from_parts(
         "release-jingle.wav".to_owned(),
-        PathBuf::from("/Users/sim/Projects/zeropane/design/release-jingle.wav"),
+        PathBuf::from("/Users/demo/Projects/zeropane/design/release-jingle.wav"),
         EntryKind::File,
         Some(32_044),
         "3m ago".to_owned(),
@@ -483,7 +469,7 @@ fn scene_preview_markdown(state: &mut AppState) {
     let entry = state.left.selected_entry().cloned().unwrap_or_else(|| {
         DirEntry::from_parts(
             "README.md".to_owned(),
-            PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
+            PathBuf::from("/Users/demo/Projects/zeropane/README.md"),
             EntryKind::File,
             Some(1_800),
             "2m ago".to_owned(),
@@ -552,7 +538,7 @@ fn scene_preview_mermaid(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     let entry = DirEntry::from_parts(
         "architecture.mmd".to_owned(),
-        PathBuf::from("/Users/sim/Projects/zeropane/docs/architecture.mmd"),
+        PathBuf::from("/Users/demo/Projects/zeropane/docs/architecture.mmd"),
         EntryKind::File,
         Some(256),
         "2m ago".to_owned(),
@@ -582,7 +568,7 @@ fn scene_preview_diff(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     let entry = DirEntry::from_parts(
         "quick-look-improvements.diff".to_owned(),
-        PathBuf::from("/Users/sim/Projects/zeropane/quick-look-improvements.diff"),
+        PathBuf::from("/Users/demo/Projects/zeropane/quick-look-improvements.diff"),
         EntryKind::File,
         Some(640),
         "1m ago".to_owned(),
@@ -630,13 +616,13 @@ fn scene_preview_ansi_log(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     let entry = DirEntry::from_parts(
         "cargo-test.log".to_owned(),
-        PathBuf::from("/Users/sim/Projects/zeropane/cargo-test.log"),
+        PathBuf::from("/Users/demo/Projects/zeropane/cargo-test.log"),
         EntryKind::File,
         Some(512),
         "just now".to_owned(),
     );
     let sample_log = concat!(
-        "\x1b[1;36m   Compiling\x1b[0m zeropane v0.2.4 (/Users/sim/Projects/zeropane)\n",
+        "\x1b[1;36m   Compiling\x1b[0m zeropane v0.2.4 (/Users/demo/Projects/zeropane)\n",
         "\x1b[1;32m    Finished\x1b[0m `test` profile [unoptimized + debuginfo] in 1.12s\n",
         "\x1b[1m     Running\x1b[0m unittests src/main.rs\n",
         "\n",
@@ -664,7 +650,7 @@ fn scene_preview_archive(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     let entry = DirEntry::from_parts(
         "zeropane-v0.2.4-macos.zip".to_owned(),
-        PathBuf::from("/Users/sim/Projects/zeropane/zeropane-v0.2.4-macos.zip"),
+        PathBuf::from("/Users/demo/Projects/zeropane/zeropane-v0.2.4-macos.zip"),
         EntryKind::File,
         Some(4_120_000),
         "3m ago".to_owned(),
@@ -771,8 +757,8 @@ fn scene_conflict_banner(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
-        dst_dir: PathBuf::from("/Users/sim/Applications"),
+        src: PathBuf::from("/Users/demo/Projects/zeropane/README.md"),
+        dst_dir: PathBuf::from("/Users/demo/Applications"),
         target_name: "README.md".to_owned(),
         allow_overwrite: true,
     }));
@@ -783,8 +769,8 @@ fn scene_conflict_same_dir(state: &mut AppState) {
     state.right = demo_left_pane();
     state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
-        dst_dir: PathBuf::from("/Users/sim/Projects/zeropane"),
+        src: PathBuf::from("/Users/demo/Projects/zeropane/main.rs"),
+        dst_dir: PathBuf::from("/Users/demo/Projects/zeropane"),
         target_name: "main.rs".to_owned(),
         allow_overwrite: false,
     }));
@@ -860,8 +846,8 @@ fn scene_conflict_batch(state: &mut AppState) {
     state.pending_conflict = Some(ConflictPrompt {
         info: ConflictInfo {
             kind: TransferKind::Copy,
-            src: PathBuf::from("/Users/sim/Projects/zeropane/README.md"),
-            dst_dir: PathBuf::from("/Users/sim/Applications"),
+            src: PathBuf::from("/Users/demo/Projects/zeropane/README.md"),
+            dst_dir: PathBuf::from("/Users/demo/Applications"),
             target_name: "README.md".to_owned(),
             allow_overwrite: true,
         },
@@ -869,15 +855,15 @@ fn scene_conflict_batch(state: &mut AppState) {
             QueuedTransfer {
                 kind: TransferKind::Copy,
                 item: TransferItem {
-                    src: PathBuf::from("/Users/sim/Projects/zeropane/Cargo.toml"),
-                    dst_dir: PathBuf::from("/Users/sim/Applications"),
+                    src: PathBuf::from("/Users/demo/Projects/zeropane/Cargo.toml"),
+                    dst_dir: PathBuf::from("/Users/demo/Applications"),
                 },
             },
             QueuedTransfer {
                 kind: TransferKind::Copy,
                 item: TransferItem {
-                    src: PathBuf::from("/Users/sim/Projects/zeropane/main.rs"),
-                    dst_dir: PathBuf::from("/Users/sim/Applications"),
+                    src: PathBuf::from("/Users/demo/Projects/zeropane/main.rs"),
+                    dst_dir: PathBuf::from("/Users/demo/Applications"),
                 },
             },
         ]),
@@ -890,7 +876,7 @@ fn scene_quick_filter(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     state
         .left
-        .record_history(std::path::Path::new("/Users/sim/Projects/zeropane/src"));
+        .record_history(std::path::Path::new("/Users/demo/Projects/zeropane/src"));
     state.left.filter_open = true;
     state.left_filter_edit = TextEdit::new("rs".to_owned());
     let _ = state
@@ -901,26 +887,26 @@ fn scene_quick_filter(state: &mut AppState) {
 fn scene_bookmarks_popover(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     state.bookmarks = vec![
-        PathBuf::from("/Users/sim/Projects/zeropane"),
-        PathBuf::from("/Users/sim/Documents/Notes"),
-        PathBuf::from("/Users/sim/Downloads/Releases"),
+        PathBuf::from("/Users/demo/Projects/zeropane"),
+        PathBuf::from("/Users/demo/Documents/Notes"),
+        PathBuf::from("/Users/demo/Downloads/Releases"),
     ];
     state.open_bookmarks_popover_with_items(vec![
         QuickAccessItem {
             kind: QuickAccessKind::Home,
-            path: PathBuf::from("/Users/sim"),
+            path: PathBuf::from("/Users/demo"),
         },
         QuickAccessItem {
             kind: QuickAccessKind::Desktop,
-            path: PathBuf::from("/Users/sim/Desktop"),
+            path: PathBuf::from("/Users/demo/Desktop"),
         },
         QuickAccessItem {
             kind: QuickAccessKind::Documents,
-            path: PathBuf::from("/Users/sim/Documents"),
+            path: PathBuf::from("/Users/demo/Documents"),
         },
         QuickAccessItem {
             kind: QuickAccessKind::Downloads,
-            path: PathBuf::from("/Users/sim/Downloads"),
+            path: PathBuf::from("/Users/demo/Downloads"),
         },
         QuickAccessItem {
             kind: QuickAccessKind::Applications,

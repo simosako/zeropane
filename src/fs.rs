@@ -608,10 +608,10 @@ mod tests {
 
     #[test]
     fn abbreviate_home_replaces_prefix_with_tilde() {
-        let home = Path::new("/Users/sim");
-        assert_eq!(abbreviate_home(Path::new("/Users/sim"), Some(home)), "~");
+        let home = Path::new("/Users/demo");
+        assert_eq!(abbreviate_home(Path::new("/Users/demo"), Some(home)), "~");
         assert_eq!(
-            abbreviate_home(Path::new("/Users/sim/Projects/zeropane"), Some(home)),
+            abbreviate_home(Path::new("/Users/demo/Projects/zeropane"), Some(home)),
             "~/Projects/zeropane"
         );
         assert_eq!(
@@ -619,8 +619,8 @@ mod tests {
             "/Applications"
         );
         assert_eq!(
-            abbreviate_home(Path::new("/Users/sim/Documents"), None),
-            "/Users/sim/Documents"
+            abbreviate_home(Path::new("/Users/demo/Documents"), None),
+            "/Users/demo/Documents"
         );
     }
 

@@ -5,6 +5,7 @@
 //! immediate-child filtering plus 150 ms burst coalescing.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,15 @@ impl WatchedDir {
                 .canonical
                 .as_deref()
                 .is_some_and(|canon| candidate == canon)
+    }
+
+    fn same_dir(&self, other: &Self) -> bool {
+        self.matches_exact(&other.raw)
+            || other.matches_exact(&self.raw)
+            || matches!(
+                (self.canonical.as_deref(), other.canonical.as_deref()),
+                (Some(a), Some(b)) if a == b
+            )
     }
 
     fn is_direct_or_self_change(&self, event_path: &Path) -> bool {
@@ -83,7 +93,8 @@ impl DirWatcher {
         let targets = Arc::new(Mutex::new(WatchedTargets::default()));
         let (tx, rx) = mpsc::channel::<WatchCommand>();
 
-        let coalescer = spawn_coalescer(rx, coalesce_window, Arc::new(on_dirty));
+        let coalescer =
+            spawn_coalescer(rx, coalesce_window, Arc::new(on_dirty)).map_err(notify::Error::io)?;
 
         let cb_targets = Arc::clone(&targets);
         let cb_tx = tx.clone();
@@ -126,10 +137,11 @@ impl DirWatcher {
         let right_target = WatchedDir::new(right_dir);
 
         let mut desired: Vec<PathBuf> = Vec::with_capacity(2);
-        if left_dir.is_dir() {
+        let left_exists = left_dir.is_dir();
+        if left_exists {
             desired.push(left_dir.to_path_buf());
         }
-        if right_dir.is_dir() && !desired.iter().any(|p| right_target.matches_exact(p)) {
+        if right_dir.is_dir() && !(left_exists && left_target.same_dir(&right_target)) {
             desired.push(right_dir.to_path_buf());
         }
 
@@ -189,7 +201,7 @@ fn spawn_coalescer(
     rx: mpsc::Receiver<WatchCommand>,
     window: Duration,
     on_dirty: Arc<dyn Fn(bool, bool) + Send + Sync>,
-) -> JoinHandle<()> {
+) -> io::Result<JoinHandle<()>> {
     let builder = thread::Builder::new().name("zeropane-fsevents".to_owned());
     let worker = move || {
         // Block completely when idle (0% CPU, zero periodic timers).
@@ -224,9 +236,7 @@ fn spawn_coalescer(
         }
     };
 
-    builder
-        .spawn(worker)
-        .unwrap_or_else(|_| thread::spawn(|| {}))
+    builder.spawn(worker)
 }
 
 fn classify_event(event: &Event, targets: &WatchedTargets) -> (bool, bool) {
@@ -341,7 +351,8 @@ mod tests {
                 calls_clone.fetch_add(1, Ordering::SeqCst);
                 let _ = done_tx.send((left, right));
             }),
-        );
+        )
+        .expect("spawn coalescer");
 
         // Fire 20 rapid events across Left and Right within a few milliseconds.
         for i in 0..20 {
@@ -401,6 +412,27 @@ mod tests {
         );
 
         // Clean shutdown must not hang.
+        watcher.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_panes_deduplicates_symlinked_aliases_of_the_same_directory() {
+        let root = temp_watch_dir("symlink-dedup");
+        let real_dir = root.join("real");
+        let alias_dir = root.join("alias");
+        fs::create_dir_all(&real_dir).expect("create real dir");
+        std::os::unix::fs::symlink(&real_dir, &alias_dir).expect("create symlink alias");
+
+        let mut watcher = DirWatcher::with_coalesce_window(Duration::from_millis(50), |_, _| {})
+            .expect("create watcher");
+        watcher.set_panes(&alias_dir, &real_dir);
+        assert_eq!(
+            watcher.watched_paths.len(),
+            1,
+            "symlink alias and canonical directory must be deduplicated to one watch path"
+        );
+
         watcher.stop();
         let _ = fs::remove_dir_all(&root);
     }

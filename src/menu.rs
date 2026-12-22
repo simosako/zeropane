@@ -281,19 +281,19 @@ mod tests {
         vec![
             QuickAccessItem {
                 kind: QuickAccessKind::Home,
-                path: PathBuf::from("/Users/sim"),
+                path: PathBuf::from("/Users/demo"),
             },
             QuickAccessItem {
                 kind: QuickAccessKind::Desktop,
-                path: PathBuf::from("/Users/sim/Desktop"),
+                path: PathBuf::from("/Users/demo/Desktop"),
             },
             QuickAccessItem {
                 kind: QuickAccessKind::Documents,
-                path: PathBuf::from("/Users/sim/Documents"),
+                path: PathBuf::from("/Users/demo/Documents"),
             },
             QuickAccessItem {
                 kind: QuickAccessKind::Downloads,
-                path: PathBuf::from("/Users/sim/Downloads"),
+                path: PathBuf::from("/Users/demo/Downloads"),
             },
             QuickAccessItem {
                 kind: QuickAccessKind::Applications,
@@ -312,7 +312,7 @@ mod tests {
 
         let default_term = TerminalPreference::default();
         let items = build_native_menu_items_with_quick_access(
-            Some(Path::new("/Users/sim")),
+            Some(Path::new("/Users/demo")),
             &sample_quick_access(),
             &[],
             &default_term,
@@ -367,7 +367,7 @@ mod tests {
         // Dynamic terminal title updates cleanly when configured to another app.
         let ghostty = TerminalPreference::Known(KnownTerminal::Ghostty);
         let ghostty_items = build_native_menu_items_with_quick_access(
-            Some(Path::new("/Users/sim")),
+            Some(Path::new("/Users/demo")),
             &sample_quick_access(),
             &[],
             &ghostty,
@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn dock_menu_omits_separator_when_user_bookmarks_are_empty() {
         let items = build_native_menu_items_with_quick_access(
-            Some(Path::new("/Users/sim")),
+            Some(Path::new("/Users/demo")),
             &sample_quick_access(),
             &[],
             &TerminalPreference::default(),
@@ -417,13 +417,13 @@ mod tests {
     #[test]
     fn dock_menu_includes_separator_unique_ids_and_disambiguates_duplicate_titles() {
         let bookmarks = vec![
-            PathBuf::from("/Users/sim/Projects/zeropane"),
-            PathBuf::from("/Users/sim/Work/docs"),
-            PathBuf::from("/Users/sim/Personal/docs"),
-            PathBuf::from("/Users/sim/Archive/Desktop"),
+            PathBuf::from("/Users/demo/Projects/zeropane"),
+            PathBuf::from("/Users/demo/Work/docs"),
+            PathBuf::from("/Users/demo/Personal/docs"),
+            PathBuf::from("/Users/demo/Archive/Desktop"),
         ];
         let items = build_native_menu_items_with_quick_access(
-            Some(Path::new("/Users/sim")),
+            Some(Path::new("/Users/demo")),
             &sample_quick_access(),
             &bookmarks,
             &TerminalPreference::default(),
