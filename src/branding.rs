@@ -9,10 +9,10 @@ pub const APP_NAME: &str = env!("CARGO_PKG_NAME");
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Human-readable copyright line shown in the macOS About panel.
-pub const APP_COPYRIGHT: &str = "© 2026 Akira Shimosako";
+const APP_COPYRIGHT: &str = "© 2026 Akira Shimosako";
 
 /// Concise credits text shown in the macOS About panel.
-pub const APP_CREDITS: &str =
+const APP_CREDITS: &str =
     "Lightweight native macOS dual-pane file manager.\nLicensed under MIT OR Apache-2.0.";
 
 /// Compact 256×256 PNG icon embedded for runtime Dock, App Switcher, and About panel display.
@@ -25,7 +25,7 @@ pub fn install_app_icon() -> Result<(), String> {
 
 /// Builds the native macOS standard About panel specification populated from Cargo metadata.
 #[must_use]
-pub fn about_panel() -> AboutPanel {
+fn about_panel() -> AboutPanel {
     AboutPanel::new()
         .name(APP_NAME)
         .version(APP_VERSION)

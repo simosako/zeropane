@@ -17,10 +17,10 @@ use crate::terminal::TerminalPreference;
 pub const MAX_BOOKMARKS: usize = 64;
 
 /// Minimum clamped logical window size restored from persisted state.
-pub const MIN_WINDOW_SIZE: (u32, u32) = (640, 420);
+const MIN_WINDOW_SIZE: (u32, u32) = (640, 420);
 
 /// Maximum clamped logical window size restored from persisted state.
-pub const MAX_WINDOW_SIZE: (u32, u32) = (4096, 2560);
+const MAX_WINDOW_SIZE: (u32, u32) = (4096, 2560);
 
 const FORMAT_VERSION: u32 = 1;
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -121,7 +121,7 @@ pub fn save_to_path(path: &Path, state: &PersistedState) -> io::Result<()> {
 
 /// Serializes `state` into zeropane's human-readable line-oriented `version=1` format.
 #[must_use]
-pub fn serialize_state(state: &PersistedState) -> String {
+fn serialize_state(state: &PersistedState) -> String {
     let mut out = String::with_capacity(256);
     out.push_str("# zeropane state v1\n");
     let _ = writeln!(out, "version={FORMAT_VERSION}");
@@ -165,7 +165,7 @@ pub fn serialize_state(state: &PersistedState) -> String {
 
 /// Parses `contents` into a `PersistedState`, skipping unknown keys and malformed lines safely.
 #[must_use]
-pub fn parse_state(contents: &str) -> PersistedState {
+fn parse_state(contents: &str) -> PersistedState {
     let mut state = PersistedState::default();
 
     for raw_line in contents.lines() {
@@ -184,16 +184,16 @@ pub fn parse_state(contents: &str) -> PersistedState {
                 // Keep parsing forward-compatibly even if future versions add extra keys.
                 let _ = value.parse::<u32>();
             }
-            "show_hidden" => match value {
-                "true" => state.show_hidden = true,
-                "false" => state.show_hidden = false,
-                _ => {}
-            },
-            "preview_wrap" => match value {
-                "true" => state.preview_wrap = true,
-                "false" => state.preview_wrap = false,
-                _ => {}
-            },
+            "show_hidden" => {
+                if let Ok(parsed) = value.parse::<bool>() {
+                    state.show_hidden = parsed;
+                }
+            }
+            "preview_wrap" => {
+                if let Ok(parsed) = value.parse::<bool>() {
+                    state.preview_wrap = parsed;
+                }
+            }
             "terminal_app" => {
                 if let Some(unescaped) = unescape_value(value)
                     && let Some(pref) = TerminalPreference::from_config_value(&unescaped)

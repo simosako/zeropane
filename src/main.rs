@@ -248,6 +248,41 @@ fn scene_preview_code(state: &mut AppState) {
     }
 }
 
+fn make_scene_image(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> rune::Image {
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            let [r, g, b] = pixel(x, y);
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let image = cache.rgba(width, height, rgba);
+    let _ = image.wait();
+    image
+}
+
+fn demo_file_meta(
+    kind_label: &str,
+    size_label: &str,
+    modified_label: &str,
+    display_path: &str,
+) -> MetadataPreview {
+    MetadataPreview {
+        kind_label: kind_label.to_owned(),
+        size_label: size_label.to_owned(),
+        modified_label: modified_label.to_owned(),
+        permissions_label: "rw-r--r-- (0644)".to_owned(),
+        item_count_label: None,
+        display_path: display_path.to_owned(),
+        note: None,
+    }
+}
+
 fn scene_preview_image(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     let entry = DirEntry::from_parts(
@@ -257,33 +292,22 @@ fn scene_preview_image(state: &mut AppState) {
         Some(184_200),
         "5m ago".to_owned(),
     );
-    let width = 320u32;
-    let height = 200u32;
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
-    for y in 0..height {
-        for x in 0..width {
-            let idx = ((y * width + x) * 4) as usize;
-            let fx = x as f32 / width as f32;
-            let fy = y as f32 / height as f32;
-            rgba[idx] = (28.0 + 90.0 * fx) as u8;
-            rgba[idx + 1] = (46.0 + 115.0 * (1.0 - fy)) as u8;
-            rgba[idx + 2] = (92.0 + 130.0 * (fx * 0.5 + fy * 0.5)) as u8;
-            rgba[idx + 3] = 255;
-        }
-    }
-    let cache = ImageCache::new(Arc::new(|| {}));
-    let image = cache.rgba(width, height, rgba);
-    let _ = image.wait();
-
-    let fallback_meta = MetadataPreview {
-        kind_label: "PNG image".to_owned(),
-        size_label: "184.2 KB (184200 bytes)".to_owned(),
-        modified_label: "5m ago".to_owned(),
-        permissions_label: "rw-r--r-- (0644)".to_owned(),
-        item_count_label: None,
-        display_path: "~/Projects/zeropane/design/wallpaper-dark.png".to_owned(),
-        note: None,
-    };
+    let (width, height) = (320u32, 200u32);
+    let image = make_scene_image(width, height, |x, y| {
+        let fx = x as f32 / width as f32;
+        let fy = y as f32 / height as f32;
+        [
+            (28.0 + 90.0 * fx) as u8,
+            (46.0 + 115.0 * (1.0 - fy)) as u8,
+            (92.0 + 130.0 * (fx * 0.5 + fy * 0.5)) as u8,
+        ]
+    });
+    let fallback_meta = demo_file_meta(
+        "PNG image",
+        "184.2 KB (184200 bytes)",
+        "5m ago",
+        "~/Projects/zeropane/design/wallpaper-dark.png",
+    );
 
     state.preview = Some(PreviewState::ready(
         PaneSide::Right,
@@ -308,45 +332,29 @@ fn scene_preview_pdf(state: &mut AppState) {
     );
 
     // Build a deterministic portrait white PDF page mockup with header accent and body line bars.
-    let width = 340u32;
-    let height = 440u32;
-    let mut rgba = vec![252u8; (width * height * 4) as usize];
-    for y in 0..height {
-        for x in 0..width {
-            let idx = ((y * width + x) * 4) as usize;
-            let (r, g, b) = if (36..58).contains(&y) && (32..220).contains(&x) {
-                (38, 66, 118) // Title block
-            } else if (68..72).contains(&y) && (32..308).contains(&x) {
-                (205, 214, 228) // Section rule
-            } else if (96..360).contains(&y)
-                && (y - 96) % 22 < 8
-                && (32..if (y / 22) % 3 == 0 { 248 } else { 300 }).contains(&x)
-            {
-                (72, 82, 98) // Simulated text lines
-            } else if (396..404).contains(&y) && (144..196).contains(&x) {
-                (148, 158, 174) // Footer page mark
-            } else {
-                (252, 252, 254) // Paper background
-            };
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = 255;
+    let (width, height) = (340u32, 440u32);
+    let image = make_scene_image(width, height, |x, y| {
+        if (36..58).contains(&y) && (32..220).contains(&x) {
+            [38, 66, 118]
+        } else if (68..72).contains(&y) && (32..308).contains(&x) {
+            [205, 214, 228]
+        } else if (96..360).contains(&y)
+            && (y - 96) % 22 < 8
+            && (32..if (y / 22) % 3 == 0 { 248 } else { 300 }).contains(&x)
+        {
+            [72, 82, 98]
+        } else if (396..404).contains(&y) && (144..196).contains(&x) {
+            [148, 158, 174]
+        } else {
+            [252, 252, 254]
         }
-    }
-    let cache = ImageCache::new(Arc::new(|| {}));
-    let image = cache.rgba(width, height, rgba);
-    let _ = image.wait();
-
-    let fallback_meta = MetadataPreview {
-        kind_label: "PDF document".to_owned(),
-        size_label: "428.4 KB (428400 bytes)".to_owned(),
-        modified_label: "4m ago".to_owned(),
-        permissions_label: "rw-r--r-- (0644)".to_owned(),
-        item_count_label: None,
-        display_path: "~/Projects/zeropane/docs/zeropane-architecture.pdf".to_owned(),
-        note: None,
-    };
+    });
+    let fallback_meta = demo_file_meta(
+        "PDF document",
+        "428.4 KB (428400 bytes)",
+        "4m ago",
+        "~/Projects/zeropane/docs/zeropane-architecture.pdf",
+    );
 
     state.preview = Some(PreviewState::ready(
         PaneSide::Right,
@@ -374,44 +382,28 @@ fn scene_preview_video(state: &mut AppState) {
     );
 
     // Deterministic 16:9 synthetic poster frame (zero committed binary fixtures).
-    let width = 384u32;
-    let height = 216u32;
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
-    for y in 0..height {
-        for x in 0..width {
-            let idx = ((y * width + x) * 4) as usize;
-            let fx = x as f32 / width as f32;
-            let fy = y as f32 / height as f32;
-            let bar = ((24..38).contains(&y) && (24..180).contains(&x))
-                || ((178..188).contains(&y) && (24..360).contains(&x));
-            let (r, g, b) = if bar {
-                (72, 136, 232)
-            } else {
-                (
-                    (20.0 + 42.0 * fx) as u8,
-                    (28.0 + 54.0 * (1.0 - fy)) as u8,
-                    (46.0 + 78.0 * (0.4 * fx + 0.6 * (1.0 - fy))) as u8,
-                )
-            };
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = 255;
+    let (width, height) = (384u32, 216u32);
+    let poster = make_scene_image(width, height, |x, y| {
+        let fx = x as f32 / width as f32;
+        let fy = y as f32 / height as f32;
+        let bar = ((24..38).contains(&y) && (24..180).contains(&x))
+            || ((178..188).contains(&y) && (24..360).contains(&x));
+        if bar {
+            [72, 136, 232]
+        } else {
+            [
+                (20.0 + 42.0 * fx) as u8,
+                (28.0 + 54.0 * (1.0 - fy)) as u8,
+                (46.0 + 78.0 * (0.4 * fx + 0.6 * (1.0 - fy))) as u8,
+            ]
         }
-    }
-    let cache = ImageCache::new(Arc::new(|| {}));
-    let poster = cache.rgba(width, height, rgba);
-    let _ = poster.wait();
-
-    let fallback_meta = MetadataPreview {
-        kind_label: "MP4 video".to_owned(),
-        size_label: "4.3 MB (4280000 bytes)".to_owned(),
-        modified_label: "2m ago".to_owned(),
-        permissions_label: "rw-r--r-- (0644)".to_owned(),
-        item_count_label: None,
-        display_path: "~/Projects/zeropane/design/zeropane-demo.mp4".to_owned(),
-        note: None,
-    };
+    });
+    let fallback_meta = demo_file_meta(
+        "MP4 video",
+        "4.3 MB (4280000 bytes)",
+        "2m ago",
+        "~/Projects/zeropane/design/zeropane-demo.mp4",
+    );
 
     state.preview = Some(PreviewState::ready(
         PaneSide::Right,
@@ -440,15 +432,12 @@ fn scene_preview_audio(state: &mut AppState) {
     );
     let wav = Arc::<[u8]>::from(preview::synth_pcm_wav_bytes(8_000, 16_000));
     let player = Player::audio_stream(MediaStream::from_bytes(wav, "audio/wav", "wav"));
-    let fallback_meta = MetadataPreview {
-        kind_label: "WAV audio".to_owned(),
-        size_label: "32.0 KB (32044 bytes)".to_owned(),
-        modified_label: "3m ago".to_owned(),
-        permissions_label: "rw-r--r-- (0644)".to_owned(),
-        item_count_label: None,
-        display_path: "~/Projects/zeropane/design/release-jingle.wav".to_owned(),
-        note: None,
-    };
+    let fallback_meta = demo_file_meta(
+        "WAV audio",
+        "32.0 KB (32044 bytes)",
+        "3m ago",
+        "~/Projects/zeropane/design/release-jingle.wav",
+    );
     state.preview = Some(PreviewState::ready(
         PaneSide::Right,
         &entry,
@@ -479,23 +468,16 @@ fn scene_preview_markdown(state: &mut AppState) {
     });
 
     // Build a deterministic 240x72 gradient banner image to showcase embedded local image rendering.
-    let width = 240u32;
-    let height = 72u32;
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
-    for y in 0..height {
-        for x in 0..width {
-            let idx = ((y * width + x) * 4) as usize;
-            let fx = x as f32 / width as f32;
-            let fy = y as f32 / height as f32;
-            rgba[idx] = (24.0 + 52.0 * fx) as u8;
-            rgba[idx + 1] = (54.0 + 96.0 * (1.0 - fy)) as u8;
-            rgba[idx + 2] = (118.0 + 110.0 * fx) as u8;
-            rgba[idx + 3] = 255;
-        }
-    }
-    let cache = ImageCache::new(Arc::new(|| {}));
-    let image = cache.rgba(width, height, rgba);
-    let _ = image.wait();
+    let (width, height) = (240u32, 72u32);
+    let image = make_scene_image(width, height, |x, y| {
+        let fx = x as f32 / width as f32;
+        let fy = y as f32 / height as f32;
+        [
+            (24.0 + 52.0 * fx) as u8,
+            (54.0 + 96.0 * (1.0 - fy)) as u8,
+            (118.0 + 110.0 * fx) as u8,
+        ]
+    });
 
     let sample_md = concat!(
         "# zeropane Quick Look\n\n",
@@ -955,7 +937,6 @@ fn scene_drag_drop(state: &mut AppState) {
     state.active_drag = Some(ActiveDragState {
         payload: FileDragPayload {
             source_side: PaneSide::Left,
-            source_dir: state.left.cwd.clone(),
             source_dev_id: Some(1),
             items,
         },
@@ -1028,8 +1009,9 @@ fn scene_terminal_picker(state: &mut AppState) {
 
 fn is_headless_cli_run() -> bool {
     std::env::args().skip(1).any(|arg| {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(f, _)| f);
         matches!(
-            arg.as_str(),
+            flag,
             "--snap"
                 | "--tree"
                 | "--script"
@@ -1038,10 +1020,7 @@ fn is_headless_cli_run() -> bool {
                 | "--list-keys"
                 | "--help"
                 | "-h"
-        ) || arg.starts_with("--snap=")
-            || arg.starts_with("--tree=")
-            || arg.starts_with("--script=")
-            || arg.starts_with("--scene=")
+        )
     })
 }
 
@@ -1066,7 +1045,10 @@ fn main() {
         .map(state_store::load_from_path)
         .unwrap_or_default();
     let initial_window_size = persisted.window_size.map_or(DEFAULT_WINDOW_SIZE, |(w, h)| {
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "persisted window sizes are clamped to <= 4096 px, exact in f32"
+        )]
         (w as f32, h as f32)
     });
 

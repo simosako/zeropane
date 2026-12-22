@@ -97,7 +97,7 @@ pub struct PaneState {
     /// Bounded per-pane Back navigation history stack (newest at back).
     back_history: VecDeque<HistoryEntry>,
     /// Bounded per-pane Forward navigation history stack (newest at back).
-    forward_history: Vec<HistoryEntry>,
+    forward_history: VecDeque<HistoryEntry>,
     /// Independent per-pane sort column and direction (defaults to `Name` ascending).
     pub sort: SortSpec,
     pub selected: usize,
@@ -132,7 +132,7 @@ impl PaneState {
             filter_query: String::new(),
             filter_open: false,
             back_history: VecDeque::new(),
-            forward_history: Vec::new(),
+            forward_history: VecDeque::new(),
             sort: SortSpec::default(),
             selected: 0,
             selected_paths: HashSet::new(),
@@ -155,28 +155,12 @@ impl PaneState {
         } else {
             selected.min(entries.len() - 1)
         };
-        Self {
-            cwd,
-            dev_id: None,
-            parent_dev_id: None,
-            entries,
-            stashed_entries: Vec::new(),
-            filter_query: String::new(),
-            filter_open: false,
-            back_history: VecDeque::new(),
-            forward_history: Vec::new(),
-            sort: SortSpec::default(),
-            selected: clamped,
-            selected_paths: HashSet::new(),
-            selection_anchor: None,
-            scroll_y: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
-            viewport_height: DEFAULT_PAGE_ROWS as f32 * ROW_HEIGHT,
-            load_gen: 1,
-            load_state: PaneLoadState::Ready,
-            pending_select_name: None,
-            pending_fallback_index: None,
-            revision: 1,
-        }
+        let mut pane = Self::new(cwd);
+        pane.entries = entries;
+        pane.selected = clamped;
+        pane.load_gen = 1;
+        pane.load_state = PaneLoadState::Ready;
+        pane
     }
 
     /// Reads the latest tracked vertical scroll offset in logical points.
@@ -215,47 +199,47 @@ impl PaneState {
         }
     }
 
+    fn push_bounded_history(stack: &mut VecDeque<HistoryEntry>, entry: HistoryEntry) {
+        if stack.len() >= MAX_HISTORY_LEN {
+            stack.pop_front();
+        }
+        stack.push_back(entry);
+    }
+
     /// Records the current directory onto the back stack when navigating to a different directory,
     /// clearing the forward stack and respecting [`MAX_HISTORY_LEN`].
     pub fn record_history(&mut self, target_dir: &Path) {
         if target_dir == self.cwd {
             return;
         }
-        if self.back_history.len() >= MAX_HISTORY_LEN {
-            self.back_history.pop_front();
-        }
-        self.back_history.push_back(self.current_history_entry());
+        let current = self.current_history_entry();
+        Self::push_bounded_history(&mut self.back_history, current);
         self.forward_history.clear();
     }
 
     /// Pops the most recent Back history entry and pushes the current directory onto Forward.
     pub fn pop_back_push_forward(&mut self) -> Option<HistoryEntry> {
         let target = self.back_history.pop_back()?;
-        if self.forward_history.len() >= MAX_HISTORY_LEN {
-            self.forward_history.remove(0);
-        }
-        self.forward_history.push(self.current_history_entry());
+        let current = self.current_history_entry();
+        Self::push_bounded_history(&mut self.forward_history, current);
         Some(target)
     }
 
     /// Pops the most recent Forward history entry and pushes the current directory onto Back.
     pub fn pop_forward_push_back(&mut self) -> Option<HistoryEntry> {
-        let target = self.forward_history.pop()?;
-        if self.back_history.len() >= MAX_HISTORY_LEN {
-            self.back_history.pop_front();
-        }
-        self.back_history.push_back(self.current_history_entry());
+        let target = self.forward_history.pop_back()?;
+        let current = self.current_history_entry();
+        Self::push_bounded_history(&mut self.back_history, current);
         Some(target)
     }
 
     /// Rewrites matching directory path prefixes across both history stacks (e.g., after inline rename).
     pub fn rewrite_history_prefix(&mut self, rewrite: impl Fn(&Path) -> Option<PathBuf>) {
-        for entry in &mut self.back_history {
-            if let Some(updated) = rewrite(&entry.dir) {
-                entry.dir = updated;
-            }
-        }
-        for entry in &mut self.forward_history {
+        for entry in self
+            .back_history
+            .iter_mut()
+            .chain(self.forward_history.iter_mut())
+        {
             if let Some(updated) = rewrite(&entry.dir) {
                 entry.dir = updated;
             }
@@ -630,12 +614,16 @@ impl PaneState {
         !self.selected_paths.is_empty()
     }
 
+    fn is_selected_non_parent(&self, entry: &DirEntry) -> bool {
+        entry.kind != EntryKind::Parent && self.selected_paths.contains(&entry.path)
+    }
+
     /// Returns `true` when `index` refers to a non-parent entry in the multi-selection set.
     #[must_use]
     pub fn is_multi_selected(&self, index: usize) -> bool {
-        self.entries.get(index).is_some_and(|entry| {
-            entry.kind != EntryKind::Parent && self.selected_paths.contains(&entry.path)
-        })
+        self.entries
+            .get(index)
+            .is_some_and(|entry| self.is_selected_non_parent(entry))
     }
 
     /// Returns `true` when `index` should render as selected (in single-item mode, the cursor row;
@@ -793,6 +781,22 @@ impl PaneState {
         changed
     }
 
+    /// Returns the number of actionable non-parent entries without allocating.
+    #[must_use]
+    pub fn action_target_count(&self) -> usize {
+        if !self.selected_paths.is_empty() {
+            return self
+                .entries
+                .iter()
+                .filter(|entry| self.is_selected_non_parent(entry))
+                .count();
+        }
+        usize::from(
+            self.selected_entry()
+                .is_some_and(|entry| entry.kind != EntryKind::Parent),
+        )
+    }
+
     /// Returns the entries that file operations (`F5`/`F6`/`F8`/`Cmd+C`) should act on in display
     /// order, always excluding the synthetic `..` parent row.
     #[must_use]
@@ -801,9 +805,7 @@ impl PaneState {
             return self
                 .entries
                 .iter()
-                .filter(|entry| {
-                    entry.kind != EntryKind::Parent && self.selected_paths.contains(&entry.path)
-                })
+                .filter(|entry| self.is_selected_non_parent(entry))
                 .cloned()
                 .collect();
         }
@@ -823,7 +825,7 @@ impl PaneState {
             let mut total_bytes = 0u64;
             let mut file_count = 0usize;
             for entry in &self.entries {
-                if entry.kind != EntryKind::Parent && self.selected_paths.contains(&entry.path) {
+                if self.is_selected_non_parent(entry) {
                     count += 1;
                     if entry.kind == EntryKind::File
                         && let Some(bytes) = entry.size_bytes

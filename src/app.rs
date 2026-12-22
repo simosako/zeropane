@@ -181,9 +181,17 @@ impl BatchProgress {
 /// Tracks an in-flight background file operation so concurrent conflicting mutations are guarded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveOp {
-    pub label: String,
     pub remaining: VecDeque<QueuedTransfer>,
     pub progress: Option<BatchProgress>,
+}
+
+impl ActiveOp {
+    fn single() -> Self {
+        Self {
+            remaining: VecDeque::new(),
+            progress: None,
+        }
+    }
 }
 
 /// Active destination name-conflict prompt rendered in the inline confirmation banner.
@@ -357,7 +365,6 @@ pub struct DragSourceItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileDragPayload {
     pub source_side: PaneSide,
-    pub source_dir: PathBuf,
     pub source_dev_id: Option<u64>,
     pub items: Vec<DragSourceItem>,
 }
@@ -663,7 +670,7 @@ impl AppState {
         }
     }
 
-    /// Creates a deterministic state with pre-populated panes (for headless scenes and tests).
+    /// Creates a deterministic state with pre-populated panes for unit tests.
     #[cfg(test)]
     #[must_use]
     pub fn with_panes(
@@ -672,52 +679,17 @@ impl AppState {
         active: PaneSide,
         home_dir: Option<PathBuf>,
     ) -> Self {
-        Self {
-            left,
-            right,
-            active,
-            show_hidden: true,
-            preview_wrap: true,
-            terminal_app: TerminalPreference::default(),
+        let mut state = Self::from_persisted(
+            left.cwd.clone(),
             home_dir,
-            app_handle: None,
-            status_notice: None,
-            bookmarks: Vec::new(),
-            bookmarks_popover: None,
-            terminal_picker: None,
-            terminal_scan_gen: 0,
-            last_terminal_launch: None,
-            window_size: None,
-            persistence_path: None,
-            last_saved_state: None,
-            preview: None,
-            active_op: None,
-            pending_conflict: None,
-            active_drag: None,
-            external_drop: None,
-            external_drag_out: None,
-            active_mods: Mods::default(),
-            path_jump: None,
-            path_jump_edit: TextEdit::default(),
-            rename: None,
-            rename_edit: TextEdit::default(),
-            new_folder: None,
-            new_folder_edit: TextEdit::default(),
-            left_filter_edit: TextEdit::default(),
-            right_filter_edit: TextEdit::default(),
-            diff_preview_state: DiffState::default(),
-            ansi_log_state: AnsiLog::new(),
-            preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
-            pdf_page_loader: Latest::default(),
-            preview_rev: 0,
-            waker: None,
-            image_cache: None,
-            last_click: None,
-            type_ahead: None,
-            dir_watcher: None,
-            deferred_watch_refresh: [false, false],
-            window_closed: false,
-        }
+            None,
+            PersistedState::default(),
+            None,
+        );
+        state.left = left;
+        state.right = right;
+        state.active = active;
+        state
     }
 
     /// Attaches Rune's window `Waker` to the off-thread preview loaders and image cache (`AppSpec::setup`).
@@ -819,12 +791,51 @@ impl AppState {
         self.preview.as_ref().filter(|p| p.target_pane == side)
     }
 
-    /// Switches active focus between the left and right panes, closing Quick Look first if open.
-    pub fn switch_active_pane(&mut self, tx: &mut Tx) {
+    fn dismiss_inline_editors(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
+    }
+
+    fn dismiss_popovers(&mut self) {
+        self.close_bookmarks_popover();
+        self.close_terminal_picker();
+    }
+
+    fn teardown_preview_resources(&mut self) {
+        self.preview_loader.cancel();
+        self.pdf_page_loader.cancel();
+        self.stop_active_media();
+        self.clear_aux_preview_states();
+    }
+
+    fn ensure_image_cache(&mut self) -> &mut ImageCache {
+        self.image_cache
+            .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})))
+    }
+
+    fn upload_pdf_page_image(
+        &mut self,
+        page_image: rune::PageImage,
+    ) -> (rune::Image, PdfPageStatus) {
+        let dims = [page_image.width, page_image.height];
+        let image =
+            self.ensure_image_cache()
+                .rgba(page_image.width, page_image.height, page_image.rgba);
+        let status = if let Some(err) = image.error() {
+            PdfPageStatus::Error(err.to_string())
+        } else if image.is_ready() {
+            PdfPageStatus::Ready(dims)
+        } else {
+            PdfPageStatus::Loading
+        };
+        (image, status)
+    }
+
+    /// Switches active focus between the left and right panes, closing Quick Look first if open.
+    pub fn switch_active_pane(&mut self, tx: &mut Tx) {
+        self.dismiss_inline_editors(tx);
         self.close_empty_filter_bar(self.active);
         tx.blur();
         if self.preview.is_some() {
@@ -849,11 +860,14 @@ impl AppState {
                 self.new_folder_edit = TextEdit::default();
             }
             if self.preview.as_ref().is_some_and(|p| p.target_pane == side) {
-                self.preview_loader.cancel();
-                self.pdf_page_loader.cancel();
-                self.stop_active_media();
-                self.clear_aux_preview_states();
-                self.preview = None;
+                self.teardown_preview_resources();
+                if let Some(prev_preview) = self.preview.take() {
+                    let was_markdown = matches!(prev_preview.content, PreviewContent::Markdown(_));
+                    drop(prev_preview);
+                    if was_markdown {
+                        rune_kit_core::markdown::trim_unused();
+                    }
+                }
             }
             self.active = side;
             self.status_notice = None;
@@ -903,10 +917,7 @@ impl AppState {
 
     /// Closes Quick Look, cancels in-flight work, drops payload memory, and restores opposite scroll.
     pub fn close_preview(&mut self, tx: &mut Tx) {
-        self.preview_loader.cancel();
-        self.pdf_page_loader.cancel();
-        self.stop_active_media();
-        self.clear_aux_preview_states();
+        self.teardown_preview_resources();
         if let Some(prev) = self.preview.take() {
             let was_markdown = matches!(prev.content, PreviewContent::Markdown(_));
             let target = prev.target_pane;
@@ -1087,7 +1098,7 @@ impl AppState {
             preview.revision = preview.revision.wrapping_add(1);
             self.pdf_page_loader
                 .request((path, target, doc), |(p, idx, d)| {
-                    preview::rasterize_pdf_page(p, d, idx)
+                    preview::rasterize_pdf_page(p, &d, idx)
                 });
         } else {
             preview.revision = preview.revision.wrapping_add(1);
@@ -1308,10 +1319,7 @@ impl AppState {
             return;
         }
         let target = self.active.opposite();
-        self.preview_loader.cancel();
-        self.pdf_page_loader.cancel();
-        self.stop_active_media();
-        self.clear_aux_preview_states();
+        self.teardown_preview_resources();
         let was_markdown = self
             .preview
             .as_ref()
@@ -1362,9 +1370,7 @@ impl AppState {
                     let images = if loaded.local_images.is_empty() {
                         Vec::new()
                     } else {
-                        let cache = self
-                            .image_cache
-                            .get_or_insert_with(|| ImageCache::new(std::sync::Arc::new(|| {})));
+                        let cache = self.ensure_image_cache();
                         let limits = ImageLimits::new().with_first_frame_only(true);
                         loaded
                             .local_images
@@ -1413,22 +1419,7 @@ impl AppState {
                     })
                 }
                 PreviewPayload::Pdf(loaded) => {
-                    let cache = self
-                        .image_cache
-                        .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
-                    let dims = [loaded.page_image.width, loaded.page_image.height];
-                    let image = cache.rgba(
-                        loaded.page_image.width,
-                        loaded.page_image.height,
-                        loaded.page_image.rgba,
-                    );
-                    let status = if let Some(err) = image.error() {
-                        PdfPageStatus::Error(err.to_string())
-                    } else if image.is_ready() {
-                        PdfPageStatus::Ready(dims)
-                    } else {
-                        PdfPageStatus::Loading
-                    };
+                    let (image, status) = self.upload_pdf_page_image(loaded.page_image);
                     PreviewContent::Pdf(PdfDocumentPreview {
                         doc: Some(loaded.doc),
                         page_count: loaded.page_count,
@@ -1458,9 +1449,7 @@ impl AppState {
                 PreviewPayload::Metadata(meta) => PreviewContent::Metadata(meta),
                 PreviewPayload::Error(msg) => PreviewContent::Error(msg),
                 PreviewPayload::StartImage { fallback_meta } => {
-                    let cache = self
-                        .image_cache
-                        .get_or_insert_with(|| ImageCache::new(std::sync::Arc::new(|| {})));
+                    let cache = self.ensure_image_cache();
                     let limits = ImageLimits::new().with_first_frame_only(true);
                     let image = cache.file_scaled_with_limits(
                         &outcome.path,
@@ -1511,18 +1500,7 @@ impl AppState {
 
         let uploaded = match outcome.result {
             Ok(page_image) => {
-                let cache = self
-                    .image_cache
-                    .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
-                let dims = [page_image.width, page_image.height];
-                let image = cache.rgba(page_image.width, page_image.height, page_image.rgba);
-                let status = if let Some(err) = image.error() {
-                    PdfPageStatus::Error(err.to_string())
-                } else if image.is_ready() {
-                    PdfPageStatus::Ready(dims)
-                } else {
-                    PdfPageStatus::Loading
-                };
+                let (image, status) = self.upload_pdf_page_image(page_image);
                 (Some(image), status)
             }
             Err(err) => (None, PdfPageStatus::Error(err)),
@@ -1881,10 +1859,7 @@ impl AppState {
         if self.pending_conflict.is_some() {
             return false;
         }
-        self.clear_type_ahead();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_inline_editors(tx);
         self.set_active_pane(side);
         let Some(entry) = self.pane_mut(side).pop_back_push_forward() else {
             return false;
@@ -1899,10 +1874,7 @@ impl AppState {
         if self.pending_conflict.is_some() {
             return false;
         }
-        self.clear_type_ahead();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_inline_editors(tx);
         self.set_active_pane(side);
         let Some(entry) = self.pane_mut(side).pop_forward_push_back() else {
             return false;
@@ -1977,10 +1949,7 @@ impl AppState {
 
     /// Applies an explicit `SortSpec` to `side` independently in memory without disk I/O.
     pub fn set_pane_sort(&mut self, side: PaneSide, sort: SortSpec, tx: &mut Tx) {
-        self.clear_type_ahead();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_inline_editors(tx);
         self.set_active_pane(side);
 
         let prev_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
@@ -2027,18 +1996,21 @@ impl AppState {
         self.refresh_pane_with_options(side, select_name, false, tx);
     }
 
+    fn selected_non_parent_name(&self, side: PaneSide) -> Option<String> {
+        self.pane(side)
+            .selected_entry()
+            .filter(|entry| entry.kind != EntryKind::Parent)
+            .map(|entry| entry.name.clone())
+    }
+
     /// Manually refreshes the active pane in place (`⌘R`), preserving selection and reloading any
     /// open Quick Look preview.
     pub fn refresh_active_pane(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
-        self.close_bookmarks_popover();
+        self.dismiss_popovers();
         self.cancel_rename(tx);
         let side = self.active;
-        let selected_name = self
-            .pane(side)
-            .selected_entry()
-            .filter(|entry| entry.kind != EntryKind::Parent)
-            .map(|entry| entry.name.clone());
+        let selected_name = self.selected_non_parent_name(side);
         self.status_notice = Some("Refreshed".to_owned());
         self.refresh_pane_with_options(side, selected_name, true, tx);
     }
@@ -2046,15 +2018,11 @@ impl AppState {
     /// Manually refreshes both left and right panes simultaneously in place (`⇧⌘R`).
     pub fn refresh_both_panes(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
-        self.close_bookmarks_popover();
+        self.dismiss_popovers();
         self.cancel_rename(tx);
         let active_side = self.active;
         for side in [PaneSide::Left, PaneSide::Right] {
-            let selected_name = self
-                .pane(side)
-                .selected_entry()
-                .filter(|entry| entry.kind != EntryKind::Parent)
-                .map(|entry| entry.name.clone());
+            let selected_name = self.selected_non_parent_name(side);
             self.refresh_pane_with_options(side, selected_name, side == active_side, tx);
         }
         self.status_notice = Some("Refreshed both panes".to_owned());
@@ -2104,23 +2072,6 @@ impl AppState {
                 )
             });
         });
-    }
-
-    /// Applies an in-place refresh result, preserves scroll, and resyncs Quick Look if needed.
-    #[allow(dead_code)]
-    pub fn finish_pane_refresh(
-        &mut self,
-        side: PaneSide,
-        generation: u64,
-        result: Result<Vec<DirEntry>, String>,
-        tx: &mut Tx,
-    ) -> bool {
-        let mapped = result.map(|entries| fs::DirListing {
-            entries,
-            dev_id: None,
-            parent_dev_id: None,
-        });
-        self.finish_pane_refresh_with_options(side, generation, mapped, false, tx)
     }
 
     fn finish_pane_refresh_with_options(
@@ -2314,7 +2265,7 @@ impl AppState {
         let original_name = meta.original_name.clone();
         let raw = self.rename_edit.text.clone();
 
-        let trimmed = match ops::validate_rename_name(&raw) {
+        let trimmed = match ops::validate_entry_name(&raw) {
             Ok(name) => name.to_owned(),
             Err(msg) => {
                 if let Some(meta_mut) = self.rename.as_mut() {
@@ -2349,13 +2300,8 @@ impl AppState {
         self.rename_edit = TextEdit::default();
         tx.blur();
 
-        let label = format!("Renaming \"{original_name}\"…");
-        self.status_notice = Some(label.clone());
-        self.active_op = Some(ActiveOp {
-            label,
-            remaining: VecDeque::new(),
-            progress: None,
-        });
+        self.status_notice = Some(format!("Renaming \"{original_name}\"…"));
+        self.active_op = Some(ActiveOp::single());
 
         let Some(handle) = self.app_handle.clone() else {
             let outcome = ops::execute_rename(&src_path, &trimmed);
@@ -2526,11 +2472,11 @@ impl AppState {
         let shift_only = ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
         let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
 
-        if cmd_only && is_bracket_key(&ev.key, tx.key_base(), '[') {
+        if cmd_only && is_char_key(&ev.key, tx.key_base(), '[') {
             let _ = self.go_back(side, tx);
             return true;
         }
-        if cmd_only && is_bracket_key(&ev.key, tx.key_base(), ']') {
+        if cmd_only && is_char_key(&ev.key, tx.key_base(), ']') {
             let _ = self.go_forward(side, tx);
             return true;
         }
@@ -2723,7 +2669,7 @@ impl AppState {
             if self.terminal_app != TerminalPreference::default() {
                 items.push(TerminalOption {
                     preference: self.terminal_app.clone(),
-                    display_name: self.terminal_app.display_name().into_owned(),
+                    display_name: self.terminal_app.display_name().to_owned(),
                     app_path: None,
                     available: false,
                     is_default: false,
@@ -2830,7 +2776,7 @@ impl AppState {
     /// Updates the preferred terminal application, persists `state.conf`, refreshes native menu
     /// titles, and closes any open Terminal App picker popover.
     pub fn set_terminal_preference(&mut self, pref: TerminalPreference) {
-        let display_name = pref.display_name().into_owned();
+        let display_name = pref.display_name().to_owned();
         self.terminal_app = pref;
         self.terminal_picker = None;
         self.status_notice = Some(format!("Terminal set to {display_name}"));
@@ -3143,13 +3089,8 @@ impl AppState {
         self.new_folder_edit = TextEdit::default();
         tx.blur();
 
-        let label = format!("Creating folder \"{trimmed}\"…");
-        self.status_notice = Some(label.clone());
-        self.active_op = Some(ActiveOp {
-            label,
-            remaining: VecDeque::new(),
-            progress: None,
-        });
+        self.status_notice = Some(format!("Creating folder \"{trimmed}\"…"));
+        self.active_op = Some(ActiveOp::single());
 
         let Some(handle) = self.app_handle.clone() else {
             let outcome = ops::execute_create_folder(&parent_dir, &trimmed);
@@ -3218,13 +3159,8 @@ impl AppState {
 
         if targets.len() == 1 {
             let entry = &targets[0];
-            let label = format!("Moving \"{}\" to Trash…", entry.name);
-            self.status_notice = Some(label.clone());
-            self.active_op = Some(ActiveOp {
-                label,
-                remaining: VecDeque::new(),
-                progress: None,
-            });
+            self.status_notice = Some(format!("Moving \"{}\" to Trash…", entry.name));
+            self.active_op = Some(ActiveOp::single());
 
             let Some(handle) = self.app_handle.clone() else {
                 return;
@@ -3242,13 +3178,8 @@ impl AppState {
         }
 
         let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
-        let label = format!("Moving {} items to Trash…", paths.len());
-        self.status_notice = Some(label.clone());
-        self.active_op = Some(ActiveOp {
-            label,
-            remaining: VecDeque::new(),
-            progress: None,
-        });
+        self.status_notice = Some(format!("Moving {} items to Trash…", paths.len()));
+        self.active_op = Some(ActiveOp::single());
 
         let Some(handle) = self.app_handle.clone() else {
             return;
@@ -3463,10 +3394,7 @@ impl AppState {
                     None => {}
                 }
 
-                self.clear_type_ahead();
-                self.cancel_path_jump(tx);
-                self.cancel_rename(tx);
-                self.cancel_new_folder(tx);
+                self.dismiss_inline_editors(tx);
                 self.pending_conflict = Some(ConflictPrompt {
                     info,
                     remaining,
@@ -3476,20 +3404,14 @@ impl AppState {
                 self.status_notice = None;
             }
             OpOutcome::Transferred { kind, src, dst } => {
-                let dst_name = dst
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| dst.display().to_string());
+                let dst_name = path_display_name(&dst);
                 self.refresh_panes_after_transfer(kind, &src, &dst, tx);
                 let mut progress = progress.unwrap_or_else(|| BatchProgress::single(kind));
                 progress.completed += 1;
-                self.advance_or_finish_batch(remaining, progress, Some(dst_name), tx);
+                self.advance_or_finish_batch(remaining, progress, Some(&dst_name), tx);
             }
             OpOutcome::Trashed { path } => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
+                let name = path_display_name(&path);
                 self.active_pane_mut().clear_selection();
                 self.refresh_panes_after_removal(&path, tx);
                 self.status_notice = Some(format!("Moved \"{name}\" to Trash"));
@@ -3502,18 +3424,12 @@ impl AppState {
                 self.status_notice = Some(format_trash_batch_summary(&trashed, &errors));
             }
             OpOutcome::Renamed { old_path, new_path } => {
-                let new_name = new_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| new_path.display().to_string());
+                let new_name = path_display_name(&new_path);
                 self.refresh_panes_after_rename(&old_path, &new_path, &new_name, tx);
                 self.status_notice = Some(format!("Renamed to \"{new_name}\""));
             }
             OpOutcome::CreatedFolder { path } => {
-                let folder_name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
+                let folder_name = path_display_name(&path);
                 self.refresh_panes_after_create(&path, &folder_name, tx);
                 if folder_name.starts_with('.') && !self.show_hidden {
                     self.status_notice = Some(format!(
@@ -3572,7 +3488,7 @@ impl AppState {
         &mut self,
         mut remaining: VecDeque<QueuedTransfer>,
         progress: BatchProgress,
-        last_dst_name: Option<String>,
+        last_dst_name: Option<&str>,
         tx: &mut Tx,
     ) {
         if let Some(next) = remaining.pop_front() {
@@ -3582,10 +3498,7 @@ impl AppState {
         if let Some(source_side) = progress.source_pane {
             self.pane_mut(source_side).clear_selection();
         }
-        self.status_notice = Some(format_batch_transfer_summary(
-            &progress,
-            last_dst_name.as_deref(),
-        ));
+        self.status_notice = Some(format_batch_transfer_summary(&progress, last_dst_name));
     }
 
     fn run_transfer_step(
@@ -3596,13 +3509,8 @@ impl AppState {
         progress: BatchProgress,
         tx: &mut Tx,
     ) {
-        let name = step
-            .item
-            .src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| step.item.src.display().to_string());
-        let label = if progress.is_batch() {
+        let name = path_display_name(&step.item.src);
+        let notice = if progress.is_batch() {
             let current = (progress.completed + progress.skipped + progress.errors.len() + 1)
                 .min(progress.total);
             format!(
@@ -3613,9 +3521,8 @@ impl AppState {
         } else {
             format!("{} \"{name}\"…", step.kind.progressive())
         };
-        self.status_notice = Some(label.clone());
+        self.status_notice = Some(notice);
         self.active_op = Some(ActiveOp {
-            label,
             remaining,
             progress: Some(progress),
         });
@@ -3698,9 +3605,13 @@ impl AppState {
             return None;
         }
 
-        let (items, source_dev_id) = if pane.is_multi_selected(index) {
-            let targets = pane.action_targets();
-            if targets.len() >= 2 {
+        let multi_targets = pane
+            .is_multi_selected(index)
+            .then(|| pane.action_targets())
+            .filter(|targets| targets.len() >= 2);
+
+        let (items, source_dev_id) = match multi_targets {
+            Some(targets) => {
                 let dev_id = targets.first().and_then(|e| e.dev_id).or(pane.dev_id);
                 let items = targets
                     .into_iter()
@@ -3711,30 +3622,19 @@ impl AppState {
                     })
                     .collect();
                 (items, dev_id)
-            } else {
-                (
-                    vec![DragSourceItem {
-                        path: entry.path.clone(),
-                        name: entry.name.clone(),
-                        kind: entry.kind,
-                    }],
-                    entry.dev_id.or(pane.dev_id),
-                )
             }
-        } else {
-            (
+            None => (
                 vec![DragSourceItem {
                     path: entry.path.clone(),
                     name: entry.name.clone(),
                     kind: entry.kind,
                 }],
                 entry.dev_id.or(pane.dev_id),
-            )
+            ),
         };
 
         Some(FileDragPayload {
             source_side: side,
-            source_dir: pane.cwd.clone(),
             source_dev_id,
             items,
         })
@@ -3755,7 +3655,7 @@ impl AppState {
         self.set_active_pane(side);
 
         let keep_multi =
-            self.pane(side).is_multi_selected(index) && self.pane(side).action_targets().len() >= 2;
+            self.pane(side).is_multi_selected(index) && self.pane(side).action_target_count() >= 2;
         if !keep_multi {
             let changed = self.pane_mut(side).select_index(index);
             if changed && self.preview.is_some() {
@@ -4020,7 +3920,7 @@ impl AppState {
         let sources: Vec<PathBuf> = payload.items.iter().map(|i| i.path.clone()).collect();
         let source_side = payload.source_side;
         self.end_file_drag(PayloadDragOutcome::Dropped);
-        self.enqueue_dropped_transfer(sources, dst_dir, kind, Some(source_side), tx);
+        self.enqueue_dropped_transfer(sources, &dst_dir, kind, Some(source_side), tx);
     }
 
     /// Returns the currently hovered drop target for either an active in-app drag or an active
@@ -4154,33 +4054,41 @@ impl AppState {
         self.status_notice = None;
         tx.blur();
         self.set_active_pane(target.side());
-        self.enqueue_external_dropped_transfer(paths.to_vec(), dst_dir, tx)
+        self.enqueue_external_dropped_transfer(paths.to_vec(), &dst_dir, tx)
+    }
+
+    fn enqueue_validated_transfers(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dst_dir: &Path,
+        kind: TransferKind,
+        source_pane: Option<PaneSide>,
+        tx: &mut Tx,
+    ) {
+        let queue = sources
+            .into_iter()
+            .map(|src| QueuedTransfer {
+                kind,
+                item: TransferItem {
+                    src,
+                    dst_dir: dst_dir.to_path_buf(),
+                },
+            })
+            .collect();
+        self.start_transfer_queue(queue, source_pane, tx);
     }
 
     /// Enqueues an external OS file drop onto the off-thread transfer queue as a Copy batch.
     pub fn enqueue_external_dropped_transfer(
         &mut self,
         sources: Vec<PathBuf>,
-        dst_dir: PathBuf,
+        dst_dir: &Path,
         tx: &mut Tx,
     ) -> bool {
-        if !self.ensure_not_busy() {
+        if !self.ensure_not_busy() || !is_valid_external_drop_destination(&sources, dst_dir) {
             return false;
         }
-        if !is_valid_external_drop_destination(&sources, &dst_dir) {
-            return false;
-        }
-        let mut queue = VecDeque::with_capacity(sources.len());
-        for src in sources {
-            queue.push_back(QueuedTransfer {
-                kind: TransferKind::Copy,
-                item: TransferItem {
-                    src,
-                    dst_dir: dst_dir.clone(),
-                },
-            });
-        }
-        self.start_transfer_queue(queue, None, tx);
+        self.enqueue_validated_transfers(sources, dst_dir, TransferKind::Copy, None, tx);
         true
     }
 
@@ -4188,41 +4096,20 @@ impl AppState {
     pub fn enqueue_dropped_transfer(
         &mut self,
         sources: Vec<PathBuf>,
-        dst_dir: PathBuf,
+        dst_dir: &Path,
         kind: TransferKind,
         source_pane: Option<PaneSide>,
         tx: &mut Tx,
     ) -> bool {
-        if !self.ensure_not_busy() {
+        if !self.ensure_not_busy() || !is_valid_drop_destination(&sources, dst_dir) {
             return false;
         }
-        if !is_valid_drop_destination(&sources, &dst_dir) {
-            return false;
-        }
-        let mut queue = VecDeque::with_capacity(sources.len());
-        for src in sources {
-            queue.push_back(QueuedTransfer {
-                kind,
-                item: TransferItem {
-                    src,
-                    dst_dir: dst_dir.clone(),
-                },
-            });
-        }
-        self.start_transfer_queue(queue, source_pane, tx);
+        self.enqueue_validated_transfers(sources, dst_dir, kind, source_pane, tx);
         true
     }
 
     fn refresh_panes_after_removal(&mut self, removed_path: &Path, tx: &mut Tx) {
-        let removed_parent = removed_path.parent();
-        for side in [PaneSide::Left, PaneSide::Right] {
-            let cwd = self.pane(side).cwd.clone();
-            let in_parent = removed_parent.is_some_and(|dir| same_directory(&cwd, dir));
-            let inside_removed = path_is_same_or_descendant(&cwd, removed_path);
-            if in_parent || inside_removed {
-                self.refresh_pane(side, None, tx);
-            }
-        }
+        self.refresh_panes_after_batch_removal(&[removed_path.to_path_buf()], tx);
     }
 
     fn refresh_panes_after_batch_removal(&mut self, removed_paths: &[PathBuf], tx: &mut Tx) {
@@ -4557,11 +4444,8 @@ impl AppState {
         press: PointerPress,
         tx: &mut Tx,
     ) {
-        self.clear_type_ahead();
-        self.close_terminal_picker();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_inline_editors(tx);
+        self.dismiss_popovers();
         self.set_active_pane(side);
         self.last_click = None;
 
@@ -4570,17 +4454,15 @@ impl AppState {
             return;
         };
 
+        let multi_count = self.pane(side).action_target_count();
         let menu = if entry.kind == EntryKind::Parent {
             let changed = self.pane_mut(side).select_index(index);
             if changed && self.preview.is_some() {
                 self.refresh_preview_for_active(tx);
             }
             self.build_parent_context_menu(side)
-        } else if self.pane(side).is_multi_selected(index)
-            && self.pane(side).action_targets().len() >= 2
-        {
-            let count = self.pane(side).action_targets().len();
-            self.build_batch_context_menu(count)
+        } else if self.pane(side).is_multi_selected(index) && multi_count >= 2 {
+            self.build_batch_context_menu(multi_count)
         } else {
             let changed = self.pane_mut(side).select_index(index);
             if changed && self.preview.is_some() {
@@ -4599,11 +4481,8 @@ impl AppState {
     /// Handles a right-click / `⌃+Click` on empty pane space in `side`, inspecting the macOS
     /// clipboard on demand (no background polling) before presenting the pane context menu.
     pub fn open_pane_context_menu(&mut self, side: PaneSide, press: PointerPress, tx: &mut Tx) {
-        self.clear_type_ahead();
-        self.close_terminal_picker();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_inline_editors(tx);
+        self.dismiss_popovers();
         self.set_active_pane(side);
         self.last_click = None;
 
@@ -4803,6 +4682,151 @@ impl AppState {
         true
     }
 
+    fn finish_cursor_move(&mut self, moved: bool, tx: &mut Tx) {
+        if moved {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+    }
+
+    fn handle_conflict_key(&mut self, ev: &KeyEvent, no_mods: bool, tx: &mut Tx) -> bool {
+        let Some(conflict) = self.pending_conflict.as_ref() else {
+            return false;
+        };
+        let allow_overwrite = conflict.info.allow_overwrite;
+        let is_batch = conflict.is_batch();
+        let has_remaining = !conflict.remaining.is_empty();
+        if ev.mods.cmd {
+            return false;
+        }
+        self.clear_type_ahead();
+        match &ev.key {
+            Key::Enter if no_mods => {
+                self.resolve_conflict(ConflictResolution::KeepBoth, tx);
+                true
+            }
+            Key::Text(s) if no_mods && s.eq_ignore_ascii_case("k") => {
+                self.resolve_conflict(ConflictResolution::KeepBoth, tx);
+                true
+            }
+            Key::Text(s) if no_mods && s.eq_ignore_ascii_case("o") => {
+                if allow_overwrite {
+                    self.resolve_conflict(ConflictResolution::Overwrite, tx);
+                }
+                true
+            }
+            Key::Text(s) if no_mods && is_batch && s.eq_ignore_ascii_case("s") => {
+                self.skip_conflict(tx);
+                true
+            }
+            Key::Text(s) if no_mods && is_batch && has_remaining && s.eq_ignore_ascii_case("a") => {
+                self.toggle_conflict_apply_all();
+                true
+            }
+            Key::Escape if no_mods => {
+                self.cancel_conflict();
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn handle_terminal_picker_key(
+        &mut self,
+        ev: &KeyEvent,
+        no_mods: bool,
+        cmd_ctrl_only: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 't') {
+            return true;
+        }
+        if ev.mods.cmd {
+            return false;
+        }
+        match &ev.key {
+            Key::Escape if no_mods => {
+                self.close_terminal_picker();
+                true
+            }
+            Key::Down if no_mods => {
+                self.terminal_picker_move_down();
+                true
+            }
+            Key::Up if no_mods => {
+                self.terminal_picker_move_up();
+                true
+            }
+            Key::Enter if no_mods => {
+                let _ = self.activate_terminal_picker_selected();
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn handle_bookmarks_popover_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(pop) = self.bookmarks_popover.as_ref() else {
+            return false;
+        };
+        let selected = pop.selected;
+        let qa_len = pop.quick_access.len();
+        let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let cmd_ctrl_only = ev.mods.cmd && ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+
+        if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 't') {
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'b') {
+            self.close_bookmarks_popover();
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'd') {
+            self.toggle_bookmark_active(tx);
+            return true;
+        }
+        if let Some(kind) = match_quick_access_shortcut(ev, tx.key_base()) {
+            self.jump_quick_access(kind, tx);
+            return true;
+        }
+        if ev.mods.cmd {
+            return false;
+        }
+        if no_mods && let Some(digit) = parse_jump_digit(&ev.key, tx.key_base()) {
+            let _ = self.activate_popover_index(digit - 1, tx);
+            return true;
+        }
+
+        match &ev.key {
+            Key::Escape if no_mods => {
+                self.close_bookmarks_popover();
+                true
+            }
+            Key::Down if no_mods => {
+                self.popover_move_down();
+                true
+            }
+            Key::Up if no_mods => {
+                self.popover_move_up();
+                true
+            }
+            Key::Enter if no_mods => {
+                let _ = self.activate_popover_index(selected, tx);
+                true
+            }
+            Key::Backspace | Key::Delete if no_mods => {
+                if selected >= qa_len {
+                    self.remove_bookmark_at(selected - qa_len);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
     /// Window-wide capture-phase keyboard handler.
     ///
     /// Claims pane navigation, Quick Look, file operation shortcuts, and type-ahead filename
@@ -4822,175 +4846,22 @@ impl AppState {
         let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
         let cmd_ctrl_only = ev.mods.cmd && ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
 
-        // When the inline conflict confirmation banner is open, route resolution keys directly
-        // while keeping standard macOS Command window/app shortcuts passing through.
-        if let Some(conflict) = self.pending_conflict.as_ref() {
-            let allow_overwrite = conflict.info.allow_overwrite;
-            let is_batch = conflict.is_batch();
-            let has_remaining = !conflict.remaining.is_empty();
-            if ev.mods.cmd {
-                return false;
-            }
-            self.clear_type_ahead();
-            return match &ev.key {
-                Key::Enter if no_mods => {
-                    self.resolve_conflict(ConflictResolution::KeepBoth, tx);
-                    true
-                }
-                Key::Text(s) if no_mods && s.eq_ignore_ascii_case("k") => {
-                    self.resolve_conflict(ConflictResolution::KeepBoth, tx);
-                    true
-                }
-                Key::Text(s) if no_mods && s.eq_ignore_ascii_case("o") => {
-                    if allow_overwrite {
-                        self.resolve_conflict(ConflictResolution::Overwrite, tx);
-                    }
-                    true
-                }
-                Key::Text(s) if no_mods && is_batch && s.eq_ignore_ascii_case("s") => {
-                    self.skip_conflict(tx);
-                    true
-                }
-                Key::Text(s)
-                    if no_mods && is_batch && has_remaining && s.eq_ignore_ascii_case("a") =>
-                {
-                    self.toggle_conflict_apply_all();
-                    true
-                }
-                Key::Escape if no_mods => {
-                    self.cancel_conflict();
-                    true
-                }
-                _ => true,
-            };
+        if self.pending_conflict.is_some() {
+            return self.handle_conflict_key(ev, no_mods, tx);
         }
-
-        // When the Terminal App picker popover is open, route keyboard navigation and dismissal
-        // to the picker while letting standard macOS Command window/app shortcuts pass through.
         if self.terminal_picker.is_some() {
-            if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 't') {
-                return true;
-            }
-            if ev.mods.cmd {
-                return false;
-            }
-            return match &ev.key {
-                Key::Escape if no_mods => {
-                    self.close_terminal_picker();
-                    true
-                }
-                Key::Down if no_mods => {
-                    self.terminal_picker_move_down();
-                    true
-                }
-                Key::Up if no_mods => {
-                    self.terminal_picker_move_up();
-                    true
-                }
-                Key::Enter if no_mods => {
-                    let _ = self.activate_terminal_picker_selected();
-                    true
-                }
-                _ => true,
-            };
+            return self.handle_terminal_picker_key(ev, no_mods, cmd_ctrl_only, tx);
         }
-
-        // When the Bookmarks popover is open, route popover navigation, quick digit jumps,
-        // bookmark toggling/removal, and Finder Quick Access shortcuts before normal pane keys.
-        if let Some(pop) = self.bookmarks_popover.as_ref() {
-            let selected = pop.selected;
-            let qa_len = pop.quick_access.len();
-
-            if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 't') {
-                return true;
-            }
-
-            if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'b') {
-                self.close_bookmarks_popover();
-                return true;
-            }
-            if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'd') {
-                self.toggle_bookmark_active(tx);
-                return true;
-            }
-            if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'h') {
-                self.jump_quick_access(QuickAccessKind::Home, tx);
-                return true;
-            }
-            if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'd') {
-                self.jump_quick_access(QuickAccessKind::Desktop, tx);
-                return true;
-            }
-            if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'o') {
-                self.jump_quick_access(QuickAccessKind::Documents, tx);
-                return true;
-            }
-            if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'l') {
-                self.jump_quick_access(QuickAccessKind::Downloads, tx);
-                return true;
-            }
-            if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'a') {
-                self.jump_quick_access(QuickAccessKind::Applications, tx);
-                return true;
-            }
-            if ev.mods.cmd {
-                return false;
-            }
-
-            if no_mods && let Some(digit) = parse_jump_digit(&ev.key, tx.key_base()) {
-                let _ = self.activate_popover_index(digit - 1, tx);
-                return true;
-            }
-
-            return match &ev.key {
-                Key::Escape if no_mods => {
-                    self.close_bookmarks_popover();
-                    true
-                }
-                Key::Down if no_mods => {
-                    self.popover_move_down();
-                    true
-                }
-                Key::Up if no_mods => {
-                    self.popover_move_up();
-                    true
-                }
-                Key::Enter if no_mods => {
-                    let _ = self.activate_popover_index(selected, tx);
-                    true
-                }
-                Key::Backspace | Key::Delete if no_mods => {
-                    if selected >= qa_len {
-                        self.remove_bookmark_at(selected - qa_len);
-                    }
-                    true
-                }
-                _ => true,
-            };
+        if self.bookmarks_popover.is_some() {
+            return self.handle_bookmarks_popover_key(ev, tx);
         }
 
         if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'v') {
             self.paste_from_clipboard(TransferKind::Move, tx);
             return true;
         }
-        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'l') {
-            self.jump_quick_access(QuickAccessKind::Downloads, tx);
-            return true;
-        }
-        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'h') {
-            self.jump_quick_access(QuickAccessKind::Home, tx);
-            return true;
-        }
-        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'd') {
-            self.jump_quick_access(QuickAccessKind::Desktop, tx);
-            return true;
-        }
-        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'o') {
-            self.jump_quick_access(QuickAccessKind::Documents, tx);
-            return true;
-        }
-        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'a') {
-            self.jump_quick_access(QuickAccessKind::Applications, tx);
+        if let Some(kind) = match_quick_access_shortcut(ev, tx.key_base()) {
+            self.jump_quick_access(kind, tx);
             return true;
         }
         if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'r') {
@@ -5013,15 +4884,15 @@ impl AppState {
             self.toggle_preview_wrap(tx);
             return true;
         }
-        if cmd_ctrl_only && is_digit_key(&ev.key, tx.key_base(), '1') {
+        if cmd_ctrl_only && is_char_key(&ev.key, tx.key_base(), '1') {
             self.toggle_sort_column(self.active, SortColumn::Name, tx);
             return true;
         }
-        if cmd_ctrl_only && is_digit_key(&ev.key, tx.key_base(), '2') {
+        if cmd_ctrl_only && is_char_key(&ev.key, tx.key_base(), '2') {
             self.toggle_sort_column(self.active, SortColumn::Size, tx);
             return true;
         }
-        if cmd_ctrl_only && is_digit_key(&ev.key, tx.key_base(), '3') {
+        if cmd_ctrl_only && is_char_key(&ev.key, tx.key_base(), '3') {
             self.toggle_sort_column(self.active, SortColumn::Modified, tx);
             return true;
         }
@@ -5037,11 +4908,11 @@ impl AppState {
             self.toggle_bookmark_active(tx);
             return true;
         }
-        if cmd_only && is_bracket_key(&ev.key, tx.key_base(), '[') {
+        if cmd_only && is_char_key(&ev.key, tx.key_base(), '[') {
             self.go_back(self.active, tx);
             return true;
         }
-        if cmd_only && is_bracket_key(&ev.key, tx.key_base(), ']') {
+        if cmd_only && is_char_key(&ev.key, tx.key_base(), ']') {
             self.go_forward(self.active, tx);
             return true;
         }
@@ -5137,22 +5008,14 @@ impl AppState {
             }
             Key::Up if no_mods => {
                 self.clear_type_ahead();
-                if self.active_pane_mut().move_up() {
-                    self.sync_active_scroll(tx);
-                    if self.preview.is_some() {
-                        self.refresh_preview_for_active(tx);
-                    }
-                }
+                let moved = self.active_pane_mut().move_up();
+                self.finish_cursor_move(moved, tx);
                 true
             }
             Key::Down if no_mods => {
                 self.clear_type_ahead();
-                if self.active_pane_mut().move_down() {
-                    self.sync_active_scroll(tx);
-                    if self.preview.is_some() {
-                        self.refresh_preview_for_active(tx);
-                    }
-                }
+                let moved = self.active_pane_mut().move_down();
+                self.finish_cursor_move(moved, tx);
                 true
             }
             Key::Left if no_mods && self.has_multipage_pdf_preview() => {
@@ -5177,42 +5040,26 @@ impl AppState {
             }
             Key::Home if no_mods => {
                 self.clear_type_ahead();
-                if self.active_pane_mut().move_home() {
-                    self.sync_active_scroll(tx);
-                    if self.preview.is_some() {
-                        self.refresh_preview_for_active(tx);
-                    }
-                }
+                let moved = self.active_pane_mut().move_home();
+                self.finish_cursor_move(moved, tx);
                 true
             }
             Key::End if no_mods => {
                 self.clear_type_ahead();
-                if self.active_pane_mut().move_end() {
-                    self.sync_active_scroll(tx);
-                    if self.preview.is_some() {
-                        self.refresh_preview_for_active(tx);
-                    }
-                }
+                let moved = self.active_pane_mut().move_end();
+                self.finish_cursor_move(moved, tx);
                 true
             }
             Key::PageUp if no_mods => {
                 self.clear_type_ahead();
-                if self.active_pane_mut().page_up() {
-                    self.sync_active_scroll(tx);
-                    if self.preview.is_some() {
-                        self.refresh_preview_for_active(tx);
-                    }
-                }
+                let moved = self.active_pane_mut().page_up();
+                self.finish_cursor_move(moved, tx);
                 true
             }
             Key::PageDown if no_mods => {
                 self.clear_type_ahead();
-                if self.active_pane_mut().page_down() {
-                    self.sync_active_scroll(tx);
-                    if self.preview.is_some() {
-                        self.refresh_preview_for_active(tx);
-                    }
-                }
+                let moved = self.active_pane_mut().page_down();
+                self.finish_cursor_move(moved, tx);
                 true
             }
             Key::Enter if no_mods => {
@@ -5328,18 +5175,38 @@ fn format_batch_transfer_summary(progress: &BatchProgress, last_dst_name: Option
     }
 }
 
+fn path_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn match_quick_access_shortcut(ev: &KeyEvent, key_base: Option<char>) -> Option<QuickAccessKind> {
+    let cmd_shift_only = ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt;
+    let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
+    if cmd_shift_only {
+        for (ch, kind) in [
+            ('h', QuickAccessKind::Home),
+            ('d', QuickAccessKind::Desktop),
+            ('o', QuickAccessKind::Documents),
+            ('a', QuickAccessKind::Applications),
+        ] {
+            if is_letter_key(&ev.key, key_base, ch) {
+                return Some(kind);
+            }
+        }
+    } else if cmd_alt_only && is_letter_key(&ev.key, key_base, 'l') {
+        return Some(QuickAccessKind::Downloads);
+    }
+    None
+}
+
 fn format_trash_batch_summary(trashed: &[PathBuf], errors: &[String]) -> String {
     let noun = |n: usize| if n == 1 { "item" } else { "items" };
     if errors.is_empty() {
         return match trashed.len() {
             0 => "No items moved to Trash".to_owned(),
-            1 => {
-                let name = trashed[0]
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| trashed[0].display().to_string());
-                format!("Moved \"{name}\" to Trash")
-            }
+            1 => format!("Moved \"{}\" to Trash", path_display_name(&trashed[0])),
             n => format!("Moved {n} items to Trash"),
         };
     }
@@ -5381,20 +5248,12 @@ fn is_period_key(key: &Key, key_base: Option<char>) -> bool {
         || matches!(key, Key::Text(s) if s == "." || s == ">")
 }
 
-fn is_bracket_key(key: &Key, key_base: Option<char>, target: char) -> bool {
+fn is_char_key(key: &Key, key_base: Option<char>, target: char) -> bool {
     if key_base == Some(target) {
         return true;
     }
     matches!(key, Key::Command(c) if *c == target)
         || matches!(key, Key::Text(s) if s.len() == 1 && s.starts_with(target))
-}
-
-fn is_digit_key(key: &Key, key_base: Option<char>, digit: char) -> bool {
-    if key_base == Some(digit) {
-        return true;
-    }
-    matches!(key, Key::Command(c) if *c == digit)
-        || matches!(key, Key::Text(s) if s.len() == 1 && s.starts_with(digit))
 }
 
 fn parse_jump_digit(key: &Key, key_base: Option<char>) -> Option<usize> {
@@ -7484,7 +7343,6 @@ mod tests {
             let mut progress = BatchProgress::batch(TransferKind::Copy, 2, None);
             progress.apply_all = Some(BatchConflictAction::Overwrite);
             s.active_op = Some(ActiveOp {
-                label: "Copying…".to_owned(),
                 remaining: VecDeque::new(),
                 progress: Some(progress),
             });
@@ -7541,11 +7399,7 @@ mod tests {
         );
 
         // Busy active_op disables mutating items in both single and batch menus.
-        state.active_op = Some(ActiveOp {
-            label: "Copying…".to_owned(),
-            remaining: VecDeque::new(),
-            progress: None,
-        });
+        state.active_op = Some(ActiveOp::single());
         let busy_single = state.build_entry_context_menu(&entry);
         assert!(
             busy_single
@@ -8366,11 +8220,7 @@ mod tests {
         );
 
         // Active background file operation defers navigation safely.
-        rt.state.active_op = Some(ActiveOp {
-            label: "Copying file…".to_owned(),
-            remaining: VecDeque::new(),
-            progress: None,
-        });
+        rt.state.active_op = Some(ActiveOp::single());
         rt.update(|s, tx| {
             assert!(!s.open_dock_bookmark(target.clone(), tx));
         });
@@ -8561,15 +8411,15 @@ mod tests {
         ));
 
         // Stale page outcomes (wrong page index or wrong path) are discarded.
-        let stale_index = preview::rasterize_pdf_page(pdf_path.clone(), Arc::clone(&doc), 0);
-        let stale_path = preview::rasterize_pdf_page(left.join("other.pdf"), Arc::clone(&doc), 1);
+        let stale_index = preview::rasterize_pdf_page(pdf_path.clone(), &doc, 0);
+        let stale_path = preview::rasterize_pdf_page(left.join("other.pdf"), &doc, 1);
         rt.update(|s, tx| {
             assert!(!s.apply_pdf_page_outcome(stale_index, tx));
             assert!(!s.apply_pdf_page_outcome(stale_path, tx));
         });
 
         // Matching page 1 outcome applies cleanly and settles.
-        let fresh_page1 = preview::rasterize_pdf_page(pdf_path, Arc::clone(&doc), 1);
+        let fresh_page1 = preview::rasterize_pdf_page(pdf_path, &doc, 1);
         rt.update(|s, tx| {
             assert!(s.apply_pdf_page_outcome(fresh_page1, tx));
         });
@@ -9130,7 +8980,7 @@ mod tests {
         rt.update(|s, tx| {
             let ok = s.enqueue_dropped_transfer(
                 vec![left.join("alpha.txt"), left.join("beta.txt")],
-                right.clone(),
+                &right,
                 TransferKind::Copy,
                 Some(PaneSide::Left),
                 tx,

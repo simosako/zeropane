@@ -21,34 +21,34 @@ use crate::pane::PaneSide;
 use crate::theme;
 
 /// Maximum bytes read from a text or source code file for Quick Look preview (256 KiB).
-pub const TEXT_PREVIEW_MAX_BYTES: usize = 256 * 1024;
+const TEXT_PREVIEW_MAX_BYTES: usize = 256 * 1024;
 
 /// Maximum UTF-8 bytes rendered on a single code line before truncating with `…`.
-pub const MAX_LINE_BYTES: usize = 1024;
+const MAX_LINE_BYTES: usize = 1024;
 
 /// Prefix length inspected for NUL bytes when sniffing binary files.
-pub const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
 /// Maximum directory entries counted during metadata preview so large folders stay instant.
-pub const DIR_COUNT_LIMIT: usize = 1_000;
+const DIR_COUNT_LIMIT: usize = 1_000;
 
 /// Maximum display dimension (in logical points) requested for scaled Quick Look image decodes.
 pub const IMAGE_PREVIEW_MAX_PT: f32 = 960.0;
 
 /// Maximum archive entries stored for Quick Look preview so large archives stay instant.
-pub const ARCHIVE_PREVIEW_MAX_ENTRIES: usize = 2_000;
+const ARCHIVE_PREVIEW_MAX_ENTRIES: usize = 2_000;
 
 /// Maximum ZIP Central Directory bytes read into memory (4 MiB).
-pub const ARCHIVE_CD_MAX_BYTES: usize = 4 * 1024 * 1024;
+const ARCHIVE_CD_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum distinct local images decoded per Markdown preview.
-pub const MARKDOWN_MAX_LOCAL_IMAGES: usize = 16;
+const MARKDOWN_MAX_LOCAL_IMAGES: usize = 16;
 
 /// Maximum pixel length on the longer edge when rasterizing a PDF preview page (960 pt × 2x Retina).
-pub const PDF_PREVIEW_MAX_EDGE_PX: u32 = 1_920;
+const PDF_PREVIEW_MAX_EDGE_PX: u32 = 1_920;
 
 /// Maximum PDF file size accepted for Quick Look preview (matches Rune's 64 MiB CoreGraphics cap).
-pub const PDF_PREVIEW_MAX_BYTES: usize = PdfPreview::MAX_INPUT_BYTES;
+const PDF_PREVIEW_MAX_BYTES: usize = PdfPreview::MAX_INPUT_BYTES;
 
 /// High-level preview rendering classification for a filesystem entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -719,6 +719,32 @@ pub struct PreviewOutcome {
     pub payload: PreviewPayload,
 }
 
+impl PreviewOutcome {
+    fn new(path: &Path, kind_label: &str, file_size: Option<u64>, payload: PreviewPayload) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            kind_label: kind_label.to_owned(),
+            file_size,
+            payload,
+        }
+    }
+
+    fn error(path: &Path, kind_label: &str, file_size: Option<u64>, message: String) -> Self {
+        Self::new(path, kind_label, file_size, PreviewPayload::Error(message))
+    }
+
+    fn metadata_fallback(
+        path: &Path,
+        kind_label: &str,
+        file_size: Option<u64>,
+        mut meta: MetadataPreview,
+        note: String,
+    ) -> Self {
+        meta.note = Some(note);
+        Self::new(path, kind_label, file_size, PreviewPayload::Metadata(meta))
+    }
+}
+
 /// Concrete payload produced by the off-thread preview loader.
 #[derive(Clone, Debug)]
 pub enum PreviewPayload {
@@ -1073,7 +1099,7 @@ struct ZipCentralDirectorySpec {
 
 /// Inspects a `.zip` file off-thread by reading only its Central Directory under strict bounds.
 #[must_use]
-pub fn load_zip_preview(
+fn load_zip_preview(
     path: &Path,
     kind_label: &'static str,
     home_dir: Option<&Path>,
@@ -1082,12 +1108,7 @@ pub fn load_zip_preview(
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) => {
-            return PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: None,
-                payload: PreviewPayload::Error(format_read_error(path, &err)),
-            };
+            return PreviewOutcome::error(path, kind_label, None, format_read_error(path, &err));
         }
     };
 
@@ -1098,12 +1119,12 @@ pub fn load_zip_preview(
         ARCHIVE_PREVIEW_MAX_ENTRIES,
         ARCHIVE_CD_MAX_BYTES,
     ) {
-        Ok(archive) => PreviewOutcome {
-            path: path.to_path_buf(),
-            kind_label: kind_label.to_owned(),
+        Ok(archive) => PreviewOutcome::new(
+            path,
+            kind_label,
             file_size,
-            payload: PreviewPayload::Archive(archive),
-        },
+            PreviewPayload::Archive(archive),
+        ),
         Err(ZipReadError::Invalid(reason)) => load_metadata_outcome(
             path,
             EntryKind::File,
@@ -1112,12 +1133,9 @@ pub fn load_zip_preview(
             now,
             Some(format!("Unable to inspect ZIP archive: {reason}.")),
         ),
-        Err(ZipReadError::Io(err)) => PreviewOutcome {
-            path: path.to_path_buf(),
-            kind_label: kind_label.to_owned(),
-            file_size,
-            payload: PreviewPayload::Error(format_read_error(path, &err)),
-        },
+        Err(ZipReadError::Io(err)) => {
+            PreviewOutcome::error(path, kind_label, file_size, format_read_error(path, &err))
+        }
     }
 }
 
@@ -1517,18 +1535,21 @@ pub fn format_thousands(n: u64) -> String {
     out
 }
 
+fn format_count(count: u64, singular: &str, plural: &str) -> String {
+    let noun = if count == 1 { singular } else { plural };
+    format!("{} {noun}", format_thousands(count))
+}
+
 /// Formats an item count with singular/plural noun and thousands separators (e.g., `1 item`, `2,000 items`).
 #[must_use]
 pub fn format_item_count(count: u64) -> String {
-    let noun = if count == 1 { "item" } else { "items" };
-    format!("{} {noun}", format_thousands(count))
+    format_count(count, "item", "items")
 }
 
 /// Formats a PDF page count with singular/plural noun and thousands separators (e.g., `1 page`, `12 pages`).
 #[must_use]
-pub fn format_page_count(count: usize) -> String {
-    let noun = if count == 1 { "page" } else { "pages" };
-    format!("{} {noun}", format_thousands(count as u64))
+fn format_page_count(count: usize) -> String {
+    format_count(count as u64, "page", "pages")
 }
 
 /// Formats a media duration or playback position as `M:SS` or `H:MM:SS` (e.g., `0:34`, `1:02:05`).
@@ -1575,11 +1596,10 @@ pub fn synth_pcm_wav_bytes(sample_rate: u32, frame_count: usize) -> Vec<u8> {
 
 /// Formats a diff file/line summary for the Quick Look subtitle (e.g., `2 files • +14 −6`).
 #[must_use]
-pub fn format_diff_summary(file_count: usize, additions: usize, deletions: usize) -> String {
-    let noun = if file_count == 1 { "file" } else { "files" };
+fn format_diff_summary(file_count: usize, additions: usize, deletions: usize) -> String {
     format!(
-        "{} {noun} • +{} −{}",
-        format_thousands(file_count as u64),
+        "{} • +{} −{}",
+        format_count(file_count as u64, "file", "files"),
         format_thousands(additions as u64),
         format_thousands(deletions as u64)
     )
@@ -1587,7 +1607,7 @@ pub fn format_diff_summary(file_count: usize, additions: usize, deletions: usize
 
 /// Returns `true` when `source` contains at least one ANSI CSI escape prefix (`ESC [`).
 #[must_use]
-pub fn contains_ansi_csi(source: &str) -> bool {
+fn contains_ansi_csi(source: &str) -> bool {
     source.as_bytes().windows(2).any(|w| w == b"\x1b[")
 }
 
@@ -1641,60 +1661,31 @@ fn load_image_handoff(
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
-    let meta_outcome =
-        load_metadata_outcome(path, EntryKind::File, kind_label, home_dir, now, None);
-    match meta_outcome.payload {
-        PreviewPayload::Metadata(fallback_meta) => PreviewOutcome {
-            path: path.to_path_buf(),
-            kind_label: kind_label.to_owned(),
-            file_size: meta_outcome.file_size,
-            payload: PreviewPayload::StartImage { fallback_meta },
-        },
-        PreviewPayload::Error(err) => PreviewOutcome {
-            path: path.to_path_buf(),
-            kind_label: kind_label.to_owned(),
-            file_size: None,
-            payload: PreviewPayload::Error(err),
-        },
-        other => PreviewOutcome {
-            path: path.to_path_buf(),
-            kind_label: kind_label.to_owned(),
-            file_size: meta_outcome.file_size,
-            payload: other,
-        },
+    match load_file_metadata(path, EntryKind::File, kind_label, home_dir, now, None) {
+        Ok((fallback_meta, file_size)) => PreviewOutcome::new(
+            path,
+            kind_label,
+            file_size,
+            PreviewPayload::StartImage { fallback_meta },
+        ),
+        Err(err) => PreviewOutcome::error(path, kind_label, None, err),
     }
 }
 
 /// Probes a local media file off the UI thread via AVFoundation (`rune::probe_media`) without
 /// creating a `Player`, falling back to structured metadata on unreadable, corrupt, or zero-track files.
 #[must_use]
-pub fn load_media_preview(
+fn load_media_preview(
     path: &Path,
     kind_label: &'static str,
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
-    let meta_outcome =
-        load_metadata_outcome(path, EntryKind::File, kind_label, home_dir, now, None);
-    let (mut fallback_meta, file_size) = match meta_outcome.payload {
-        PreviewPayload::Metadata(meta) => (meta, meta_outcome.file_size),
-        PreviewPayload::Error(err) => {
-            return PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: None,
-                payload: PreviewPayload::Error(err),
-            };
-        }
-        other => {
-            return PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: meta_outcome.file_size,
-                payload: other,
-            };
-        }
-    };
+    let (fallback_meta, file_size) =
+        match load_file_metadata(path, EntryKind::File, kind_label, home_dir, now, None) {
+            Ok(res) => res,
+            Err(err) => return PreviewOutcome::error(path, kind_label, None, err),
+        };
 
     match probe_media(path) {
         Ok(info) => {
@@ -1703,46 +1694,42 @@ pub fn load_media_preview(
             } else if info.has_sound {
                 MediaKind::Audio
             } else {
-                fallback_meta.note = Some(
+                return PreviewOutcome::metadata_fallback(
+                    path,
+                    kind_label,
+                    file_size,
+                    fallback_meta,
                     "Unable to preview media: file contains no playable video or audio track."
                         .to_owned(),
                 );
-                return PreviewOutcome {
-                    path: path.to_path_buf(),
-                    kind_label: kind_label.to_owned(),
-                    file_size,
-                    payload: PreviewPayload::Metadata(fallback_meta),
-                };
             };
 
-            PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
+            PreviewOutcome::new(
+                path,
+                kind_label,
                 file_size,
-                payload: PreviewPayload::Media(Box::new(MediaLoaded {
+                PreviewPayload::Media(Box::new(MediaLoaded {
                     kind,
                     duration: info.duration,
                     natural_size: info.natural_size,
                     has_sound: info.has_sound,
                     fallback_meta,
                 })),
-            }
+            )
         }
-        Err(err) => {
-            fallback_meta.note = Some(format!("Unable to preview media: {err}"));
-            PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size,
-                payload: PreviewPayload::Metadata(fallback_meta),
-            }
-        }
+        Err(err) => PreviewOutcome::metadata_fallback(
+            path,
+            kind_label,
+            file_size,
+            fallback_meta,
+            format!("Unable to preview media: {err}"),
+        ),
     }
 }
 
 /// Opens a bounded PDF file off the UI thread and rasterizes its first page for Quick Look.
 #[must_use]
-pub fn load_pdf_preview(
+fn load_pdf_preview(
     path: &Path,
     kind_label: &'static str,
     home_dir: Option<&Path>,
@@ -1758,47 +1745,26 @@ fn load_pdf_preview_with_limit(
     now: SystemTime,
     max_bytes: usize,
 ) -> PreviewOutcome {
-    let meta_outcome =
-        load_metadata_outcome(path, EntryKind::File, kind_label, home_dir, now, None);
-    let (mut fallback_meta, file_size) = match meta_outcome.payload {
-        PreviewPayload::Metadata(meta) => (meta, meta_outcome.file_size),
-        PreviewPayload::Error(err) => {
-            return PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: None,
-                payload: PreviewPayload::Error(err),
-            };
-        }
-        other => {
-            return PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: meta_outcome.file_size,
-                payload: other,
-            };
-        }
-    };
+    let (fallback_meta, file_size) =
+        match load_file_metadata(path, EntryKind::File, kind_label, home_dir, now, None) {
+            Ok(res) => res,
+            Err(err) => return PreviewOutcome::error(path, kind_label, None, err),
+        };
 
     if file_size.is_some_and(|len| len > max_bytes as u64) {
-        fallback_meta.note = Some(pdf_size_limit_note(max_bytes));
-        return PreviewOutcome {
-            path: path.to_path_buf(),
-            kind_label: kind_label.to_owned(),
+        return PreviewOutcome::metadata_fallback(
+            path,
+            kind_label,
             file_size,
-            payload: PreviewPayload::Metadata(fallback_meta),
-        };
+            fallback_meta,
+            pdf_size_limit_note(max_bytes),
+        );
     }
 
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) => {
-            return PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: None,
-                payload: PreviewPayload::Error(format_read_error(path, &err)),
-            };
+            return PreviewOutcome::error(path, kind_label, None, format_read_error(path, &err));
         }
     };
     let mut bytes = Vec::with_capacity(
@@ -1811,84 +1777,76 @@ fn load_pdf_preview_with_limit(
         .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
     {
-        return PreviewOutcome {
-            path: path.to_path_buf(),
-            kind_label: kind_label.to_owned(),
-            file_size: None,
-            payload: PreviewPayload::Error(format_read_error(path, &err)),
-        };
+        return PreviewOutcome::error(path, kind_label, None, format_read_error(path, &err));
     }
 
     if bytes.len() > max_bytes {
-        fallback_meta.note = Some(pdf_size_limit_note(max_bytes));
-        return PreviewOutcome {
-            path: path.to_path_buf(),
-            kind_label: kind_label.to_owned(),
-            file_size: file_size
-                .filter(|&len| len > max_bytes as u64)
-                .or(Some(bytes.len() as u64)),
-            payload: PreviewPayload::Metadata(fallback_meta),
-        };
+        let reported_size = file_size
+            .filter(|&len| len > max_bytes as u64)
+            .or(Some(bytes.len() as u64));
+        return PreviewOutcome::metadata_fallback(
+            path,
+            kind_label,
+            reported_size,
+            fallback_meta,
+            pdf_size_limit_note(max_bytes),
+        );
     }
 
     let doc = match PdfPreview::open(Arc::from(bytes)) {
         Ok(doc) => Arc::new(doc),
         Err(err) => {
-            fallback_meta.note = Some(pdf_error_note(&err));
-            return PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
+            return PreviewOutcome::metadata_fallback(
+                path,
+                kind_label,
                 file_size,
-                payload: PreviewPayload::Metadata(fallback_meta),
-            };
+                fallback_meta,
+                pdf_error_note(&err),
+            );
         }
     };
 
     let page_count = doc.page_count();
     if page_count == 0 {
-        fallback_meta.note = Some(pdf_error_note(&PdfPreviewError::InvalidPdf));
-        return PreviewOutcome {
-            path: path.to_path_buf(),
-            kind_label: kind_label.to_owned(),
+        return PreviewOutcome::metadata_fallback(
+            path,
+            kind_label,
             file_size,
-            payload: PreviewPayload::Metadata(fallback_meta),
-        };
+            fallback_meta,
+            pdf_error_note(&PdfPreviewError::InvalidPdf),
+        );
     }
 
     let page_image = match doc.rasterize(0, PDF_PREVIEW_MAX_EDGE_PX) {
         Ok(img) => img,
         Err(err) => {
-            fallback_meta.note = Some(pdf_error_note(&err));
-            return PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
+            return PreviewOutcome::metadata_fallback(
+                path,
+                kind_label,
                 file_size,
-                payload: PreviewPayload::Metadata(fallback_meta),
-            };
+                fallback_meta,
+                pdf_error_note(&err),
+            );
         }
     };
 
-    PreviewOutcome {
-        path: path.to_path_buf(),
-        kind_label: kind_label.to_owned(),
+    PreviewOutcome::new(
+        path,
+        kind_label,
         file_size,
-        payload: PreviewPayload::Pdf(Box::new(PdfLoaded {
+        PreviewPayload::Pdf(Box::new(PdfLoaded {
             doc,
             page_count,
             page_index: 0,
             page_image,
             fallback_meta,
         })),
-    }
+    )
 }
 
 /// Rasterizes a single zero-based PDF page off the UI thread for on-demand pagination.
 #[must_use]
-pub fn rasterize_pdf_page(
-    path: PathBuf,
-    doc: Arc<PdfPreview>,
-    page_index: usize,
-) -> PdfPageOutcome {
+pub fn rasterize_pdf_page(path: PathBuf, doc: &PdfPreview, page_index: usize) -> PdfPageOutcome {
     let result = doc
         .rasterize(page_index, PDF_PREVIEW_MAX_EDGE_PX)
         .map_err(|err| err.to_string());
@@ -2043,7 +2001,7 @@ fn read_bounded_utf8_text(
 
 /// Reads up to `TEXT_PREVIEW_MAX_BYTES` from a Markdown file and discovers bounded local images.
 #[must_use]
-pub fn load_markdown_preview(
+fn load_markdown_preview(
     path: &Path,
     kind_label: &'static str,
     home_dir: Option<&Path>,
@@ -2058,18 +2016,18 @@ pub fn load_markdown_preview(
         } => {
             let local_images = extract_local_markdown_images(path.parent(), &source);
             let shown_bytes = source.len();
-            PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: Some(total_bytes),
-                payload: PreviewPayload::Markdown(MarkdownLoaded {
+            PreviewOutcome::new(
+                path,
+                kind_label,
+                Some(total_bytes),
+                PreviewPayload::Markdown(MarkdownLoaded {
                     source: Arc::from(source),
                     total_bytes,
                     shown_bytes,
                     truncated,
                     local_images,
                 }),
-            }
+            )
         }
     }
 }
@@ -2221,7 +2179,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 /// Reads up to `TEXT_PREVIEW_MAX_BYTES` from a standalone Mermaid file off the UI thread.
 #[must_use]
-pub fn load_mermaid_preview(
+fn load_mermaid_preview(
     path: &Path,
     kind_label: &'static str,
     home_dir: Option<&Path>,
@@ -2235,17 +2193,17 @@ pub fn load_mermaid_preview(
             truncated,
         } => {
             let shown_bytes = source.len();
-            PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: Some(total_bytes),
-                payload: PreviewPayload::Mermaid(MermaidLoaded {
+            PreviewOutcome::new(
+                path,
+                kind_label,
+                Some(total_bytes),
+                PreviewPayload::Mermaid(MermaidLoaded {
                     source: Arc::from(source),
                     total_bytes,
                     shown_bytes,
                     truncated,
                 }),
-            }
+            )
         }
     }
 }
@@ -2254,7 +2212,7 @@ pub fn load_mermaid_preview(
 ///
 /// Falls back cleanly to syntax-highlighted text when the file parses to zero diff entries.
 #[must_use]
-pub fn load_diff_preview(
+fn load_diff_preview(
     path: &Path,
     kind_label: &'static str,
     home_dir: Option<&Path>,
@@ -2271,21 +2229,21 @@ pub fn load_diff_preview(
             if files.is_empty() {
                 let lang = Lang::from_name("diff").unwrap_or(Lang::PLAIN);
                 let preview = highlight_text_source(&source, lang, total_bytes, truncated);
-                return PreviewOutcome {
-                    path: path.to_path_buf(),
-                    kind_label: kind_label.to_owned(),
-                    file_size: Some(total_bytes),
-                    payload: PreviewPayload::Text(preview),
-                };
+                return PreviewOutcome::new(
+                    path,
+                    kind_label,
+                    Some(total_bytes),
+                    PreviewPayload::Text(preview),
+                );
             }
             let file_count = files.len();
             let (additions, deletions) = count_diff_lines(&files);
             let shown_bytes = source.len();
-            PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: Some(total_bytes),
-                payload: PreviewPayload::Diff(Box::new(DiffLoaded {
+            PreviewOutcome::new(
+                path,
+                kind_label,
+                Some(total_bytes),
+                PreviewPayload::Diff(Box::new(DiffLoaded {
                     files,
                     file_count,
                     additions,
@@ -2294,14 +2252,34 @@ pub fn load_diff_preview(
                     shown_bytes,
                     truncated,
                 })),
-            }
+            )
         }
     }
 }
 
+fn build_ansi_log_outcome(
+    path: &Path,
+    kind_label: &str,
+    source: &str,
+    total_bytes: u64,
+    truncated: bool,
+) -> PreviewOutcome {
+    PreviewOutcome::new(
+        path,
+        kind_label,
+        Some(total_bytes),
+        PreviewPayload::AnsiLog(Box::new(AnsiLogLoaded {
+            log: AnsiLog::parse(source),
+            total_bytes,
+            shown_bytes: source.len(),
+            truncated,
+        })),
+    )
+}
+
 /// Reads and parses up to `TEXT_PREVIEW_MAX_BYTES` from an ANSI-colored log file off the UI thread.
 #[must_use]
-pub fn load_ansi_log_preview(
+fn load_ansi_log_preview(
     path: &Path,
     kind_label: &'static str,
     home_dir: Option<&Path>,
@@ -2313,27 +2291,13 @@ pub fn load_ansi_log_preview(
             source,
             total_bytes,
             truncated,
-        } => {
-            let shown_bytes = source.len();
-            let log = AnsiLog::parse(&source);
-            PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: Some(total_bytes),
-                payload: PreviewPayload::AnsiLog(Box::new(AnsiLogLoaded {
-                    log,
-                    total_bytes,
-                    shown_bytes,
-                    truncated,
-                })),
-            }
-        }
+        } => build_ansi_log_outcome(path, kind_label, &source, total_bytes, truncated),
     }
 }
 
 /// Reads up to `TEXT_PREVIEW_MAX_BYTES` from `path`, falling back to binary metadata if needed.
 #[must_use]
-pub fn load_text_or_binary_preview(
+fn load_text_or_binary_preview(
     path: &Path,
     lang: Lang,
     kind_label: &'static str,
@@ -2348,27 +2312,15 @@ pub fn load_text_or_binary_preview(
             truncated,
         } => {
             if lang == Lang::PLAIN && contains_ansi_csi(&source) {
-                let shown_bytes = source.len();
-                let log = AnsiLog::parse(&source);
-                return PreviewOutcome {
-                    path: path.to_path_buf(),
-                    kind_label: "ANSI log".to_owned(),
-                    file_size: Some(total_bytes),
-                    payload: PreviewPayload::AnsiLog(Box::new(AnsiLogLoaded {
-                        log,
-                        total_bytes,
-                        shown_bytes,
-                        truncated,
-                    })),
-                };
+                return build_ansi_log_outcome(path, "ANSI log", &source, total_bytes, truncated);
             }
             let preview = highlight_text_source(&source, lang, total_bytes, truncated);
-            PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: Some(total_bytes),
-                payload: PreviewPayload::Text(preview),
-            }
+            PreviewOutcome::new(
+                path,
+                kind_label,
+                Some(total_bytes),
+                PreviewPayload::Text(preview),
+            )
         }
     }
 }
@@ -2515,27 +2467,17 @@ fn build_highlighted_line(
     }
 }
 
-/// Gathers filesystem metadata (size, modified time, POSIX mode, bounded dir count) off-thread.
-#[must_use]
-pub fn load_metadata_outcome(
+fn load_file_metadata(
     path: &Path,
     entry_kind: EntryKind,
     kind_label: &str,
     home_dir: Option<&Path>,
     now: SystemTime,
     note: Option<String>,
-) -> PreviewOutcome {
-    let metadata = match fs::metadata(path).or_else(|_| fs::symlink_metadata(path)) {
-        Ok(meta) => meta,
-        Err(err) => {
-            return PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: None,
-                payload: PreviewPayload::Error(format_read_error(path, &err)),
-            };
-        }
-    };
+) -> Result<(MetadataPreview, Option<u64>), String> {
+    let metadata = fs::metadata(path)
+        .or_else(|_| fs::symlink_metadata(path))
+        .map_err(|err| format_read_error(path, &err))?;
 
     let file_size = if entry_kind == EntryKind::File {
         Some(metadata.len())
@@ -2555,11 +2497,8 @@ pub fn load_metadata_outcome(
         EntryKind::AppBundle | EntryKind::File => None,
     };
 
-    PreviewOutcome {
-        path: path.to_path_buf(),
-        kind_label: kind_label.to_owned(),
-        file_size,
-        payload: PreviewPayload::Metadata(MetadataPreview {
+    Ok((
+        MetadataPreview {
             kind_label: kind_label.to_owned(),
             size_label,
             modified_label,
@@ -2567,7 +2506,26 @@ pub fn load_metadata_outcome(
             item_count_label,
             display_path: zfs::abbreviate_home(path, home_dir),
             note,
-        }),
+        },
+        file_size,
+    ))
+}
+
+/// Gathers filesystem metadata (size, modified time, POSIX mode, bounded dir count) off-thread.
+#[must_use]
+fn load_metadata_outcome(
+    path: &Path,
+    entry_kind: EntryKind,
+    kind_label: &str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+    note: Option<String>,
+) -> PreviewOutcome {
+    match load_file_metadata(path, entry_kind, kind_label, home_dir, now, note) {
+        Ok((meta, file_size)) => {
+            PreviewOutcome::new(path, kind_label, file_size, PreviewPayload::Metadata(meta))
+        }
+        Err(err) => PreviewOutcome::error(path, kind_label, None, err),
     }
 }
 
@@ -2581,16 +2539,18 @@ fn count_directory_items_bounded(dir: &Path) -> Option<String> {
         }
         count += 1;
         if count > DIR_COUNT_LIMIT {
-            return Some(format!("{DIR_COUNT_LIMIT}+ items"));
+            return Some(format!(
+                "{}+ items",
+                format_thousands(DIR_COUNT_LIMIT as u64)
+            ));
         }
     }
-    let noun = if count == 1 { "item" } else { "items" };
-    Some(format!("{count} {noun}"))
+    Some(format_item_count(count as u64))
 }
 
 /// Formats UNIX permission bits as `rwxr-xr-x (0755)`.
 #[must_use]
-pub fn format_posix_permissions(mode: u32) -> String {
+fn format_posix_permissions(mode: u32) -> String {
     let bits = mode & 0o777;
     let mut text = String::with_capacity(16);
     for shift in [6, 3, 0] {
@@ -3352,7 +3312,7 @@ mod tests {
                 );
 
                 // Page 1 is landscape 300x200 -> width is longer edge (1920), width > height
-                let page1 = rasterize_pdf_page(pdf_path.clone(), Arc::clone(&loaded.doc), 1);
+                let page1 = rasterize_pdf_page(pdf_path.clone(), &loaded.doc, 1);
                 assert_eq!(page1.page_index, 1);
                 let img1 = page1.result.expect("page 1 rasterization");
                 assert_eq!(img1.width, PDF_PREVIEW_MAX_EDGE_PX);

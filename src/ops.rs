@@ -219,7 +219,7 @@ pub fn unique_sibling_path(dst_dir: &Path, name: &str, is_dir: bool) -> PathBuf 
 
 /// Splits `name` into `(stem, suffix)` preserving file extensions and macOS `.app` suffixes.
 #[must_use]
-pub fn split_name_for_duplicate(name: &str, is_dir: bool) -> (&str, &str) {
+fn split_name_for_duplicate(name: &str, is_dir: bool) -> (&str, &str) {
     if is_dir {
         if zp_fs::is_app_bundle_name(name) {
             let split_at = name.len() - 4;
@@ -245,23 +245,8 @@ pub fn split_name_for_duplicate(name: &str, is_dir: bool) -> (&str, &str) {
 pub fn rename_selection_end(name: &str, kind: EntryKind) -> usize {
     match kind {
         EntryKind::Parent | EntryKind::Directory => name.len(),
-        EntryKind::AppBundle => {
-            if zp_fs::is_app_bundle_name(name) {
-                name.len() - 4
-            } else {
-                name.len()
-            }
-        }
-        EntryKind::File => {
-            if let Some(dot_idx) = name.rfind('.')
-                && dot_idx > 0
-                && dot_idx + 1 < name.len()
-            {
-                dot_idx
-            } else {
-                name.len()
-            }
-        }
+        EntryKind::AppBundle => split_name_for_duplicate(name, true).0.len(),
+        EntryKind::File => split_name_for_duplicate(name, false).0.len(),
     }
 }
 
@@ -279,11 +264,6 @@ pub fn validate_entry_name(raw: &str) -> Result<&str, String> {
         return Err("Name cannot contain '/' or NUL".to_owned());
     }
     Ok(trimmed)
-}
-
-/// Validates a candidate filename for inline renaming, returning the trimmed name on success.
-pub fn validate_rename_name(raw: &str) -> Result<&str, String> {
-    validate_entry_name(raw)
 }
 
 /// Computes a unique macOS Finder-style default new-folder name inside `parent_dir`
@@ -314,10 +294,6 @@ pub fn execute_create_folder(parent_dir: &Path, raw_name: &str) -> OpOutcome {
         Err(msg) => return OpOutcome::Error(msg),
     };
 
-    if folder_name_exists(parent_dir, trimmed) {
-        return OpOutcome::Error(format!("\"{trimmed}\" already exists"));
-    }
-
     let target = parent_dir.join(trimmed);
     match fs::create_dir(&target) {
         Ok(()) => OpOutcome::CreatedFolder { path: target },
@@ -329,6 +305,13 @@ pub fn execute_create_folder(parent_dir: &Path, raw_name: &str) -> OpOutcome {
             concise_io_error(&err)
         )),
     }
+}
+
+fn is_distinct_existing_entry(src_meta: &fs::Metadata, dst: &Path) -> bool {
+    let Ok(dst_meta) = fs::symlink_metadata(dst) else {
+        return false;
+    };
+    (src_meta.dev(), src_meta.ino()) != (dst_meta.dev(), dst_meta.ino())
 }
 
 /// Returns `true` when renaming `src` to `new_name` in its parent directory would collide with a
@@ -344,17 +327,13 @@ pub fn rename_would_collide(src: &Path, new_name: &str) -> bool {
     let Some(parent) = src.parent() else {
         return false;
     };
-    let dst = parent.join(new_name);
-    let Ok(dst_meta) = fs::symlink_metadata(&dst) else {
-        return false;
-    };
-    (src_meta.dev(), src_meta.ino()) != (dst_meta.dev(), dst_meta.ino())
+    is_distinct_existing_entry(&src_meta, &parent.join(new_name))
 }
 
 /// Executes an in-place rename of `src` to `new_name` within the same parent directory.
 #[must_use]
 pub fn execute_rename(src: &Path, new_name: &str) -> OpOutcome {
-    let trimmed = match validate_rename_name(new_name) {
+    let trimmed = match validate_entry_name(new_name) {
         Ok(name) => name,
         Err(msg) => return OpOutcome::Error(msg),
     };
@@ -379,9 +358,7 @@ pub fn execute_rename(src: &Path, new_name: &str) -> OpOutcome {
     }
 
     let dst = parent.join(trimmed);
-    if let Ok(dst_meta) = fs::symlink_metadata(&dst)
-        && (src_meta.dev(), src_meta.ino()) != (dst_meta.dev(), dst_meta.ino())
-    {
+    if is_distinct_existing_entry(&src_meta, &dst) {
         return OpOutcome::Error(format!("\"{trimmed}\" already exists"));
     }
 
@@ -547,28 +524,14 @@ fn perform_overwrite_transfer(
                 let _ = remove_entry(&stage);
                 Err(err)
             } else {
-                swap_into_target(&stage, target, &backup).inspect_err(|_| {
-                    let _ = remove_entry(&stage);
-                })
+                replace_with_backup(target, &backup, || fs::rename(&stage, target)).inspect_err(
+                    |_| {
+                        let _ = remove_entry(&stage);
+                    },
+                )
             }
         }
-        TransferKind::Move => {
-            if let Err(err) = fs::rename(target, &backup) {
-                Err(err)
-            } else {
-                match move_entry(src, target) {
-                    Ok(()) => {
-                        let _ = remove_entry(&backup);
-                        Ok(())
-                    }
-                    Err(err) => {
-                        let _ = remove_entry(target);
-                        let _ = fs::rename(&backup, target);
-                        Err(err)
-                    }
-                }
-            }
-        }
+        TransferKind::Move => replace_with_backup(target, &backup, || move_entry(src, target)),
     };
 
     match result {
@@ -585,14 +548,19 @@ fn perform_overwrite_transfer(
     }
 }
 
-fn swap_into_target(stage: &Path, target: &Path, backup: &Path) -> io::Result<()> {
+fn replace_with_backup(
+    target: &Path,
+    backup: &Path,
+    install: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     fs::rename(target, backup)?;
-    match fs::rename(stage, target) {
+    match install() {
         Ok(()) => {
             let _ = remove_entry(backup);
             Ok(())
         }
         Err(err) => {
+            let _ = remove_entry(target);
             let _ = fs::rename(backup, target);
             Err(err)
         }
@@ -1057,14 +1025,14 @@ mod tests {
     }
 
     #[test]
-    fn validate_rename_name_rejects_invalid_and_trims_valid_names() {
-        assert_eq!(validate_rename_name("  report.md  "), Ok("report.md"));
-        assert!(validate_rename_name("").is_err());
-        assert!(validate_rename_name("   ").is_err());
-        assert!(validate_rename_name(".").is_err());
-        assert!(validate_rename_name("..").is_err());
-        assert!(validate_rename_name("a/b").is_err());
-        assert!(validate_rename_name("bad\0name").is_err());
+    fn validate_entry_name_rejects_invalid_and_trims_valid_names() {
+        assert_eq!(validate_entry_name("  report.md  "), Ok("report.md"));
+        assert!(validate_entry_name("").is_err());
+        assert!(validate_entry_name("   ").is_err());
+        assert!(validate_entry_name(".").is_err());
+        assert!(validate_entry_name("..").is_err());
+        assert!(validate_entry_name("a/b").is_err());
+        assert!(validate_entry_name("bad\0name").is_err());
     }
 
     #[test]

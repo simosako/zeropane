@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use notify::{Config, Event, EventKind, FsEventWatcher, RecursiveMode, Watcher};
 
 /// Burst coalescing window applied once an FSEvents notification arrives.
-pub const COALESCE_WINDOW: Duration = Duration::from_millis(150);
+const COALESCE_WINDOW: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WatchedDir {

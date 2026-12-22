@@ -5,11 +5,12 @@
 //! `zeropane > Terminal App…` picker, while launching resolves only the single configured
 //! application on a background worker thread.
 
-use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::fs as zfs;
 
 /// Curated macOS terminal applications supported out of the box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -104,7 +105,7 @@ impl KnownTerminal {
 
     /// Launch argument strategy required by this terminal under `/usr/bin/open`.
     #[must_use]
-    pub const fn launch_strategy(self) -> LaunchStrategy {
+    const fn launch_strategy(self) -> LaunchStrategy {
         match self {
             Self::Alacritty => LaunchStrategy::AlacrittyWorkingDirectory,
             Self::Terminal
@@ -136,14 +137,14 @@ impl Default for TerminalPreference {
 impl TerminalPreference {
     /// Human-readable application name (e.g., `"Terminal"`, `"Ghostty"`, or custom bundle stem).
     #[must_use]
-    pub fn display_name(&self) -> Cow<'_, str> {
+    pub fn display_name(&self) -> &str {
         match self {
-            Self::Known(kind) => Cow::Borrowed(kind.display_name()),
+            Self::Known(kind) => kind.display_name(),
             Self::Custom(path) => path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
-                .map_or(Cow::Borrowed("Terminal"), Cow::Borrowed),
+                .unwrap_or("Terminal"),
         }
     }
 
@@ -185,17 +186,17 @@ impl TerminalPreference {
 
 /// Standard macOS application roots inspected during on-demand terminal scanning and lookup.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchRoots {
+struct SearchRoots {
     /// Directories checked first for macOS built-in utilities (`Terminal.app`).
-    pub system_utilities: Vec<PathBuf>,
+    system_utilities: Vec<PathBuf>,
     /// Directories checked for user and system-wide `.app` bundles.
-    pub applications: Vec<PathBuf>,
+    applications: Vec<PathBuf>,
 }
 
 impl SearchRoots {
     /// Builds standard macOS application search roots for `home_dir`.
     #[must_use]
-    pub fn macos_default(home_dir: Option<&Path>) -> Self {
+    fn macos_default(home_dir: Option<&Path>) -> Self {
         let mut applications = vec![PathBuf::from("/Applications")];
         if let Some(home) = home_dir {
             applications.push(home.join("Applications"));
@@ -222,7 +223,7 @@ pub struct TerminalOption {
 
 /// How `/usr/bin/open` passes a target working directory to the terminal application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LaunchStrategy {
+enum LaunchStrategy {
     /// Standard macOS bundle open: `open -a <app_path> <dir>`.
     OpenDirectoryArg,
     /// Alacritty requires an explicit working-directory flag:
@@ -265,25 +266,21 @@ impl std::error::Error for TerminalLaunchError {}
 
 /// Returns `true` when `path` syntactically names a macOS `.app` bundle with a non-empty stem.
 #[must_use]
-pub fn is_app_bundle_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-        && path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_some_and(|stem| !stem.is_empty())
+fn is_app_bundle_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(zfs::is_app_bundle_name)
 }
 
 /// Returns `true` when `path` is an existing macOS `.app` bundle directory on disk.
 #[must_use]
-pub fn is_existing_app_bundle(path: &Path) -> bool {
+fn is_existing_app_bundle(path: &Path) -> bool {
     is_app_bundle_path(path) && path.is_dir()
 }
 
 /// Resolves a curated terminal inside `roots` (2–3 `stat` calls, no directory scans).
 #[must_use]
-pub fn resolve_known_in_roots(kind: KnownTerminal, roots: &SearchRoots) -> Option<PathBuf> {
+fn resolve_known_in_roots(kind: KnownTerminal, roots: &SearchRoots) -> Option<PathBuf> {
     let bundle = kind.bundle_name();
     if kind == KnownTerminal::Terminal {
         for dir in &roots.system_utilities {
@@ -304,10 +301,7 @@ pub fn resolve_known_in_roots(kind: KnownTerminal, roots: &SearchRoots) -> Optio
 
 /// Resolves any [`TerminalPreference`] to its existing `.app` bundle path on disk.
 #[must_use]
-pub fn resolve_preference_in_roots(
-    pref: &TerminalPreference,
-    roots: &SearchRoots,
-) -> Option<PathBuf> {
+fn resolve_preference_in_roots(pref: &TerminalPreference, roots: &SearchRoots) -> Option<PathBuf> {
     match pref {
         TerminalPreference::Known(kind) => resolve_known_in_roots(*kind, roots),
         TerminalPreference::Custom(path) => is_existing_app_bundle(path).then(|| path.clone()),
@@ -329,7 +323,7 @@ pub fn scan_installed_terminals(
 
 /// Deterministic root-injected version of [`scan_installed_terminals`] for unit testing.
 #[must_use]
-pub fn scan_installed_terminals_in_roots(
+fn scan_installed_terminals_in_roots(
     current: &TerminalPreference,
     roots: &SearchRoots,
 ) -> Vec<TerminalOption> {
@@ -354,7 +348,7 @@ pub fn scan_installed_terminals_in_roots(
         let available = is_existing_app_bundle(path);
         items.push(TerminalOption {
             preference: TerminalPreference::Custom(path.clone()),
-            display_name: current.display_name().into_owned(),
+            display_name: current.display_name().to_owned(),
             app_path: available.then(|| path.clone()),
             available,
             is_default: false,
@@ -375,7 +369,7 @@ pub fn normalize_selected_app(
 }
 
 /// Deterministic root-injected version of [`normalize_selected_app`] for unit testing.
-pub fn normalize_selected_app_in_roots(
+fn normalize_selected_app_in_roots(
     path: &Path,
     roots: &SearchRoots,
 ) -> Result<TerminalPreference, String> {
@@ -402,7 +396,7 @@ pub fn normalize_selected_app_in_roots(
 
 /// Resolves the `/usr/bin/open` launch strategy for `pref` and its resolved `app_path`.
 #[must_use]
-pub fn launch_strategy_for(pref: &TerminalPreference, app_path: &Path) -> LaunchStrategy {
+fn launch_strategy_for(pref: &TerminalPreference, app_path: &Path) -> LaunchStrategy {
     match pref {
         TerminalPreference::Known(kind) => kind.launch_strategy(),
         TerminalPreference::Custom(_) => {
@@ -423,7 +417,7 @@ pub fn launch_strategy_for(pref: &TerminalPreference, app_path: &Path) -> Launch
 
 /// Constructs raw `OsString` arguments for `/usr/bin/open` without shell interpolation.
 #[must_use]
-pub fn build_open_args(app_path: &Path, dir: &Path, strategy: LaunchStrategy) -> Vec<OsString> {
+fn build_open_args(app_path: &Path, dir: &Path, strategy: LaunchStrategy) -> Vec<OsString> {
     match strategy {
         LaunchStrategy::OpenDirectoryArg => vec![
             OsString::from("-a"),
@@ -451,7 +445,7 @@ pub fn launch_in_terminal(
 }
 
 /// Deterministic root-injected version of [`launch_in_terminal`] for unit testing.
-pub fn launch_in_terminal_with_roots(
+fn launch_in_terminal_with_roots(
     pref: &TerminalPreference,
     dir: &Path,
     roots: &SearchRoots,
@@ -462,7 +456,7 @@ pub fn launch_in_terminal_with_roots(
         });
     }
 
-    let display_name = pref.display_name().into_owned();
+    let display_name = pref.display_name().to_owned();
     let Some(app_path) = resolve_preference_in_roots(pref, roots) else {
         return Err(TerminalLaunchError::AppNotFound { display_name });
     };

@@ -193,6 +193,162 @@ fn titlebar(p: Palette, state: &AppState, insets: rune::ChromeInsets, hair: f32)
         .child(controls)
 }
 
+fn entry_icon(p: Palette, kind: EntryKind, on_accent: bool) -> El {
+    match kind {
+        EntryKind::Parent | EntryKind::Directory => theme::folder_icon(if on_accent {
+            p.text_on_accent
+        } else {
+            p.icon_folder
+        }),
+        EntryKind::AppBundle => theme::app_icon(if on_accent {
+            p.text_on_accent
+        } else {
+            p.icon_app
+        }),
+        EntryKind::File => theme::file_icon(if on_accent {
+            p.text_on_accent
+        } else {
+            p.icon_file
+        }),
+    }
+}
+
+fn toggle_pill_button(
+    p: Palette,
+    key: &'static str,
+    caption: &'static str,
+    label: &'static str,
+    active: bool,
+    hair: f32,
+    on_press: fn(&mut AppState, &mut rune::Tx),
+) -> El {
+    let border = if active { p.active_accent } else { p.border };
+    let fill = if active {
+        p.preview_badge_hover
+    } else {
+        p.preview_badge_bg
+    };
+    let text_color = if active {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    el().key(key)
+        .role("button")
+        .label(label)
+        .checked(active)
+        .focusable(true)
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(5.0)
+        .fill(fill)
+        .hover(p.preview_badge_hover)
+        .press(p.preview_badge_press)
+        .border_sides([hair, hair, hair, hair], border)
+        .on_press(on_press)
+        .child(
+            text(caption)
+                .font(theme::FONT_META)
+                .color(text_color)
+                .a11y_hidden(),
+        )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private widget builder taking explicit palette/key/a11y/action fields"
+)]
+fn badge_action_button(
+    p: Palette,
+    key: &'static str,
+    caption: &'static str,
+    label: &'static str,
+    enabled: bool,
+    text_color: Color,
+    hair: f32,
+    on_press: fn(&mut AppState, &mut rune::Tx),
+) -> El {
+    let mut btn = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(enabled)
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(5.0)
+        .fill(p.preview_badge_bg)
+        .border_sides([hair, hair, hair, hair], p.border)
+        .child(
+            text(caption)
+                .font(theme::FONT_META)
+                .color(if enabled { text_color } else { p.text_muted })
+                .a11y_hidden(),
+        );
+    if enabled {
+        btn = btn
+            .hover(p.preview_badge_hover)
+            .press(p.preview_badge_press)
+            .on_press(on_press);
+    }
+    btn
+}
+
+fn popover_empty_row(p: Palette, key: &'static str, message: &'static str) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .px(14.0)
+        .py(8.0)
+        .child(text(message).font(theme::FONT_META).color(p.text_muted))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private popover footer builder taking explicit palette/key/a11y/action fields"
+)]
+fn popover_footer_button(
+    p: Palette,
+    footer_key: &'static str,
+    btn_key: &'static str,
+    label: &'static str,
+    leading: El,
+    hint: &'static str,
+    hair: f32,
+    on_press: fn(&mut AppState, &mut rune::Tx),
+) -> El {
+    el().key(footer_key)
+        .w_full()
+        .px(6.0)
+        .py(6.0)
+        .border_sides([hair, 0.0, 0.0, 0.0], p.border_subtle)
+        .child(
+            row()
+                .key(btn_key)
+                .role("button")
+                .label(label)
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .center_y()
+                .justify_between()
+                .radius(5.0)
+                .fill(p.pane_bg)
+                .hover(p.row_hover)
+                .press(p.row_press)
+                .border_sides([hair, hair, hair, hair], p.border_subtle)
+                .on_press(on_press)
+                .child(leading)
+                .child(
+                    text(hint)
+                        .font(theme::FONT_META)
+                        .color(p.text_muted)
+                        .a11y_hidden(),
+                ),
+        )
+}
+
 fn bookmarks_backdrop() -> El {
     el().key("bookmarks-backdrop")
         .w_full()
@@ -358,18 +514,11 @@ fn bookmarks_popover_card(
         .child(popover_section_label(p, "BOOKMARKS"));
 
     if state.bookmarks.is_empty() {
-        list = list.child(
-            row()
-                .key("bookmarks-empty")
-                .w_full()
-                .px(14.0)
-                .py(8.0)
-                .child(
-                    text("No bookmarks yet — press ⌘D to add current folder")
-                        .font(theme::FONT_META)
-                        .color(p.text_muted),
-                ),
-        );
+        list = list.child(popover_empty_row(
+            p,
+            "bookmarks-empty",
+            "No bookmarks yet — press ⌘D to add current folder",
+        ));
     } else {
         let qa_len = popover.quick_access.len();
         for (bm_idx, path) in state.bookmarks.iter().enumerate() {
@@ -500,48 +649,26 @@ fn bookmarks_popover_card(
     } else {
         "Bookmark Current Folder"
     };
-    let footer = el()
-        .key("bookmarks-popover-footer")
-        .w_full()
-        .px(6.0)
-        .py(6.0)
-        .border_sides([hair, 0.0, 0.0, 0.0], p.border_subtle)
-        .child(
-            row()
-                .key("bookmarks-toggle-current")
-                .role("button")
-                .label(toggle_label)
-                .w_full()
-                .h(28.0)
-                .px(10.0)
-                .center_y()
-                .justify_between()
-                .radius(5.0)
-                .fill(p.pane_bg)
-                .hover(p.row_hover)
-                .press(p.row_press)
-                .border_sides([hair, hair, hair, hair], p.border_subtle)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    let _ = s.toggle_bookmark_active(tx);
-                })
-                .child(
-                    row()
-                        .center_y()
-                        .gap(6.0)
-                        .child(theme::bookmark_icon(p.active_accent, is_bookmarked))
-                        .child(
-                            text(toggle_label)
-                                .font(theme::FONT_META)
-                                .color(p.text_primary),
-                        ),
-                )
-                .child(
-                    text("⌘D")
-                        .font(theme::FONT_META)
-                        .color(p.text_muted)
-                        .a11y_hidden(),
-                ),
-        );
+    let footer = popover_footer_button(
+        p,
+        "bookmarks-popover-footer",
+        "bookmarks-toggle-current",
+        toggle_label,
+        row()
+            .center_y()
+            .gap(6.0)
+            .child(theme::bookmark_icon(p.active_accent, is_bookmarked))
+            .child(
+                text(toggle_label)
+                    .font(theme::FONT_META)
+                    .color(p.text_primary),
+            ),
+        "⌘D",
+        hair,
+        |s, tx| {
+            let _ = s.toggle_bookmark_active(tx);
+        },
+    );
 
     col()
         .key("bookmarks-popover")
@@ -622,31 +749,17 @@ fn terminal_picker_card(
         .scroll(ScrollSpec::default());
 
     if picker.loading {
-        list = list.child(
-            row()
-                .key("terminal-picker-loading")
-                .w_full()
-                .px(14.0)
-                .py(8.0)
-                .child(
-                    text("Scanning installed terminals…")
-                        .font(theme::FONT_META)
-                        .color(p.text_muted),
-                ),
-        );
+        list = list.child(popover_empty_row(
+            p,
+            "terminal-picker-loading",
+            "Scanning installed terminals…",
+        ));
     } else if picker.items.is_empty() {
-        list = list.child(
-            row()
-                .key("terminal-picker-empty")
-                .w_full()
-                .px(14.0)
-                .py(8.0)
-                .child(
-                    text("No terminals found")
-                        .font(theme::FONT_META)
-                        .color(p.text_muted),
-                ),
-        );
+        list = list.child(popover_empty_row(
+            p,
+            "terminal-picker-empty",
+            "No terminals found",
+        ));
     } else {
         list = list.child(popover_section_label(p, "INSTALLED TERMINALS"));
         for (idx, item) in picker.items.iter().enumerate() {
@@ -773,42 +886,18 @@ fn terminal_picker_card(
         }
     }
 
-    let footer = el()
-        .key("terminal-picker-footer")
-        .w_full()
-        .px(6.0)
-        .py(6.0)
-        .border_sides([hair, 0.0, 0.0, 0.0], p.border_subtle)
-        .child(
-            row()
-                .key("terminal-picker-choose-other")
-                .role("button")
-                .label("Choose Other Application")
-                .w_full()
-                .h(28.0)
-                .px(10.0)
-                .center_y()
-                .justify_between()
-                .radius(5.0)
-                .fill(p.pane_bg)
-                .hover(p.row_hover)
-                .press(p.row_press)
-                .border_sides([hair, hair, hair, hair], p.border_subtle)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    s.choose_custom_terminal_app(tx);
-                })
-                .child(
-                    text("Choose Other…")
-                        .font(theme::FONT_META)
-                        .color(p.text_primary),
-                )
-                .child(
-                    text(".app")
-                        .font(theme::FONT_META)
-                        .color(p.text_muted)
-                        .a11y_hidden(),
-                ),
-        );
+    let footer = popover_footer_button(
+        p,
+        "terminal-picker-footer",
+        "terminal-picker-choose-other",
+        "Choose Other Application",
+        text("Choose Other…")
+            .font(theme::FONT_META)
+            .color(p.text_primary),
+        ".app",
+        hair,
+        AppState::choose_custom_terminal_app,
+    );
 
     col()
         .key("terminal-picker-popover")
@@ -974,11 +1063,7 @@ fn preview_pane_shell(
 }
 
 fn preview_header(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: f32) -> El {
-    let icon = match preview.entry_kind {
-        EntryKind::Parent | EntryKind::Directory => theme::folder_icon(p.icon_folder),
-        EntryKind::AppBundle => theme::app_icon(p.icon_app),
-        EntryKind::File => theme::file_icon(p.icon_file),
-    };
+    let icon = entry_icon(p, preview.entry_kind, false);
     let title = format!("Quick Look: {}", preview.entry_name);
     let subtitle = preview.subtitle();
     let md_mode = match &preview.content {
@@ -1002,211 +1087,90 @@ fn preview_header(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: 
     let mut actions = row().key("quick-look-actions").center_y().gap(8.0);
     if let Some(mode) = md_mode {
         let is_source = mode == MarkdownViewMode::Source;
-        let mode_border = if is_source { p.active_accent } else { p.border };
-        let mode_fill = if is_source {
-            p.preview_badge_hover
-        } else {
-            p.preview_badge_bg
-        };
-        let mode_text_color = if is_source {
-            p.text_primary
-        } else {
-            p.text_secondary
-        };
-        let mode_label = if is_source {
+        let label = if is_source {
             "Raw Markdown Source: On (switch to Rendered)"
         } else {
             "Raw Markdown Source: Off (switch to Source)"
         };
-        actions = actions.child(
-            el().key("quick-look-md-mode")
-                .role("button")
-                .label(mode_label)
-                .checked(is_source)
-                .focusable(true)
-                .h(26.0)
-                .px(10.0)
-                .center()
-                .radius(5.0)
-                .fill(mode_fill)
-                .hover(p.preview_badge_hover)
-                .press(p.preview_badge_press)
-                .border_sides([hair, hair, hair, hair], mode_border)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    s.toggle_markdown_view_mode(tx);
-                })
-                .child(
-                    text("Source")
-                        .font(theme::FONT_META)
-                        .color(mode_text_color)
-                        .a11y_hidden(),
-                ),
-        );
+        actions = actions.child(toggle_pill_button(
+            p,
+            "quick-look-md-mode",
+            "Source",
+            label,
+            is_source,
+            hair,
+            AppState::toggle_markdown_view_mode,
+        ));
     }
 
     if let Some(mode) = mermaid_mode {
         let is_source = mode == MermaidViewMode::Source;
-        let mode_border = if is_source { p.active_accent } else { p.border };
-        let mode_fill = if is_source {
-            p.preview_badge_hover
-        } else {
-            p.preview_badge_bg
-        };
-        let mode_text_color = if is_source {
-            p.text_primary
-        } else {
-            p.text_secondary
-        };
-        let mode_label = if is_source {
+        let label = if is_source {
             "Raw Mermaid Source: On (switch to Rendered)"
         } else {
             "Raw Mermaid Source: Off (switch to Source)"
         };
-        actions = actions.child(
-            el().key("quick-look-mermaid-mode")
-                .role("button")
-                .label(mode_label)
-                .checked(is_source)
-                .focusable(true)
-                .h(26.0)
-                .px(10.0)
-                .center()
-                .radius(5.0)
-                .fill(mode_fill)
-                .hover(p.preview_badge_hover)
-                .press(p.preview_badge_press)
-                .border_sides([hair, hair, hair, hair], mode_border)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    s.toggle_mermaid_view_mode(tx);
-                })
-                .child(
-                    text("Source")
-                        .font(theme::FONT_META)
-                        .color(mode_text_color)
-                        .a11y_hidden(),
-                ),
-        );
+        actions = actions.child(toggle_pill_button(
+            p,
+            "quick-look-mermaid-mode",
+            "Source",
+            label,
+            is_source,
+            hair,
+            AppState::toggle_mermaid_view_mode,
+        ));
     }
 
     if let Some(mode) = diff_mode {
         let is_split = mode == DiffMode::Split;
-        let mode_border = if is_split { p.active_accent } else { p.border };
-        let mode_fill = if is_split {
-            p.preview_badge_hover
-        } else {
-            p.preview_badge_bg
-        };
-        let mode_text_color = if is_split {
-            p.text_primary
-        } else {
-            p.text_secondary
-        };
-        let mode_label = if is_split {
+        let label = if is_split {
             "Split Diff Layout: On (switch to Unified)"
         } else {
             "Split Diff Layout: Off (switch to Split)"
         };
-        actions = actions.child(
-            el().key("quick-look-diff-mode")
-                .role("button")
-                .label(mode_label)
-                .checked(is_split)
-                .focusable(true)
-                .h(26.0)
-                .px(10.0)
-                .center()
-                .radius(5.0)
-                .fill(mode_fill)
-                .hover(p.preview_badge_hover)
-                .press(p.preview_badge_press)
-                .border_sides([hair, hair, hair, hair], mode_border)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    s.toggle_diff_view_mode(tx);
-                })
-                .child(
-                    text("Split")
-                        .font(theme::FONT_META)
-                        .color(mode_text_color)
-                        .a11y_hidden(),
-                ),
-        );
+        actions = actions.child(toggle_pill_button(
+            p,
+            "quick-look-diff-mode",
+            "Split",
+            label,
+            is_split,
+            hair,
+            AppState::toggle_diff_view_mode,
+        ));
     }
 
     if show_wrap {
-        let wrap_border = if preview_wrap {
-            p.active_accent
-        } else {
-            p.border
-        };
-        let wrap_fill = if preview_wrap {
-            p.preview_badge_hover
-        } else {
-            p.preview_badge_bg
-        };
-        let wrap_text_color = if preview_wrap {
-            p.text_primary
-        } else {
-            p.text_secondary
-        };
-        let wrap_caption = if preview_wrap {
+        let caption = if preview_wrap {
             "Wrap: On"
         } else {
             "Wrap: Off"
         };
-        let wrap_label = if preview_wrap {
+        let label = if preview_wrap {
             "Line Wrap: On (Option+Z)"
         } else {
             "Line Wrap: Off (Option+Z)"
         };
-        actions = actions.child(
-            el().key("quick-look-wrap")
-                .role("button")
-                .label(wrap_label)
-                .checked(preview_wrap)
-                .focusable(true)
-                .h(26.0)
-                .px(10.0)
-                .center()
-                .radius(5.0)
-                .fill(wrap_fill)
-                .hover(p.preview_badge_hover)
-                .press(p.preview_badge_press)
-                .border_sides([hair, hair, hair, hair], wrap_border)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    s.toggle_preview_wrap(tx);
-                })
-                .child(
-                    text(wrap_caption)
-                        .font(theme::FONT_META)
-                        .color(wrap_text_color)
-                        .a11y_hidden(),
-                ),
-        );
+        actions = actions.child(toggle_pill_button(
+            p,
+            "quick-look-wrap",
+            caption,
+            label,
+            preview_wrap,
+            hair,
+            AppState::toggle_preview_wrap,
+        ));
     }
 
-    actions = actions.child(
-        el().key("quick-look-close")
-            .role("button")
-            .label("Close Preview")
-            .focusable(true)
-            .h(26.0)
-            .px(10.0)
-            .center()
-            .radius(5.0)
-            .fill(p.preview_badge_bg)
-            .hover(p.preview_badge_hover)
-            .press(p.preview_badge_press)
-            .border_sides([hair, hair, hair, hair], p.border)
-            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                s.close_preview(tx);
-            })
-            .child(
-                text("[Space] Close Preview")
-                    .font(theme::FONT_META)
-                    .color(p.text_secondary)
-                    .a11y_hidden(),
-            ),
-    );
+    actions = actions.child(badge_action_button(
+        p,
+        "quick-look-close",
+        "[Space] Close Preview",
+        "Close Preview",
+        true,
+        p.text_secondary,
+        hair,
+        AppState::close_preview,
+    ));
 
     row()
         .key("quick-look-header")
@@ -1349,26 +1313,12 @@ fn preview_text_body(
         .min_h(0.0);
 
     if text_preview.truncated {
-        let shown = fs::format_bytes(text_preview.shown_bytes as u64);
-        let total = fs::format_bytes(text_preview.total_bytes);
-        container = container.child(
-            row()
-                .key("quick-look-truncated")
-                .role("status")
-                .w_full()
-                .px(16.0)
-                .py(6.0)
-                .fill(p.preview_banner_bg)
-                .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
-                .child(
-                    text(format!(
-                        "Showing first {shown} of {total} (truncated for fast preview)"
-                    ))
-                    .font(theme::FONT_META)
-                    .color(p.preview_banner_text)
-                    .truncate(),
-                ),
-        );
+        container = container.child(preview_truncated_banner(
+            p,
+            text_preview.shown_bytes,
+            text_preview.total_bytes,
+            hair,
+        ));
     }
 
     let mut list = col().growth(GrowthSpec::default());
@@ -1486,26 +1436,12 @@ fn preview_markdown_body(
         .min_h(0.0);
 
     if md.truncated {
-        let shown = fs::format_bytes(md.shown_bytes as u64);
-        let total = fs::format_bytes(md.total_bytes);
-        container = container.child(
-            row()
-                .key("quick-look-truncated")
-                .role("status")
-                .w_full()
-                .px(16.0)
-                .py(6.0)
-                .fill(p.preview_banner_bg)
-                .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
-                .child(
-                    text(format!(
-                        "Showing first {shown} of {total} (truncated for fast preview)"
-                    ))
-                    .font(theme::FONT_META)
-                    .color(p.preview_banner_text)
-                    .truncate(),
-                ),
-        );
+        container = container.child(preview_truncated_banner(
+            p,
+            md.shown_bytes,
+            md.total_bytes,
+            hair,
+        ));
     }
 
     let images = md.images.clone();
@@ -1542,11 +1478,9 @@ fn preview_markdown_body(
     container.child(viewport)
 }
 
-fn preview_truncated_banner(p: Palette, shown_bytes: usize, total_bytes: u64, hair: f32) -> El {
-    let shown = fs::format_bytes(shown_bytes as u64);
-    let total = fs::format_bytes(total_bytes);
+fn preview_info_banner(p: Palette, key: &'static str, message: String, hair: f32) -> El {
     row()
-        .key("quick-look-truncated")
+        .key(key)
         .role("status")
         .w_full()
         .px(16.0)
@@ -1554,13 +1488,22 @@ fn preview_truncated_banner(p: Palette, shown_bytes: usize, total_bytes: u64, ha
         .fill(p.preview_banner_bg)
         .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
         .child(
-            text(format!(
-                "Showing first {shown} of {total} (truncated for fast preview)"
-            ))
-            .font(theme::FONT_META)
-            .color(p.preview_banner_text)
-            .truncate(),
+            text(message)
+                .font(theme::FONT_META)
+                .color(p.preview_banner_text)
+                .truncate(),
         )
+}
+
+fn preview_truncated_banner(p: Palette, shown_bytes: usize, total_bytes: u64, hair: f32) -> El {
+    let shown = fs::format_bytes(shown_bytes as u64);
+    let total = fs::format_bytes(total_bytes);
+    preview_info_banner(
+        p,
+        "quick-look-truncated",
+        format!("Showing first {shown} of {total} (truncated for fast preview)"),
+        hair,
+    )
 }
 
 fn preview_mermaid_body(
@@ -1832,65 +1775,30 @@ fn preview_pdf_body(p: Palette, preview: &PreviewState, pdf: &PdfDocumentPreview
         let can_prev = pdf.page_index > 0;
         let can_next = pdf.page_index + 1 < pdf.page_count;
 
-        let mut prev_btn = el()
-            .key("quick-look-pdf-prev")
-            .role("button")
-            .label("Previous PDF page (Left Arrow)")
-            .focusable(can_prev)
-            .h(26.0)
-            .px(10.0)
-            .center()
-            .radius(5.0)
-            .fill(p.preview_badge_bg)
-            .border_sides([hair, hair, hair, hair], p.border)
-            .child(
-                text("◀ Prev")
-                    .font(theme::FONT_META)
-                    .color(if can_prev {
-                        p.text_primary
-                    } else {
-                        p.text_muted
-                    })
-                    .a11y_hidden(),
-            );
-        if can_prev {
-            prev_btn = prev_btn
-                .hover(p.preview_badge_hover)
-                .press(p.preview_badge_press)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    let _ = s.pdf_prev_page(tx);
-                });
-        }
-
-        let mut next_btn = el()
-            .key("quick-look-pdf-next")
-            .role("button")
-            .label("Next PDF page (Right Arrow)")
-            .focusable(can_next)
-            .h(26.0)
-            .px(10.0)
-            .center()
-            .radius(5.0)
-            .fill(p.preview_badge_bg)
-            .border_sides([hair, hair, hair, hair], p.border)
-            .child(
-                text("Next ▶")
-                    .font(theme::FONT_META)
-                    .color(if can_next {
-                        p.text_primary
-                    } else {
-                        p.text_muted
-                    })
-                    .a11y_hidden(),
-            );
-        if can_next {
-            next_btn = next_btn
-                .hover(p.preview_badge_hover)
-                .press(p.preview_badge_press)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    let _ = s.pdf_next_page(tx);
-                });
-        }
+        let prev_btn = badge_action_button(
+            p,
+            "quick-look-pdf-prev",
+            "◀ Prev",
+            "Previous PDF page (Left Arrow)",
+            can_prev,
+            p.text_primary,
+            hair,
+            |s, tx| {
+                let _ = s.pdf_prev_page(tx);
+            },
+        );
+        let next_btn = badge_action_button(
+            p,
+            "quick-look-pdf-next",
+            "Next ▶",
+            "Next PDF page (Right Arrow)",
+            can_next,
+            p.text_primary,
+            hair,
+            |s, tx| {
+                let _ = s.pdf_next_page(tx);
+            },
+        );
 
         let bar = row()
             .key("quick-look-pdf-pagination")
@@ -2191,44 +2099,22 @@ fn preview_media_body(p: Palette, preview: &PreviewState, media: &MediaPreview, 
     );
 
     let mute_btn = if has_sound {
-        let mute_border = if is_muted { p.active_accent } else { p.border };
-        let mute_fill = if is_muted {
-            p.preview_badge_hover
-        } else {
-            p.preview_badge_bg
-        };
-        let mute_text = if is_muted {
-            p.text_primary
-        } else {
-            p.text_secondary
-        };
         let mute_label = if is_muted {
             "Mute: On (click to unmute)"
         } else {
             "Mute: Off (click to mute)"
         };
-        el().key("quick-look-media-mute")
-            .role("button")
-            .label(mute_label)
-            .checked(is_muted)
-            .focusable(true)
-            .h(26.0)
-            .px(10.0)
-            .center()
-            .radius(5.0)
-            .fill(mute_fill)
-            .hover(p.preview_badge_hover)
-            .press(p.preview_badge_press)
-            .border_sides([hair, hair, hair, hair], mute_border)
-            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+        toggle_pill_button(
+            p,
+            "quick-look-media-mute",
+            "Mute",
+            mute_label,
+            is_muted,
+            hair,
+            |s, tx| {
                 let _ = s.media_toggle_mute(tx);
-            })
-            .child(
-                text("Mute")
-                    .font(theme::FONT_META)
-                    .color(mute_text)
-                    .a11y_hidden(),
-            )
+            },
+        )
     } else {
         el().key("quick-look-media-mute")
             .role("status")
@@ -2371,24 +2257,12 @@ fn preview_archive_body(
     if archive.truncated {
         let shown = preview::format_thousands(archive.entries.len() as u64);
         let total = preview::format_thousands(archive.total_entries);
-        container = container.child(
-            row()
-                .key("quick-look-archive-truncated")
-                .role("status")
-                .w_full()
-                .px(16.0)
-                .py(6.0)
-                .fill(p.preview_banner_bg)
-                .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
-                .child(
-                    text(format!(
-                        "Showing first {shown} of {total} items (truncated for fast preview)"
-                    ))
-                    .font(theme::FONT_META)
-                    .color(p.preview_banner_text)
-                    .truncate(),
-                ),
-        );
+        container = container.child(preview_info_banner(
+            p,
+            "quick-look-archive-truncated",
+            format!("Showing first {shown} of {total} items (truncated for fast preview)"),
+            hair,
+        ));
     }
 
     let col_header = row()
@@ -2540,11 +2414,7 @@ fn preview_metadata_body(
     error_note: Option<String>,
     hair: f32,
 ) -> El {
-    let icon = match preview.entry_kind {
-        EntryKind::Parent | EntryKind::Directory => theme::folder_icon(p.icon_folder),
-        EntryKind::AppBundle => theme::app_icon(p.icon_app),
-        EntryKind::File => theme::file_icon(p.icon_file),
-    };
+    let icon = entry_icon(p, preview.entry_kind, false);
 
     let mut card = col()
         .key("quick-look-metadata-card")
@@ -2936,146 +2806,72 @@ fn quick_filter_bar(
 }
 
 fn column_headers(p: Palette, side: PaneSide, sort: SortSpec, hair: f32) -> El {
-    let (name_key, size_key, date_key) = match side {
+    let (columns_key, indicator_key, name_key, size_key, date_key) = match side {
         PaneSide::Left => (
+            "pane-left-columns",
+            "pane-left-sort-indicator",
             "pane-left-col-name",
             "pane-left-col-size",
             "pane-left-col-date",
         ),
         PaneSide::Right => (
+            "pane-right-columns",
+            "pane-right-sort-indicator",
             "pane-right-col-name",
             "pane-right-col-size",
             "pane-right-col-date",
         ),
     };
-
-    let name_active = sort.column == SortColumn::Name;
-    let size_active = sort.column == SortColumn::Size;
-    let date_active = sort.column == SortColumn::Modified;
     let arrow = sort.direction.indicator();
 
-    let mut name_col = row()
-        .key(name_key)
-        .role("button")
-        .label("Sort by Name")
-        .grow(1.0)
-        .min_w(0.0)
-        .h(22.0)
-        .px(4.0)
-        .center_y()
-        .justify_between()
-        .radius(4.0)
-        .hover(p.row_hover)
-        .press(p.row_press)
-        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-            s.toggle_sort_column(side, SortColumn::Name, tx);
-        })
-        .child(
-            text("Name")
+    let build_col = |key: &'static str,
+                     col_kind: SortColumn,
+                     caption: &'static str,
+                     label: &'static str,
+                     width: Option<f32>|
+     -> El {
+        let active = sort.column == col_kind;
+        let mut btn = row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .h(22.0)
+            .px(4.0)
+            .center_y()
+            .radius(4.0)
+            .hover(p.row_hover)
+            .press(p.row_press)
+            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                s.toggle_sort_column(side, col_kind, tx);
+            });
+        btn = match width {
+            Some(w) => btn.w(w).justify_end().gap(4.0),
+            None => btn.grow(1.0).min_w(0.0).justify_between(),
+        };
+        btn = btn.child(
+            text(caption)
                 .font(theme::FONT_HEADER)
-                .color(if name_active {
+                .color(if active {
                     p.text_primary
                 } else {
                     p.text_secondary
                 })
                 .a11y_hidden(),
         );
-    if name_active {
-        name_col = name_col.child(
-            text(arrow)
-                .key(match side {
-                    PaneSide::Left => "pane-left-sort-indicator",
-                    PaneSide::Right => "pane-right-sort-indicator",
-                })
-                .font(theme::FONT_META)
-                .color(p.text_muted)
-                .a11y_hidden(),
-        );
-    }
-
-    let mut size_col = row()
-        .key(size_key)
-        .role("button")
-        .label("Sort by Size")
-        .w(theme::SIZE_COL_WIDTH)
-        .h(22.0)
-        .px(4.0)
-        .center_y()
-        .justify_end()
-        .gap(4.0)
-        .radius(4.0)
-        .hover(p.row_hover)
-        .press(p.row_press)
-        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-            s.toggle_sort_column(side, SortColumn::Size, tx);
-        })
-        .child(
-            text("Size")
-                .font(theme::FONT_HEADER)
-                .color(if size_active {
-                    p.text_primary
-                } else {
-                    p.text_secondary
-                })
-                .a11y_hidden(),
-        );
-    if size_active {
-        size_col = size_col.child(
-            text(arrow)
-                .key(match side {
-                    PaneSide::Left => "pane-left-sort-indicator",
-                    PaneSide::Right => "pane-right-sort-indicator",
-                })
-                .font(theme::FONT_META)
-                .color(p.text_muted)
-                .a11y_hidden(),
-        );
-    }
-
-    let mut date_col = row()
-        .key(date_key)
-        .role("button")
-        .label("Sort by Date Modified")
-        .w(theme::DATE_COL_WIDTH)
-        .h(22.0)
-        .px(4.0)
-        .center_y()
-        .justify_end()
-        .gap(4.0)
-        .radius(4.0)
-        .hover(p.row_hover)
-        .press(p.row_press)
-        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-            s.toggle_sort_column(side, SortColumn::Modified, tx);
-        })
-        .child(
-            text("Date Modified")
-                .font(theme::FONT_HEADER)
-                .color(if date_active {
-                    p.text_primary
-                } else {
-                    p.text_secondary
-                })
-                .a11y_hidden(),
-        );
-    if date_active {
-        date_col = date_col.child(
-            text(arrow)
-                .key(match side {
-                    PaneSide::Left => "pane-left-sort-indicator",
-                    PaneSide::Right => "pane-right-sort-indicator",
-                })
-                .font(theme::FONT_META)
-                .color(p.text_muted)
-                .a11y_hidden(),
-        );
-    }
+        if active {
+            btn = btn.child(
+                text(arrow)
+                    .key(indicator_key)
+                    .font(theme::FONT_META)
+                    .color(p.text_muted)
+                    .a11y_hidden(),
+            );
+        }
+        btn
+    };
 
     row()
-        .key(match side {
-            PaneSide::Left => "pane-left-columns",
-            PaneSide::Right => "pane-right-columns",
-        })
+        .key(columns_key)
         .w_full()
         .h(theme::COLUMN_HEADER_HEIGHT)
         .px(14.0)
@@ -3083,9 +2879,27 @@ fn column_headers(p: Palette, side: PaneSide, sort: SortSpec, hair: f32) -> El {
         .gap(8.0)
         .fill(p.pane_bg)
         .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
-        .child(name_col)
-        .child(size_col)
-        .child(date_col)
+        .child(build_col(
+            name_key,
+            SortColumn::Name,
+            "Name",
+            "Sort by Name",
+            None,
+        ))
+        .child(build_col(
+            size_key,
+            SortColumn::Size,
+            "Size",
+            "Sort by Size",
+            Some(theme::SIZE_COL_WIDTH),
+        ))
+        .child(build_col(
+            date_key,
+            SortColumn::Modified,
+            "Date Modified",
+            "Sort by Date Modified",
+            Some(theme::DATE_COL_WIDTH),
+        ))
 }
 
 fn new_folder_bar(p: Palette, state: &AppState, meta: &NewFolderMeta, hair: f32) -> El {
@@ -3384,23 +3198,7 @@ fn entry_row(
         p.text_secondary
     };
 
-    let icon = match entry.kind {
-        EntryKind::Parent | EntryKind::Directory => theme::folder_icon(if active_selected {
-            p.text_on_accent
-        } else {
-            p.icon_folder
-        }),
-        EntryKind::AppBundle => theme::app_icon(if active_selected {
-            p.text_on_accent
-        } else {
-            p.icon_app
-        }),
-        EntryKind::File => theme::file_icon(if active_selected {
-            p.text_on_accent
-        } else {
-            p.icon_file
-        }),
-    };
+    let icon = entry_icon(p, entry.kind, active_selected);
 
     let display_name = match entry.kind {
         EntryKind::Directory => format!("{}/", entry.name),
@@ -3667,11 +3465,7 @@ fn drag_preview_pill(p: Palette, state: &AppState) -> El {
         return el();
     };
     let is_copy = state.resolved_active_drag_kind() == Some(TransferKind::Copy);
-    let icon = match first.kind {
-        EntryKind::Parent | EntryKind::Directory => theme::folder_icon(p.icon_folder),
-        EntryKind::AppBundle => theme::app_icon(p.icon_app),
-        EntryKind::File => theme::file_icon(p.icon_file),
-    };
+    let icon = entry_icon(p, first.kind, false);
     let label = if first.kind == EntryKind::Directory {
         format!("{}/", first.name)
     } else {

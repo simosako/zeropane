@@ -9,7 +9,7 @@ use crate::{branding, fs};
 
 /// Builds a menu item in a named top-level menu with an optional `keys_first` macOS key equivalent.
 #[must_use]
-pub fn menu_item_with_shortcut(
+fn menu_item_with_shortcut(
     title: &str,
     id: &str,
     menu: &str,
@@ -21,6 +21,20 @@ pub fn menu_item_with_shortcut(
         item = item.key_equivalent(shortcut).keys_first();
     }
     item
+}
+
+#[must_use]
+fn dock_bookmark_item(
+    title: impl Into<String>,
+    id: impl Into<String>,
+    target: PathBuf,
+) -> MenuItem<AppState> {
+    MenuItem::with_action(title, move |state: &mut AppState, tx| {
+        let _ = state.open_dock_bookmark(target.clone(), tx);
+        tx.instant();
+    })
+    .id(id)
+    .dock()
 }
 
 /// Builds the complete custom native menu snapshot (macOS menu bar + Dock bookmarks menu)
@@ -164,56 +178,45 @@ pub fn build_native_menu_items_with_quick_access(
             tx.instant();
         },
     ));
-    items.push(menu_item_with_shortcut(
-        "Home",
-        "go-home",
-        "Go",
-        "cmd+shift+h",
-        |state, tx| {
-            let _ = state.jump_quick_access(QuickAccessKind::Home, tx);
+    const GO_QUICK_ACCESS: [(QuickAccessKind, &str, &str, &str); 5] = [
+        (QuickAccessKind::Home, "Home", "go-home", "cmd+shift+h"),
+        (
+            QuickAccessKind::Desktop,
+            "Desktop",
+            "go-desktop",
+            "cmd+shift+d",
+        ),
+        (
+            QuickAccessKind::Documents,
+            "Documents",
+            "go-documents",
+            "cmd+shift+o",
+        ),
+        (
+            QuickAccessKind::Downloads,
+            "Downloads",
+            "go-downloads",
+            "cmd+alt+l",
+        ),
+        (
+            QuickAccessKind::Applications,
+            "Applications",
+            "go-applications",
+            "cmd+shift+a",
+        ),
+    ];
+    for (kind, title, id, accelerator) in GO_QUICK_ACCESS {
+        let mut item = MenuItem::with_action(title, move |state: &mut AppState, tx| {
+            let _ = state.jump_quick_access(kind, tx);
             tx.instant();
-        },
-    ));
-    items.push(menu_item_with_shortcut(
-        "Desktop",
-        "go-desktop",
-        "Go",
-        "cmd+shift+d",
-        |state, tx| {
-            let _ = state.jump_quick_access(QuickAccessKind::Desktop, tx);
-            tx.instant();
-        },
-    ));
-    items.push(menu_item_with_shortcut(
-        "Documents",
-        "go-documents",
-        "Go",
-        "cmd+shift+o",
-        |state, tx| {
-            let _ = state.jump_quick_access(QuickAccessKind::Documents, tx);
-            tx.instant();
-        },
-    ));
-    items.push(menu_item_with_shortcut(
-        "Downloads",
-        "go-downloads",
-        "Go",
-        "cmd+alt+l",
-        |state, tx| {
-            let _ = state.jump_quick_access(QuickAccessKind::Downloads, tx);
-            tx.instant();
-        },
-    ));
-    items.push(menu_item_with_shortcut(
-        "Applications",
-        "go-applications",
-        "Go",
-        "cmd+shift+a",
-        |state, tx| {
-            let _ = state.jump_quick_access(QuickAccessKind::Applications, tx);
-            tx.instant();
-        },
-    ));
+        })
+        .id(id)
+        .menu("Go");
+        if let Ok(shortcut) = accelerator.parse::<Shortcut>() {
+            item = item.key_equivalent(shortcut).keys_first();
+        }
+        items.push(item);
+    }
 
     // macOS Dock menu: Quick Access locations + optional separator + user bookmarks.
     let mut title_counts: HashMap<String, usize> =
@@ -223,46 +226,40 @@ pub fn build_native_menu_items_with_quick_access(
             .entry(qa.kind.label().to_lowercase())
             .or_insert(0) += 1;
     }
-    let bookmark_titles: Vec<String> = bookmarks.iter().map(|path| fs::dir_title(path)).collect();
-    for title in &bookmark_titles {
-        *title_counts.entry(title.to_lowercase()).or_insert(0) += 1;
-    }
+    let bookmark_titles: Vec<(String, String)> = bookmarks
+        .iter()
+        .map(|path| {
+            let title = fs::dir_title(path);
+            let lower = title.to_lowercase();
+            *title_counts.entry(lower.clone()).or_insert(0) += 1;
+            (title, lower)
+        })
+        .collect();
 
     for qa in quick_access {
-        let target = qa.path.clone();
-        items.push(
-            MenuItem::with_action(qa.kind.label(), move |state: &mut AppState, tx| {
-                let _ = state.open_dock_bookmark(target.clone(), tx);
-                tx.instant();
-            })
-            .id(qa.kind.dock_id())
-            .dock(),
-        );
+        items.push(dock_bookmark_item(
+            qa.kind.label(),
+            qa.kind.dock_id(),
+            qa.path.clone(),
+        ));
     }
 
     if !quick_access.is_empty() && !bookmarks.is_empty() {
         items.push(MenuItem::separator().dock());
     }
 
-    for (idx, (path, base_title)) in bookmarks.iter().zip(bookmark_titles.iter()).enumerate() {
-        let count = title_counts
-            .get(&base_title.to_lowercase())
-            .copied()
-            .unwrap_or(0);
+    for (idx, (path, (base_title, lower))) in bookmarks.iter().zip(bookmark_titles).enumerate() {
+        let count = title_counts.get(&lower).copied().unwrap_or(0);
         let display_title = if count > 1 {
             fs::abbreviate_home(path, home_dir)
         } else {
-            base_title.clone()
+            base_title
         };
-        let target = path.clone();
-        items.push(
-            MenuItem::with_action(display_title, move |state: &mut AppState, tx| {
-                let _ = state.open_dock_bookmark(target.clone(), tx);
-                tx.instant();
-            })
-            .id(format!("dock-bookmark-{idx}"))
-            .dock(),
-        );
+        items.push(dock_bookmark_item(
+            display_title,
+            format!("dock-bookmark-{idx}"),
+            path.clone(),
+        ));
     }
 
     items

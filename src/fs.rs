@@ -468,7 +468,7 @@ pub fn read_directory_listing(dir: &Path, now: SystemTime) -> Result<DirListing,
 
 /// Reads the POSIX device IDs (`st_dev`) for `dir` and its parent directory off the UI thread.
 #[must_use]
-pub fn read_dir_dev_ids(dir: &Path) -> (Option<u64>, Option<u64>) {
+fn read_dir_dev_ids(dir: &Path) -> (Option<u64>, Option<u64>) {
     let dev_id = fs::metadata(dir).ok().map(|meta| meta.dev());
     let parent_dev_id = dir
         .parent()
