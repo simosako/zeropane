@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
-    AppHandle, ClipboardContent, DragItem, DragOutcome, ImageCache, ImageLimits, Key, KeyEvent,
-    Latest, Mods, PayloadDragOutcome, PayloadHoverPhase, Player, PlayerState, PointerPress,
-    PopupItem, PopupMenu, Shortcut, TextEdit, Tx, Waker, WindowGeometry,
+    AppHandle, ClipboardContent, DragItem, DragOutcome, FileDialogOptions, FileDialogResult,
+    ImageCache, ImageLimits, Key, KeyEvent, Latest, Mods, PayloadDragOutcome, PayloadHoverPhase,
+    Player, PlayerState, PointerPress, PopupItem, PopupMenu, Shortcut, TextEdit, Tx, Waker,
+    WindowGeometry,
 };
 use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{DiffMode, DiffState};
@@ -24,6 +25,7 @@ use crate::preview::{
     PreviewPayload, PreviewState,
 };
 use crate::state_store::{self, MAX_BOOKMARKS, PersistedState};
+use crate::terminal::{self, TerminalLaunchError, TerminalOption, TerminalPreference};
 use crate::watcher::DirWatcher;
 
 /// Maximum interval between two clicks on the same row to treat them as a double-click.
@@ -63,6 +65,8 @@ const CTX_COPY_CLIPBOARD: &str = "copy-clipboard";
 const CTX_TRASH: &str = "trash";
 const CTX_CLEAR_SELECTION: &str = "clear-selection";
 const CTX_NEW_FOLDER: &str = "new-folder";
+const CTX_OPEN_TERMINAL_PANE: &str = "open-terminal-pane";
+const CTX_OPEN_TERMINAL_ENTRY: &str = "open-terminal-entry";
 const CTX_PASTE_COPY: &str = "paste-copy";
 const CTX_PASTE_MOVE: &str = "paste-move";
 const CTX_REFRESH: &str = "refresh";
@@ -328,6 +332,19 @@ pub struct BookmarksPopoverState {
     pub quick_access: Vec<QuickAccessItem>,
 }
 
+/// Active state for the on-demand Terminal App picker popover (`zeropane > Terminal App…`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalPickerState {
+    /// `true` while the on-demand off-UI-thread terminal scan is still running.
+    pub loading: bool,
+    /// Detected terminals (plus the configured terminal marked unavailable if missing on disk).
+    pub items: Vec<TerminalOption>,
+    /// Highlighted row index inside `items`.
+    pub selected: usize,
+    /// Generation counter used to discard stale scan completions.
+    pub scan_generation: u64,
+}
+
 /// Lightweight metadata for a single dragged filesystem entry inside an in-app drag payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DragSourceItem {
@@ -484,6 +501,8 @@ pub struct AppState {
     pub show_hidden: bool,
     /// Whether Quick Look text and source previews wrap long lines by default. Defaults to `true`.
     pub preview_wrap: bool,
+    /// Preferred macOS terminal application used by `Open in <Terminal>` (defaults to `Terminal.app`).
+    pub terminal_app: TerminalPreference,
     pub home_dir: Option<PathBuf>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub status_notice: Option<String>,
@@ -491,6 +510,11 @@ pub struct AppState {
     pub bookmarks: Vec<PathBuf>,
     /// Active Bookmarks popover state (when open via `⌘B` or titlebar button).
     pub bookmarks_popover: Option<BookmarksPopoverState>,
+    /// Active on-demand Terminal App picker popover state (when open via `zeropane > Terminal App…`).
+    pub terminal_picker: Option<TerminalPickerState>,
+    terminal_scan_gen: u64,
+    #[cfg(test)]
+    pub last_terminal_launch: Option<(TerminalPreference, PathBuf)>,
     /// Last non-maximized/non-fullscreen logical window size reported by `App::on_window_geometry`.
     pub window_size: Option<(u32, u32)>,
     /// Optional path to persist lightweight session state (`None` in headless scenes/tests).
@@ -596,11 +620,16 @@ impl AppState {
             active: PaneSide::Left,
             show_hidden: persisted.show_hidden,
             preview_wrap: persisted.preview_wrap,
+            terminal_app: persisted.terminal_app,
             home_dir,
             app_handle,
             status_notice: None,
             bookmarks: persisted.bookmarks,
             bookmarks_popover: None,
+            terminal_picker: None,
+            terminal_scan_gen: 0,
+            #[cfg(test)]
+            last_terminal_launch: None,
             window_size: persisted.window_size,
             persistence_path,
             last_saved_state,
@@ -649,11 +678,15 @@ impl AppState {
             active,
             show_hidden: true,
             preview_wrap: true,
+            terminal_app: TerminalPreference::default(),
             home_dir,
             app_handle: None,
             status_notice: None,
             bookmarks: Vec::new(),
             bookmarks_popover: None,
+            terminal_picker: None,
+            terminal_scan_gen: 0,
+            last_terminal_launch: None,
             window_size: None,
             persistence_path: None,
             last_saved_state: None,
@@ -1620,6 +1653,7 @@ impl AppState {
     /// stops FSEvents watching and flushes persisted state while keeping the process alive.
     pub fn handle_window_close(&mut self) {
         self.window_closed = true;
+        self.close_terminal_picker();
         self.stop_directory_watcher();
         self.flush_persisted_state();
     }
@@ -1649,12 +1683,17 @@ impl AppState {
         }
     }
 
-    /// Synchronizes the native macOS menu bar and Dock bookmarks menu with the latest bookmarks.
+    /// Synchronizes the native macOS menu bar and Dock bookmarks menu with the latest bookmarks
+    /// and preferred terminal application.
     pub fn sync_native_menus(&self) {
         let Some(handle) = self.app_handle.as_ref() else {
             return;
         };
-        let items = crate::menu::build_native_menu_items(self.home_dir.as_deref(), &self.bookmarks);
+        let items = crate::menu::build_native_menu_items(
+            self.home_dir.as_deref(),
+            &self.bookmarks,
+            &self.terminal_app,
+        );
         let _ = handle.set_menu(items);
     }
 
@@ -1682,6 +1721,7 @@ impl AppState {
         }
 
         self.bookmarks_popover = None;
+        self.terminal_picker = None;
         self.clear_type_ahead();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
@@ -2532,6 +2572,7 @@ impl AppState {
         PersistedState {
             show_hidden: self.show_hidden,
             preview_wrap: self.preview_wrap,
+            terminal_app: self.terminal_app.clone(),
             left_dir: Some(self.left.cwd.clone()),
             right_dir: Some(self.right.cwd.clone()),
             left_sort: self.left.sort,
@@ -2606,6 +2647,7 @@ impl AppState {
             return false;
         }
         self.clear_type_ahead();
+        self.close_terminal_picker();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
@@ -2631,6 +2673,271 @@ impl AppState {
     /// Closes the Bookmarks popover if currently open.
     pub fn close_bookmarks_popover(&mut self) -> bool {
         self.bookmarks_popover.take().is_some()
+    }
+
+    /// Opens the on-demand Terminal App picker popover (`zeropane > Terminal App…`), scanning
+    /// standard macOS application directories off the UI thread only when invoked.
+    pub fn open_terminal_picker(&mut self, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            self.reopen_window(tx);
+        }
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        self.clear_type_ahead();
+        self.close_bookmarks_popover();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.close_empty_filter_bar(self.active);
+        tx.blur();
+
+        self.terminal_scan_gen = self.terminal_scan_gen.wrapping_add(1);
+        let generation = self.terminal_scan_gen;
+
+        if let Some(handle) = self.app_handle.clone() {
+            let current = self.terminal_app.clone();
+            let home_dir = self.home_dir.clone();
+            self.terminal_picker = Some(TerminalPickerState {
+                loading: true,
+                items: Vec::new(),
+                selected: 0,
+                scan_generation: generation,
+            });
+            let _ = rune::task::spawn("zeropane-terminal-scan", move || {
+                let items = terminal::scan_installed_terminals(&current, home_dir.as_deref());
+                handle.update(move |s, tx| {
+                    s.apply_terminal_scan_results(generation, items);
+                    tx.instant();
+                });
+            });
+        } else {
+            // Headless runs and tests stay deterministic without scanning host `/Applications`.
+            let mut items = vec![TerminalOption {
+                preference: TerminalPreference::default(),
+                display_name: "Terminal".to_owned(),
+                app_path: Some(PathBuf::from("/System/Applications/Utilities/Terminal.app")),
+                available: true,
+                is_default: true,
+            }];
+            if self.terminal_app != TerminalPreference::default() {
+                items.push(TerminalOption {
+                    preference: self.terminal_app.clone(),
+                    display_name: self.terminal_app.display_name().into_owned(),
+                    app_path: None,
+                    available: false,
+                    is_default: false,
+                });
+            }
+            let selected = items
+                .iter()
+                .position(|item| item.preference == self.terminal_app)
+                .unwrap_or(0);
+            self.terminal_picker = Some(TerminalPickerState {
+                loading: false,
+                items,
+                selected,
+                scan_generation: generation,
+            });
+        }
+        true
+    }
+
+    /// Opens the Terminal App picker with deterministic items (for headless scenes and tests).
+    pub fn open_terminal_picker_with_items(&mut self, items: Vec<TerminalOption>) {
+        self.terminal_scan_gen = self.terminal_scan_gen.wrapping_add(1);
+        let selected = items
+            .iter()
+            .position(|item| item.preference == self.terminal_app)
+            .unwrap_or(0);
+        self.terminal_picker = Some(TerminalPickerState {
+            loading: false,
+            items,
+            selected,
+            scan_generation: self.terminal_scan_gen,
+        });
+    }
+
+    /// Applies an off-thread terminal scan result when `generation` matches the open picker.
+    pub fn apply_terminal_scan_results(&mut self, generation: u64, items: Vec<TerminalOption>) {
+        let Some(picker) = self.terminal_picker.as_mut() else {
+            return;
+        };
+        if picker.scan_generation != generation {
+            return;
+        }
+        let selected = items
+            .iter()
+            .position(|item| item.preference == self.terminal_app)
+            .unwrap_or(0);
+        picker.loading = false;
+        picker.items = items;
+        picker.selected = selected;
+    }
+
+    /// Closes the Terminal App picker popover and discards transient scan results from memory.
+    pub fn close_terminal_picker(&mut self) -> bool {
+        self.terminal_picker.take().is_some()
+    }
+
+    /// Moves selection down inside the open Terminal App picker popover.
+    pub fn terminal_picker_move_down(&mut self) -> bool {
+        let Some(picker) = self.terminal_picker.as_mut() else {
+            return false;
+        };
+        if picker.items.is_empty() {
+            return false;
+        }
+        let next = (picker.selected + 1).min(picker.items.len() - 1);
+        let changed = next != picker.selected;
+        picker.selected = next;
+        changed
+    }
+
+    /// Moves selection up inside the open Terminal App picker popover.
+    pub fn terminal_picker_move_up(&mut self) -> bool {
+        let Some(picker) = self.terminal_picker.as_mut() else {
+            return false;
+        };
+        let next = picker.selected.saturating_sub(1);
+        let changed = next != picker.selected;
+        picker.selected = next;
+        changed
+    }
+
+    /// Activates item `index` inside the Terminal App picker popover.
+    pub fn select_terminal_picker_index(&mut self, index: usize) -> bool {
+        let target = self
+            .terminal_picker
+            .as_ref()
+            .and_then(|picker| picker.items.get(index))
+            .map(|item| item.preference.clone());
+        let Some(pref) = target else {
+            return false;
+        };
+        self.set_terminal_preference(pref);
+        true
+    }
+
+    /// Activates the currently highlighted entry inside the Terminal App picker popover.
+    pub fn activate_terminal_picker_selected(&mut self) -> bool {
+        let Some(selected) = self.terminal_picker.as_ref().map(|picker| picker.selected) else {
+            return false;
+        };
+        self.select_terminal_picker_index(selected)
+    }
+
+    /// Updates the preferred terminal application, persists `state.conf`, refreshes native menu
+    /// titles, and closes any open Terminal App picker popover.
+    pub fn set_terminal_preference(&mut self, pref: TerminalPreference) {
+        let display_name = pref.display_name().into_owned();
+        self.terminal_app = pref;
+        self.terminal_picker = None;
+        self.status_notice = Some(format!("Terminal set to {display_name}"));
+        self.flush_persisted_state();
+        self.sync_native_menus();
+    }
+
+    /// Opens the native macOS `NSOpenPanel` so the user can choose a custom `.app` terminal.
+    pub fn choose_custom_terminal_app(&mut self, tx: &mut Tx) {
+        let options = FileDialogOptions {
+            title: "Choose Terminal Application".to_owned(),
+            directory: Some(PathBuf::from("/Applications")),
+            filters: vec![("Applications".to_owned(), vec!["app".to_owned()])],
+            add_to_recent: false,
+            ..FileDialogOptions::default()
+        };
+        tx.open_file(options, |s: &mut AppState, result: FileDialogResult, _| {
+            s.handle_custom_terminal_dialog_result(result);
+        });
+    }
+
+    /// Processes the native file dialog answer from `Choose Other…`.
+    pub fn handle_custom_terminal_dialog_result(&mut self, result: FileDialogResult) {
+        match result {
+            Ok(Some(path)) => {
+                match terminal::normalize_selected_app(&path, self.home_dir.as_deref()) {
+                    Ok(pref) => self.set_terminal_preference(pref),
+                    Err(err) => {
+                        self.status_notice = Some(err);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.status_notice = Some(format!("Could not choose application: {err}"));
+            }
+        }
+    }
+
+    /// Opens the active pane's current directory in the configured macOS terminal (`⌃⌘T` / `File`
+    /// menu), always targeting the pane's current directory even when a folder row is focused.
+    pub fn open_active_pane_in_terminal(&mut self, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
+        self.open_pane_in_terminal(self.active, tx)
+    }
+
+    /// Opens `side`'s current directory in the configured macOS terminal.
+    pub fn open_pane_in_terminal(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        if matches!(self.pane(side).load_state, PaneLoadState::Error(_)) {
+            self.status_notice = Some("Cannot open terminal: directory unavailable".to_owned());
+            return false;
+        }
+        let dir = self.pane(side).cwd.clone();
+        self.open_directory_in_terminal(dir, tx)
+    }
+
+    /// Launches the configured macOS terminal targeting `dir` off the UI thread.
+    ///
+    /// Headless runs and automated tests record the request and report status without spawning
+    /// external macOS terminal processes.
+    pub fn open_directory_in_terminal(&mut self, dir: PathBuf, tx: &mut Tx) -> bool {
+        self.clear_type_ahead();
+        self.close_bookmarks_popover();
+        self.close_terminal_picker();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+
+        let pref = self.terminal_app.clone();
+        if let Some(handle) = self.app_handle.clone() {
+            let home_dir = self.home_dir.clone();
+            let _ = rune::task::spawn("zeropane-terminal-launch", move || {
+                let outcome = terminal::launch_in_terminal(&pref, &dir, home_dir.as_deref());
+                handle.update(move |s, tx| {
+                    s.finish_terminal_launch(&pref, &dir, outcome);
+                    tx.instant();
+                });
+            });
+        } else {
+            #[cfg(test)]
+            {
+                self.last_terminal_launch = Some((pref.clone(), dir.clone()));
+            }
+            self.finish_terminal_launch(&pref, &dir, Ok(()));
+        }
+        true
+    }
+
+    /// Updates `status_notice` after an off-thread terminal launch completes or fails.
+    pub fn finish_terminal_launch(
+        &mut self,
+        pref: &TerminalPreference,
+        dir: &Path,
+        outcome: Result<(), TerminalLaunchError>,
+    ) {
+        match outcome {
+            Ok(()) => {
+                let display_name = pref.display_name();
+                let short_dir = fs::abbreviate_home(dir, self.home_dir.as_deref());
+                self.status_notice = Some(format!("Opened {display_name} in {short_dir}"));
+            }
+            Err(err) => {
+                self.status_notice = Some(err.to_string());
+            }
+        }
     }
 
     /// Returns total selectable entries currently visible inside the open Bookmarks popover.
@@ -4091,10 +4398,17 @@ impl AppState {
             "Quick Look"
         };
 
-        PopupMenu::new()
+        let mut menu = PopupMenu::new()
             .item(popup_item(CTX_OPEN, "Open", Some("enter")))
-            .item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")))
-            .separator()
+            .item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")));
+        if entry.kind == EntryKind::Directory {
+            menu = menu.item(popup_item(
+                CTX_OPEN_TERMINAL_ENTRY,
+                self.terminal_app.open_menu_title(),
+                None,
+            ));
+        }
+        menu.separator()
             .item(popup_item(CTX_RENAME, "Rename", Some("f2")).enabled(can_mutate))
             .item(
                 popup_item(CTX_COPY_OPPOSITE, "Copy to Opposite Pane", Some("f5"))
@@ -4214,6 +4528,14 @@ impl AppState {
             .item(
                 popup_item(CTX_NEW_FOLDER, "New Folder…", Some("cmd+shift+n")).enabled(can_create),
             )
+            .item(
+                popup_item(
+                    CTX_OPEN_TERMINAL_PANE,
+                    self.terminal_app.open_menu_title(),
+                    Some("ctrl+cmd+t"),
+                )
+                .enabled(readable),
+            )
             .separator()
             .item(popup_item(CTX_PASTE_COPY, paste_title, Some("cmd+v")).enabled(can_paste))
             .item(popup_item(CTX_PASTE_MOVE, move_here_title, Some("alt+cmd+v")).enabled(can_paste))
@@ -4236,6 +4558,7 @@ impl AppState {
         tx: &mut Tx,
     ) {
         self.clear_type_ahead();
+        self.close_terminal_picker();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
@@ -4277,6 +4600,7 @@ impl AppState {
     /// clipboard on demand (no background polling) before presenting the pane context menu.
     pub fn open_pane_context_menu(&mut self, side: PaneSide, press: PointerPress, tx: &mut Tx) {
         self.clear_type_ahead();
+        self.close_terminal_picker();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
@@ -4331,6 +4655,16 @@ impl AppState {
             }
             CTX_NEW_FOLDER => {
                 let _ = self.start_new_folder(tx);
+            }
+            CTX_OPEN_TERMINAL_PANE => {
+                let _ = self.open_pane_in_terminal(side, tx);
+            }
+            CTX_OPEN_TERMINAL_ENTRY => {
+                if let Some(entry) = self.pane(side).selected_entry().cloned()
+                    && entry.kind == EntryKind::Directory
+                {
+                    let _ = self.open_directory_in_terminal(entry.path, tx);
+                }
             }
             CTX_PASTE_COPY => {
                 self.paste_from_clipboard(TransferKind::Copy, tx);
@@ -4531,11 +4865,45 @@ impl AppState {
             };
         }
 
+        // When the Terminal App picker popover is open, route keyboard navigation and dismissal
+        // to the picker while letting standard macOS Command window/app shortcuts pass through.
+        if self.terminal_picker.is_some() {
+            if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 't') {
+                return true;
+            }
+            if ev.mods.cmd {
+                return false;
+            }
+            return match &ev.key {
+                Key::Escape if no_mods => {
+                    self.close_terminal_picker();
+                    true
+                }
+                Key::Down if no_mods => {
+                    self.terminal_picker_move_down();
+                    true
+                }
+                Key::Up if no_mods => {
+                    self.terminal_picker_move_up();
+                    true
+                }
+                Key::Enter if no_mods => {
+                    let _ = self.activate_terminal_picker_selected();
+                    true
+                }
+                _ => true,
+            };
+        }
+
         // When the Bookmarks popover is open, route popover navigation, quick digit jumps,
         // bookmark toggling/removal, and Finder Quick Access shortcuts before normal pane keys.
         if let Some(pop) = self.bookmarks_popover.as_ref() {
             let selected = pop.selected;
             let qa_len = pop.quick_access.len();
+
+            if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 't') {
+                return true;
+            }
 
             if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'b') {
                 self.close_bookmarks_popover();
@@ -4655,6 +5023,10 @@ impl AppState {
         }
         if cmd_ctrl_only && is_digit_key(&ev.key, tx.key_base(), '3') {
             self.toggle_sort_column(self.active, SortColumn::Modified, tx);
+            return true;
+        }
+        if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 't') {
+            self.open_active_pane_in_terminal(tx);
             return true;
         }
         if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'b') {
@@ -7913,6 +8285,7 @@ mod tests {
         let seeded = PersistedState {
             show_hidden: false,
             preview_wrap: false,
+            terminal_app: crate::terminal::TerminalPreference::default(),
             left_dir: Some(left.clone()),
             right_dir: Some(missing),
             left_sort: SortSpec::new(SortColumn::Size, SortDirection::Descending),
@@ -8100,6 +8473,7 @@ mod tests {
             rt.state.home_dir.as_deref(),
             &[],
             std::slice::from_ref(&second_target),
+            &rt.state.terminal_app,
         );
         let dock_item = items
             .iter()
@@ -9480,6 +9854,403 @@ mod tests {
         rt.update(|s, tx| s.begin_external_drag_out(PaneSide::Left, two_now, tx));
         rt.update(|s, tx| s.end_external_drag_out(DragOutcome::Moved, tx));
         assert!(left.join("two.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_context_menus_expose_open_in_terminal_for_pane_and_directories_only() {
+        use crate::terminal::KnownTerminal;
+
+        let (root, left, right) = temp_workspace("term-ctx");
+        let sub_dir = left.join("subdir");
+        let app_bundle = left.join("Sample.app");
+        std::fs::create_dir_all(&sub_dir).expect("create subdir");
+        std::fs::create_dir_all(&app_bundle).expect("create fake app bundle");
+        std::fs::write(left.join("readme.md"), "hi").expect("write file");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+
+        // 1. Empty pane context menu has `Open in Terminal` (`ctrl+super+t`) enabled when readable.
+        let pane_menu = rt.state.build_pane_context_menu(PaneSide::Left, 0);
+        let pane_open = pane_menu
+            .find(CTX_OPEN_TERMINAL_PANE)
+            .expect("pane context menu must include Open in Terminal");
+        assert_eq!(pane_open.title(), "Open in Terminal");
+        assert!(pane_open.is_enabled());
+        assert_eq!(
+            pane_open
+                .key_equivalent_shortcut()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("ctrl+super+t")
+        );
+
+        // 2. Unreadable pane disables `Open in Terminal`.
+        rt.state.right.load_state = PaneLoadState::Error("Permission denied".to_owned());
+        let err_pane_menu = rt.state.build_pane_context_menu(PaneSide::Right, 0);
+        let err_open = err_pane_menu
+            .find(CTX_OPEN_TERMINAL_PANE)
+            .expect("error pane menu item");
+        assert!(!err_open.is_enabled());
+        rt.state.right.load_state = PaneLoadState::Ready;
+
+        // 3. Regular directory row includes `Open in Terminal` (no shortcut), whereas file, `.app`,
+        //    parent `..`, and multi-selection batch menus omit it.
+        let dir_entry = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .find(|e| e.name == "subdir")
+            .cloned()
+            .expect("subdir entry");
+        let app_entry = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .find(|e| e.name == "Sample.app")
+            .cloned()
+            .expect("app bundle entry");
+        let file_entry = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .find(|e| e.name == "readme.md")
+            .cloned()
+            .expect("file entry");
+
+        let dir_menu = rt.state.build_entry_context_menu(&dir_entry);
+        let dir_open = dir_menu
+            .find(CTX_OPEN_TERMINAL_ENTRY)
+            .expect("directory entry menu must include Open in Terminal");
+        assert_eq!(dir_open.title(), "Open in Terminal");
+        assert!(dir_open.key_equivalent_shortcut().is_none());
+
+        assert!(
+            rt.state
+                .build_entry_context_menu(&file_entry)
+                .find(CTX_OPEN_TERMINAL_ENTRY)
+                .is_none()
+        );
+        assert!(
+            rt.state
+                .build_entry_context_menu(&app_entry)
+                .find(CTX_OPEN_TERMINAL_ENTRY)
+                .is_none()
+        );
+        assert!(
+            rt.state
+                .build_parent_context_menu(PaneSide::Left)
+                .find(CTX_OPEN_TERMINAL_ENTRY)
+                .is_none()
+        );
+        assert!(
+            rt.state
+                .build_parent_context_menu(PaneSide::Left)
+                .find(CTX_OPEN_TERMINAL_PANE)
+                .is_none()
+        );
+        assert!(
+            rt.state
+                .build_batch_context_menu(2)
+                .find(CTX_OPEN_TERMINAL_ENTRY)
+                .is_none()
+        );
+        assert!(
+            rt.state
+                .build_batch_context_menu(2)
+                .find(CTX_OPEN_TERMINAL_PANE)
+                .is_none()
+        );
+
+        // 4. Changing preferred terminal updates context menu labels dynamically.
+        rt.state
+            .set_terminal_preference(TerminalPreference::Known(KnownTerminal::Ghostty));
+        let ghostty_pane_menu = rt.state.build_pane_context_menu(PaneSide::Left, 0);
+        assert_eq!(
+            ghostty_pane_menu
+                .find(CTX_OPEN_TERMINAL_PANE)
+                .map(|i| i.title()),
+            Some("Open in Ghostty")
+        );
+        let ghostty_dir_menu = rt.state.build_entry_context_menu(&dir_entry);
+        assert_eq!(
+            ghostty_dir_menu
+                .find(CTX_OPEN_TERMINAL_ENTRY)
+                .map(|i| i.title()),
+            Some("Open in Ghostty")
+        );
+
+        // 5. Dispatching directory-row action opens that specific subdirectory; pane action opens pane cwd.
+        let dir_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "subdir")
+            .expect("subdir idx");
+        rt.state.left.select_index(dir_idx);
+        rt.update(|s, tx| {
+            s.handle_context_menu_action(PaneSide::Left, CTX_OPEN_TERMINAL_ENTRY, tx);
+        });
+        assert_eq!(
+            rt.state.last_terminal_launch,
+            Some((
+                TerminalPreference::Known(KnownTerminal::Ghostty),
+                sub_dir.clone()
+            ))
+        );
+
+        rt.update(|s, tx| {
+            s.handle_context_menu_action(PaneSide::Right, CTX_OPEN_TERMINAL_PANE, tx);
+        });
+        assert_eq!(rt.state.active, PaneSide::Right);
+        assert_eq!(
+            rt.state.last_terminal_launch,
+            Some((
+                TerminalPreference::Known(KnownTerminal::Ghostty),
+                right.clone()
+            ))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ctrl_cmd_t_always_opens_active_pane_cwd_and_respects_modals_and_errors() {
+        use crate::terminal::KnownTerminal;
+
+        let (root, left, right) = temp_workspace("term-shortcut");
+        let sub_dir = left.join("alpha");
+        std::fs::create_dir_all(&sub_dir).expect("create alpha dir");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        let alpha_idx = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "alpha")
+            .expect("alpha idx");
+        rt.state.left.select_index(alpha_idx);
+
+        // Even with cursor resting on subdirectory `alpha`, `⌃⌘T` opens the active pane's cwd (`left`).
+        let ctrl_cmd = Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        };
+        rt.key(KeyEvent {
+            key: Key::Text("t".into()),
+            mods: ctrl_cmd,
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.last_terminal_launch,
+            Some((TerminalPreference::default(), left.clone()))
+        );
+
+        // When Bookmarks popover is open, `⌃⌘T` is consumed cleanly without launching.
+        rt.state.last_terminal_launch = None;
+        rt.update(|s, tx| {
+            let _ = s.open_bookmarks_popover(tx);
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("t".into()),
+            mods: ctrl_cmd,
+        });
+        rt.frame(0.0);
+        assert!(rt.state.last_terminal_launch.is_none());
+        rt.state.close_bookmarks_popover();
+
+        // When the active pane is in an error state, `⌃⌘T` reports error and does not launch.
+        rt.state.left.load_state = PaneLoadState::Error("No access".to_owned());
+        rt.key(KeyEvent {
+            key: Key::Text("t".into()),
+            mods: ctrl_cmd,
+        });
+        rt.frame(0.0);
+        assert!(rt.state.last_terminal_launch.is_none());
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("directory unavailable"))
+        );
+
+        // Explicit missing-app launch error mentions the app and `Terminal App…` without fallback.
+        rt.state.finish_terminal_launch(
+            &TerminalPreference::Known(KnownTerminal::Ghostty),
+            &left,
+            Err(TerminalLaunchError::AppNotFound {
+                display_name: "Ghostty".to_owned(),
+            }),
+        );
+        let notice = rt
+            .state
+            .status_notice
+            .as_deref()
+            .expect("missing app notice");
+        assert!(notice.contains("Ghostty"));
+        assert!(notice.contains("Terminal App"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_picker_keyboard_persistence_choose_other_and_standby_reopen() {
+        use crate::terminal::KnownTerminal;
+
+        let (root, left, _right) = temp_workspace("term-picker");
+        let state_file = root.join("app-support").join("state.conf");
+        let custom_app = root.join("CustomTerm.app");
+        let invalid_file = root.join("not_an_app.txt");
+        std::fs::create_dir_all(&custom_app).expect("fake custom .app");
+        std::fs::write(&invalid_file, "nope").expect("plain file");
+
+        let mut rt = runtime_with_keys(AppState::from_persisted(
+            left.clone(),
+            Some(root.clone()),
+            None,
+            PersistedState::default(),
+            Some(state_file.clone()),
+        ));
+
+        // Startup defaults to macOS Terminal and keeps picker closed (zero startup scan).
+        assert_eq!(rt.state.terminal_app, TerminalPreference::default());
+        assert!(rt.state.terminal_picker.is_none());
+
+        // Opening Terminal App picker while closed in standby reopens the window cleanly.
+        rt.state.window_closed = true;
+        rt.update(|s, tx| {
+            assert!(s.open_terminal_picker(tx));
+        });
+        assert!(!rt.state.window_closed);
+        assert!(rt.state.terminal_picker.is_some());
+
+        // Stale scan results are ignored; matching generation populates options.
+        let active_gen = rt
+            .state
+            .terminal_picker
+            .as_ref()
+            .expect("picker open")
+            .scan_generation;
+        rt.state
+            .apply_terminal_scan_results(active_gen + 99, vec![]);
+        assert!(
+            !rt.state
+                .terminal_picker
+                .as_ref()
+                .expect("picker")
+                .items
+                .is_empty()
+        );
+
+        let scanned = vec![
+            TerminalOption {
+                preference: TerminalPreference::Known(KnownTerminal::Terminal),
+                display_name: "Terminal".to_owned(),
+                app_path: Some(PathBuf::from("/System/Applications/Utilities/Terminal.app")),
+                available: true,
+                is_default: true,
+            },
+            TerminalOption {
+                preference: TerminalPreference::Known(KnownTerminal::Ghostty),
+                display_name: "Ghostty".to_owned(),
+                app_path: Some(PathBuf::from("/Applications/Ghostty.app")),
+                available: true,
+                is_default: false,
+            },
+            TerminalOption {
+                preference: TerminalPreference::Known(KnownTerminal::Alacritty),
+                display_name: "Alacritty".to_owned(),
+                app_path: Some(PathBuf::from("/Applications/Alacritty.app")),
+                available: true,
+                is_default: false,
+            },
+        ];
+        rt.state
+            .apply_terminal_scan_results(active_gen, scanned.clone());
+        assert_eq!(
+            rt.state.terminal_picker.as_ref().expect("picker").selected,
+            0
+        );
+
+        // Down + Enter selects Ghostty, persists to `state.conf`, and closes picker cleanly.
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.terminal_app,
+            TerminalPreference::Known(KnownTerminal::Ghostty)
+        );
+        assert!(rt.state.terminal_picker.is_none());
+        assert_eq!(
+            state_store::load_from_path(&state_file).terminal_app,
+            TerminalPreference::Known(KnownTerminal::Ghostty)
+        );
+
+        // Re-open picker -> highlights Ghostty (index 1); Escape closes without changing preference.
+        rt.state.open_terminal_picker_with_items(scanned);
+        assert_eq!(
+            rt.state.terminal_picker.as_ref().expect("picker").selected,
+            1
+        );
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.terminal_picker.is_none());
+        assert_eq!(
+            rt.state.terminal_app,
+            TerminalPreference::Known(KnownTerminal::Ghostty)
+        );
+
+        // Choose Other… via native file dialog: invalid file is rejected, valid `.app` persists.
+        rt.update(|s, tx| s.choose_custom_terminal_app(tx));
+        rt.frame(0.0);
+        assert!(rt.file_dialog().is_some());
+        rt.resolve_file_dialog(Some(invalid_file))
+            .expect("resolve invalid file");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.terminal_app,
+            TerminalPreference::Known(KnownTerminal::Ghostty)
+        );
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains(".app"))
+        );
+
+        rt.update(|s, tx| s.choose_custom_terminal_app(tx));
+        rt.frame(0.0);
+        rt.resolve_file_dialog(Some(custom_app.clone()))
+            .expect("resolve custom app");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.terminal_app,
+            TerminalPreference::Custom(custom_app.clone())
+        );
+        assert_eq!(
+            state_store::load_from_path(&state_file).terminal_app,
+            TerminalPreference::Custom(custom_app)
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

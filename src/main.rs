@@ -9,6 +9,7 @@ mod ops;
 mod pane;
 mod preview;
 mod state_store;
+mod terminal;
 mod theme;
 mod ui;
 mod watcher;
@@ -37,6 +38,7 @@ use crate::preview::{
     MarkdownPreview, MediaKind, MediaPreview, MermaidPreview, MetadataPreview, PdfDocumentPreview,
     PreviewContent, PreviewState,
 };
+use crate::terminal::{KnownTerminal, TerminalOption, TerminalPreference};
 
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1200.0, 760.0);
 
@@ -1001,6 +1003,41 @@ fn scene_external_drop(state: &mut AppState) {
     state.right.bump_revision();
 }
 
+fn scene_terminal_picker(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    state.terminal_app = TerminalPreference::Known(KnownTerminal::Ghostty);
+    state.open_terminal_picker_with_items(vec![
+        TerminalOption {
+            preference: TerminalPreference::Known(KnownTerminal::Terminal),
+            display_name: "Terminal".to_owned(),
+            app_path: Some(PathBuf::from("/System/Applications/Utilities/Terminal.app")),
+            available: true,
+            is_default: true,
+        },
+        TerminalOption {
+            preference: TerminalPreference::Known(KnownTerminal::ITerm2),
+            display_name: "iTerm2".to_owned(),
+            app_path: Some(PathBuf::from("/Applications/iTerm.app")),
+            available: true,
+            is_default: false,
+        },
+        TerminalOption {
+            preference: TerminalPreference::Known(KnownTerminal::Ghostty),
+            display_name: "Ghostty".to_owned(),
+            app_path: Some(PathBuf::from("/Applications/Ghostty.app")),
+            available: true,
+            is_default: false,
+        },
+        TerminalOption {
+            preference: TerminalPreference::Known(KnownTerminal::Alacritty),
+            display_name: "Alacritty".to_owned(),
+            app_path: Some(PathBuf::from("/Applications/Alacritty.app")),
+            available: true,
+            is_default: false,
+        },
+    ]);
+}
+
 fn is_headless_cli_run() -> bool {
     std::env::args().skip(1).any(|arg| {
         matches!(
@@ -1073,6 +1110,7 @@ fn main() {
             ("conflict-batch", scene_conflict_batch),
             ("quick-filter", scene_quick_filter),
             ("bookmarks-popover", scene_bookmarks_popover),
+            ("terminal-picker", scene_terminal_picker),
             ("drag-drop", scene_drag_drop),
             ("external-drop", scene_external_drop),
         ],
@@ -1089,7 +1127,11 @@ fn main() {
         app = app.keep_running().release_gpu_when_closed();
     }
 
-    for item in menu::build_native_menu_items(home_dir.as_deref(), &persisted.bookmarks) {
+    for item in menu::build_native_menu_items(
+        home_dir.as_deref(),
+        &persisted.bookmarks,
+        &persisted.terminal_app,
+    ) {
         app = app.menu_item(item);
     }
 

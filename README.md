@@ -62,7 +62,7 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 - **Dual-Pane Browsing** — Browse two independent directories side by side and copy or move files directly across panes.
 - **Opposite-Pane Quick Look** — Preview syntax-highlighted source code and plain text (with toggleable line wrapping), scaled images, or file metadata in the opposite pane without losing its directory state.
 - **Native File Operations** — Copy (using APFS Copy-on-Write `clonefile` on the same volume with transparent fallback across volumes or non-APFS filesystems), move, drag-and-drop (single or multi-selected items in-app with macOS Finder volume and `⌥`/`⌘` rules, plus symmetric Copy-only drag-out and drop-in with Finder and other macOS apps), inline rename (including APFS case-only renames), create folders, resolve destination conflicts inline, use Finder-compatible clipboard copy/paste/move, and delete safely to the macOS Trash.
-- **Multi-Selection & Context Menus** — Select multiple items per pane for batch operations and use native macOS right-click context menus.
+- **Multi-Selection & Context Menus** — Select multiple items per pane for batch operations and use native macOS right-click context menus (including **Open in Terminal** for pane backgrounds and folder rows with a zero-startup-scan `zeropane > Terminal App…` selector supporting macOS Terminal, iTerm2, Ghostty, Warp, WezTerm, kitty, Alacritty, Rio, Hyper, Tabby, or any custom `.app`).
 - **Fast Navigation & Organization** — Navigate with per-pane Back/Forward history, an in-memory quick filter, type-ahead filename jump, Go to Folder path entry, independent per-pane sorting, dotfiles toggle, a Bookmarks & Quick Access popover, and a macOS Dock right-click bookmarks menu that opens folders directly in the left pane.
 - **Live Directory Updates** — Automatically refreshes panes and open Quick Look previews on external file changes via native macOS FSEvents.
 - **Lightweight & macOS-Native** — Built in Rust (`#![deny(unsafe_code)]`, with FFI confined to a tiny isolated macOS `clonefile(2)` boundary) with Apple Metal rendering, virtualized lists, off-thread filesystem I/O, zero polling loops, low-resource window-closed Dock standby (releasing GPU and watchers until reopened), native `.app`/document launching, and standard macOS menu bar integration.
@@ -109,6 +109,7 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 | Drag out of window | Copy single/multi-selected item(s) to macOS Finder, Desktop, or other apps (symmetric with external drop-in) |
 | Drop from Finder / macOS apps | Copy external files, folders, `.app` bundles, screenshots, or staged images into either pane, a folder row, or `..` (activates target pane; conflict banner on name collision) |
 | `⇧⌘N` / `F7` | Create a new folder in the active pane |
+| `⌃⌘T` | Open the active pane's current directory in the configured macOS terminal (`zeropane > Terminal App…` to switch) |
 | `F8` / `⌘⌫` | Move selected item(s) to the macOS Trash |
 | `⌘C` | Copy selected item(s) to the macOS clipboard |
 | `⌘V` | Paste-copy clipboard files into the active pane |

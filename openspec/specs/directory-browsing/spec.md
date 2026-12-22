@@ -209,11 +209,15 @@ Each pane SHALL independently support selecting multiple real filesystem entries
 - **THEN** still-visible selected entries remain selected across re-ordering while any hidden or removed entries are pruned from the selection set cleanly
 
 ### Requirement: Right-click selection semantics and pane context menu
-Right-clicking (or macOS Control-clicking) inside either pane SHALL activate that pane, apply Finder-familiar selection behavior on rows, and present a native macOS context menu tailored to the target (entry row, active multi-selection, synthetic `..` parent row, or empty pane background).
+Right-clicking (or macOS Control-clicking) inside either pane SHALL activate that pane, apply Finder-familiar selection behavior on rows, and present a native macOS context menu tailored to the target (entry row, active multi-selection, synthetic `..` parent row, or empty pane background), including `Open in <Terminal>` for regular directory rows and empty pane backgrounds.
 
 #### Scenario: Right-clicking an unselected row selects it and activates its pane
 - **WHEN** the user right-clicks (or `⌃+Click`s) an entry row that is not currently part of a multi-selection in either the active or inactive pane
 - **THEN** that pane becomes active, any prior multi-selection on that pane clears, selection moves to the clicked row, any unrelated inline editor cancels cleanly, and the single-entry native context menu opens
+
+#### Scenario: Right-clicking a regular directory row offers Open in Terminal
+- **WHEN** the user right-clicks a regular directory row (excluding macOS `.app` bundles, regular files, the synthetic `..` parent row, and active multi-selections)
+- **THEN** the single-entry context menu includes `Open in <Terminal>` (displaying the configured terminal application's name, defaulting to `Open in Terminal`), and regular file rows, `.app` bundle rows, `..`, and multi-selection batch menus omit `Open in <Terminal>`
 
 #### Scenario: Right-clicking a multi-selected row preserves the multi-selection
 - **WHEN** a pane has 2 or more entries multi-selected and the user right-clicks one of those selected rows
@@ -221,11 +225,15 @@ Right-clicking (or macOS Control-clicking) inside either pane SHALL activate tha
 
 #### Scenario: Right-clicking the synthetic parent row exposes only safe actions
 - **WHEN** the user right-clicks the synthetic `..` parent row
-- **THEN** that pane becomes active and opens a minimal context menu offering `Open Parent Folder`, `New Folder…`, and `Refresh`, without exposing rename, copy, move, or Trash actions
+- **THEN** that pane becomes active and opens a minimal context menu offering `Open Parent Folder`, `New Folder…`, and `Refresh`, without exposing rename, copy, move, Trash, or Open in Terminal actions
 
 #### Scenario: Right-clicking empty pane background opens pane-level actions
 - **WHEN** the user right-clicks empty space below the entry rows (or inside an empty directory) in either pane
-- **THEN** that pane becomes active and opens a native context menu offering `New Folder…`, clipboard `Paste` / `Move Items Here` actions, `Refresh`, checkable `Show Hidden Files`, and a `Sort By` submenu (`Name`, `Size`, `Date Modified`, `Ascending`, `Descending`)
+- **THEN** that pane becomes active and opens a native context menu offering `New Folder…`, `Open in <Terminal>` (reflecting the configured terminal application's name with `⌃⌘T` key equivalent, enabled when the pane's directory is readable), clipboard `Paste` / `Move Items Here` actions, `Refresh`, checkable `Show Hidden Files`, and a `Sort By` submenu (`Name`, `Size`, `Date Modified`, `Ascending`, `Descending`)
+
+#### Scenario: Empty pane background disables Open in Terminal on unreadable panes
+- **WHEN** a pane is in a directory load error state and the user right-clicks its background area
+- **THEN** the `Open in <Terminal>` menu item is disabled alongside `New Folder…`
 
 #### Scenario: Selecting Sort By or Show Hidden Files from the pane context menu updates the pane immediately
 - **WHEN** the user selects a sort column or direction from the `Sort By` submenu (or `Show Hidden Files`) in the pane context menu
@@ -305,11 +313,15 @@ Users SHALL be able to jump the active pane to standard macOS Quick Access locat
 - **THEN** `ArrowDown`/`ArrowUp` moves the highlighted item across Quick Access and user Bookmarks, `Return` navigates the active pane to the highlighted location and closes the popover, pressing `1`–`9` jumps immediately to the corresponding 1st–9th listed entry and closes the popover, pressing `Backspace`/`Delete` on a highlighted user bookmark removes that bookmark without modifying Quick Access entries, and `Escape` closes the popover without navigating
 
 ### Requirement: Lightweight session, preference, and bookmark persistence
-The application SHALL persist user bookmarks alongside lightweight session and preference state (last left and right directories, hidden-files visibility, per-pane sort column and direction, and logical window dimensions) atomically under `~/Library/Application Support/zeropane/state.conf` with zero extra runtime dependencies and graceful fallback on missing or invalid entries.
+The application SHALL persist user bookmarks alongside lightweight session and preference state (last left and right directories, hidden-files visibility, preview line wrapping, per-pane sort column and direction, preferred terminal application, and logical window dimensions) atomically under `~/Library/Application Support/zeropane/state.conf` with zero extra runtime dependencies and graceful fallback on missing or invalid entries.
 
 #### Scenario: Saved session, preferences, and bookmarks restore on launch
-- **WHEN** the application exits cleanly after saving bookmarks, hidden-files preference, per-pane sort settings, left/right directories, and a resized window, and then relaunches normally
-- **THEN** the new launch opens with the saved window dimensions, restores both panes' last directories and independent sort configurations, applies the saved hidden-files visibility, and restores the saved bookmarks list
+- **WHEN** the application exits cleanly after saving bookmarks, hidden-files preference, per-pane sort settings, preferred terminal application, left/right directories, and a resized window, and then relaunches normally
+- **THEN** the new launch opens with the saved window dimensions, restores both panes' last directories and independent sort configurations, applies the saved hidden-files visibility and preferred terminal application, and restores the saved bookmarks list
+
+#### Scenario: Preferred terminal app persists across launches and defaults to macOS Terminal
+- **WHEN** no `terminal_app` entry is present in `state.conf` (or the entry is empty or malformed)
+- **THEN** the application defaults to macOS `Terminal.app` without scanning installed applications at startup, and once the user selects a known terminal or custom `.app` bundle, that selection persists in `state.conf` and restores on subsequent launches
 
 #### Scenario: Missing or removed saved directories fall back safely without crashing
 - **WHEN** a persisted `left_dir` or `right_dir` no longer exists on disk at startup (or the state file is missing or contains malformed lines)
@@ -345,3 +357,30 @@ The application SHALL watch only the two currently displayed pane directories us
 #### Scenario: Manual refresh remains available at all times
 - **WHEN** the user presses `⌘R` or `⇧⌘R` regardless of whether live watching is active
 - **THEN** manual in-place refresh continues to reload the active pane (or both panes) on demand with explicit status confirmation
+
+### Requirement: Open directory in preferred macOS terminal
+Users SHALL be able to open a pane's current directory (via empty-area right-click, `File -> Open in <Terminal>`, or `⌃⌘T`) or a right-clicked regular subdirectory row in their configured macOS terminal application off the UI thread without AppleScript permission prompts, defaulting to macOS `Terminal.app` and reporting explicit errors when the configured terminal cannot be launched.
+
+#### Scenario: Empty pane context menu opens that pane's current directory in the configured terminal
+- **WHEN** the user right-clicks empty space in either the left or right pane and selects `Open in <Terminal>`
+- **THEN** the application activates that pane and launches the configured macOS terminal application targeting that pane's current directory off the UI thread, displaying a concise confirmation notice in the status bar
+
+#### Scenario: Regular directory row context menu opens that specific subdirectory
+- **WHEN** the user right-clicks a regular directory row (such as `src`) and selects `Open in <Terminal>`
+- **THEN** the application launches the configured macOS terminal application targeting that specific directory's path rather than its parent pane directory
+
+#### Scenario: Ctrl+Cmd+T and File menu always open the active pane's current directory
+- **WHEN** the user presses `⌃⌘T` or chooses `File -> Open in <Terminal>` while no text input, conflict banner, or modal popover is consuming keyboard input (even when the active pane's cursor is resting on a subdirectory row)
+- **THEN** the application launches the configured macOS terminal application targeting the active pane's current directory (or does nothing safely if that pane is in a load error state)
+
+#### Scenario: Terminal-specific launch arguments are applied cleanly off the UI thread
+- **WHEN** the configured terminal requires explicit working-directory flags (such as `Alacritty` requiring `--working-directory <dir>`) or uses standard macOS bundle opening (`Terminal`, `iTerm2`, `Ghostty`, `Warp`, `WezTerm`, `kitty`, `Rio`, `Hyper`, `Tabby`, or a custom `.app` bundle)
+- **THEN** the application invokes `/usr/bin/open` directly on a background worker without shell interpolation or AppleScript, preserving spaces and special characters in directory paths
+
+#### Scenario: Missing or uninstalled configured terminal surfaces an explicit error without silent fallback
+- **WHEN** the user invokes `Open in <Terminal>` while their previously configured terminal application is no longer present on disk or fails to launch
+- **THEN** the application does not silently launch a different terminal application, remains responsive, and displays a clear error message in the bottom status bar indicating the app could not be opened and directing the user to `zeropane > Terminal App…`
+
+#### Scenario: Headless runs and automated tests never spawn external terminal processes
+- **WHEN** `Open in <Terminal>` is triggered inside headless snapshot scenes or automated tests
+- **THEN** the application validates the target directory and configured terminal cleanly without spawning external macOS terminal processes

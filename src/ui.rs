@@ -17,7 +17,7 @@ use rune_kit_core::{ControlSize, Kit, Markdown, MarkdownStyle, MissingImage, Sli
 use crate::app::{
     AppState, BookmarksPopoverState, ConflictPrompt, DropTarget, FileDragPayload,
     MEDIA_SEEK_STEP_SECS, NEW_FOLDER_INPUT_KEY, NewFolderMeta, PATH_JUMP_INPUT_KEY, PathJumpMeta,
-    RENAME_INPUT_KEY, RenameMeta,
+    RENAME_INPUT_KEY, RenameMeta, TerminalPickerState,
 };
 use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
 use crate::ops::{ConflictResolution, TransferKind};
@@ -27,6 +27,7 @@ use crate::preview::{
     MarkdownPreview, MarkdownViewMode, MediaKind, MediaPreview, MermaidPreview, MermaidViewMode,
     MetadataPreview, PdfDocumentPreview, PdfPageStatus, PreviewContent, PreviewState, TextPreview,
 };
+use crate::terminal::TerminalPreference;
 use crate::theme::{self, Palette};
 
 /// Bottom status bar shortcut hint text in normal browsing mode.
@@ -67,6 +68,12 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root
             .child(bookmarks_backdrop())
             .child(bookmarks_popover_card(p, state, popover, hair));
+    }
+
+    if let Some(picker) = &state.terminal_picker {
+        root = root
+            .child(terminal_picker_backdrop())
+            .child(terminal_picker_card(p, state, picker, hair));
     }
 
     root
@@ -547,6 +554,273 @@ fn bookmarks_popover_card(
         .border(1.0, p.border)
         .shadow(12.0, 28.0, Color::srgb(0x000000).alpha(0.45))
         .anchored_fit("bookmarks-trigger", Side::Bottom, Align::End, 6.0)
+        .child(header)
+        .child(list)
+        .child(footer)
+}
+
+fn terminal_picker_backdrop() -> El {
+    el().key("terminal-picker-backdrop")
+        .w_full()
+        .h_full()
+        .anchored_backdrop("titlebar")
+        .on_press(|s: &mut AppState| {
+            let _ = s.close_terminal_picker();
+        })
+}
+
+fn terminal_picker_card(
+    p: Palette,
+    state: &AppState,
+    picker: &TerminalPickerState,
+    hair: f32,
+) -> El {
+    let header = row()
+        .key("terminal-picker-header")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .center_y()
+        .justify_between()
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .child(
+            text("Terminal App")
+                .font(theme::FONT_TITLE)
+                .color(p.text_primary),
+        )
+        .child(
+            text("[Return] Select  [Esc]")
+                .font(theme::FONT_META)
+                .color(p.text_muted),
+        );
+
+    let body_height = if picker.loading || picker.items.is_empty() {
+        44.0
+    } else {
+        let rows_h: f32 = picker
+            .items
+            .iter()
+            .map(|item| {
+                if matches!(item.preference, TerminalPreference::Custom(_)) {
+                    38.0
+                } else {
+                    30.0
+                }
+            })
+            .sum();
+        (24.0 + rows_h + 14.0).min(300.0)
+    };
+
+    let mut list = col()
+        .key("terminal-picker-scroll")
+        .w_full()
+        .h(body_height)
+        .shrink()
+        .min_h(0.0)
+        .py(6.0)
+        .gap(2.0)
+        .scroll(ScrollSpec::default());
+
+    if picker.loading {
+        list = list.child(
+            row()
+                .key("terminal-picker-loading")
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .child(
+                    text("Scanning installed terminals…")
+                        .font(theme::FONT_META)
+                        .color(p.text_muted),
+                ),
+        );
+    } else if picker.items.is_empty() {
+        list = list.child(
+            row()
+                .key("terminal-picker-empty")
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .child(
+                    text("No terminals found")
+                        .font(theme::FONT_META)
+                        .color(p.text_muted),
+                ),
+        );
+    } else {
+        list = list.child(popover_section_label(p, "INSTALLED TERMINALS"));
+        for (idx, item) in picker.items.iter().enumerate() {
+            let is_selected = picker.selected == idx;
+            let is_active = item.preference == state.terminal_app;
+            let row_bg = if is_selected {
+                p.row_selected_active
+            } else {
+                Color::TRANSPARENT
+            };
+            let title_color = if is_selected {
+                p.text_on_accent
+            } else if item.available {
+                p.text_primary
+            } else {
+                p.text_muted
+            };
+            let meta_color = if is_selected {
+                p.text_on_accent.alpha(0.82)
+            } else if !item.available {
+                p.error_text
+            } else {
+                p.text_muted
+            };
+
+            let check_col = el().w(14.0).center().child(
+                text(if is_active { "✓" } else { "" })
+                    .font(theme::FONT_LABEL)
+                    .color(if is_selected {
+                        p.text_on_accent
+                    } else {
+                        p.active_accent
+                    })
+                    .a11y_hidden(),
+            );
+
+            let label_block = match &item.preference {
+                TerminalPreference::Custom(path) => {
+                    let sub_path = fs::abbreviate_home(path, state.home_dir.as_deref());
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(&item.display_name)
+                                .font(theme::FONT_LABEL)
+                                .color(title_color)
+                                .truncate(),
+                        )
+                        .child(
+                            text(sub_path)
+                                .font(theme::FONT_META)
+                                .color(if is_selected {
+                                    p.text_on_accent.alpha(0.78)
+                                } else {
+                                    p.text_muted
+                                })
+                                .truncate(),
+                        )
+                }
+                TerminalPreference::Known(_) => col().grow(1.0).min_w(0.0).child(
+                    text(&item.display_name)
+                        .font(theme::FONT_BODY)
+                        .color(title_color)
+                        .truncate(),
+                ),
+            };
+
+            let row_height = if matches!(item.preference, TerminalPreference::Custom(_)) {
+                36.0
+            } else {
+                28.0
+            };
+
+            let mut item_row = row()
+                .key(format!("terminal-picker-item-{idx}"))
+                .role("button")
+                .label(format!("Select terminal {}", item.display_name))
+                .checked(is_active)
+                .w_full()
+                .h(row_height)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .radius(5.0)
+                .fill(row_bg)
+                .hover(if is_selected {
+                    p.row_selected_active
+                } else {
+                    p.row_hover
+                })
+                .press(p.row_press)
+                .on_press(move |s: &mut AppState| {
+                    let _ = s.select_terminal_picker_index(idx);
+                })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(8.0)
+                        .child(check_col)
+                        .child(label_block),
+                );
+
+            if !item.available {
+                item_row = item_row.child(
+                    text("not found")
+                        .font(theme::FONT_META)
+                        .color(meta_color)
+                        .a11y_hidden(),
+                );
+            } else if item.is_default {
+                item_row = item_row.child(
+                    text("default")
+                        .font(theme::FONT_META)
+                        .color(meta_color)
+                        .a11y_hidden(),
+                );
+            }
+
+            list = list.child(el().w_full().px(6.0).child(item_row));
+        }
+    }
+
+    let footer = el()
+        .key("terminal-picker-footer")
+        .w_full()
+        .px(6.0)
+        .py(6.0)
+        .border_sides([hair, 0.0, 0.0, 0.0], p.border_subtle)
+        .child(
+            row()
+                .key("terminal-picker-choose-other")
+                .role("button")
+                .label("Choose Other Application")
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .center_y()
+                .justify_between()
+                .radius(5.0)
+                .fill(p.pane_bg)
+                .hover(p.row_hover)
+                .press(p.row_press)
+                .border_sides([hair, hair, hair, hair], p.border_subtle)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.choose_custom_terminal_app(tx);
+                })
+                .child(
+                    text("Choose Other…")
+                        .font(theme::FONT_META)
+                        .color(p.text_primary),
+                )
+                .child(
+                    text(".app")
+                        .font(theme::FONT_META)
+                        .color(p.text_muted)
+                        .a11y_hidden(),
+                ),
+        );
+
+    col()
+        .key("terminal-picker-popover")
+        .role("dialog")
+        .label("Terminal App")
+        .w(320.0)
+        .max_h(390.0)
+        .radius(8.0)
+        .fill(p.toolbar_bg)
+        .border(1.0, p.border)
+        .shadow(12.0, 28.0, Color::srgb(0x000000).alpha(0.45))
+        .anchored_fit("titlebar", Side::Bottom, Align::Center, 12.0)
         .child(header)
         .child(list)
         .child(footer)
@@ -6297,5 +6571,101 @@ mod tests {
         assert!(!right.join("ext_a.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_picker_popover_renders_loading_items_missing_badge_backdrop_and_choose_other() {
+        use crate::terminal::{KnownTerminal, TerminalOption};
+
+        let mut rt = runtime(sample_state());
+
+        // Hidden by default at startup.
+        assert!(rt.find("terminal-picker-popover").is_none());
+
+        // Loading state renders cleanly while async scan is in flight.
+        rt.update(|s, _| {
+            s.terminal_picker = Some(TerminalPickerState {
+                loading: true,
+                items: Vec::new(),
+                selected: 0,
+                scan_generation: 1,
+            });
+        });
+        rt.frame(0.0);
+        assert!(rt.find("terminal-picker-popover").is_some());
+        assert!(rt.find("terminal-picker-loading").is_some());
+        assert!(rt.find("terminal-picker-choose-other").is_some());
+
+        // Seed detected terminals + missing configured terminal.
+        rt.update(|s, _| {
+            s.terminal_app = TerminalPreference::Known(KnownTerminal::Warp);
+            s.open_terminal_picker_with_items(vec![
+                TerminalOption {
+                    preference: TerminalPreference::Known(KnownTerminal::Terminal),
+                    display_name: "Terminal".to_owned(),
+                    app_path: Some(PathBuf::from("/System/Applications/Utilities/Terminal.app")),
+                    available: true,
+                    is_default: true,
+                },
+                TerminalOption {
+                    preference: TerminalPreference::Known(KnownTerminal::Ghostty),
+                    display_name: "Ghostty".to_owned(),
+                    app_path: Some(PathBuf::from("/Applications/Ghostty.app")),
+                    available: true,
+                    is_default: false,
+                },
+                TerminalOption {
+                    preference: TerminalPreference::Known(KnownTerminal::Warp),
+                    display_name: "Warp".to_owned(),
+                    app_path: None,
+                    available: false,
+                    is_default: false,
+                },
+            ]);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("terminal-picker-item-0").is_some());
+        assert!(rt.find("terminal-picker-item-1").is_some());
+        assert!(rt.find("terminal-picker-item-2").is_some());
+
+        // Clicking Ghostty selects it, closes popover, and updates status notice.
+        rt.click("terminal-picker-item-1");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.terminal_app,
+            TerminalPreference::Known(KnownTerminal::Ghostty)
+        );
+        assert!(rt.state.terminal_picker.is_none());
+        assert!(rt.find("terminal-picker-popover").is_none());
+
+        // Reopen and click backdrop outside card to dismiss without changing selection.
+        rt.update(|s, tx| {
+            let _ = s.open_terminal_picker(tx);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("terminal-picker-backdrop").is_some());
+        rt.pointer_down(40.0, 500.0);
+        rt.pointer_up(40.0, 500.0);
+        rt.frame(0.0);
+        assert!(rt.state.terminal_picker.is_none());
+        assert_eq!(
+            rt.state.terminal_app,
+            TerminalPreference::Known(KnownTerminal::Ghostty)
+        );
+
+        // Reopen and click `Choose Other…` triggers Rune's native open file dialog.
+        rt.update(|s, tx| {
+            let _ = s.open_terminal_picker(tx);
+        });
+        rt.frame(0.0);
+        rt.click("terminal-picker-choose-other");
+        rt.frame(0.0);
+        assert!(rt.file_dialog().is_some());
+        rt.resolve_file_dialog(None).expect("cancel file dialog");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.terminal_app,
+            TerminalPreference::Known(KnownTerminal::Ghostty)
+        );
     }
 }

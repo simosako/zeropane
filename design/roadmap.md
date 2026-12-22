@@ -201,11 +201,17 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 - Added an isolated zero-dependency macOS FFI boundary (`src/macos_clone.rs`) wrapping Darwin's `clonefile(2)` (`CLONE_NOFOLLOW | CLONE_NOOWNERCOPY`) while keeping `#![deny(unsafe_code)]` across the rest of the crate.
 - Integrated per-file APFS Copy-on-Write cloning into `copy_entry_recursive` across all copy workflows (`F5`, `⌘V`, drag-and-drop copy, `Keep Both`, staged `Overwrite`, and files inside copied directories / `.app` bundles), with same-volume `dev()` pre-checking, sticky fallback on non-APFS volumes, per-file `EXDEV` fallback, and strict propagation of hard errors (`EEXIST`, `EACCES`, `ENOSPC`, etc.).
 
+### Change 28: `open-in-terminal` *(Completed & Archived)*
+**Goal**: Fast, zero-startup-scan "Open in Terminal" workflow from pane/folder context menus, `File` menu, and `⌃⌘T`.
+- Added `src/terminal.rs` with a curated macOS terminal catalog (`Terminal`, `iTerm2`, `Ghostty`, `Warp`, `WezTerm`, `kitty`, `Alacritty`, `Rio`, `Hyper`, `Tabby`), custom `.app` support, and off-UI-thread `/usr/bin/open` launching (applying `--working-directory` for `Alacritty`, zero AppleScript, explicit missing-app error reporting without silent fallback).
+- Added dynamic `Open in <Terminal>` to empty pane background right-click menus (disabled on load errors), single regular directory row right-click menus, and `File -> Open in <Terminal>` (`⌃⌘T`, always targeting the active pane's current directory).
+- Added `zeropane -> Terminal App…` with zero startup scanning, on-demand off-thread catalog detection, a lightweight dark picker popover with `Choose Other…` (`NSOpenPanel`), and `terminal_app` persistence in `state.conf`.
+
 ---
 
 ### Future Backlog
 - macOS `QLThumbnailGenerator` integration in Quick Look for third-party document thumbnails and unsupported container previews.
 - Large operation progress indicator (byte/item progress bar) & mid-transfer cancellation.
 - Undo (`⌘Z`) for recent move/rename operations.
-- External app integration (`⌥⌘C` copy path, Open in Terminal, Reveal in Finder) and `.zip` compress/extract via `ditto`.
+- External app integration (`⌥⌘C` copy path, Reveal in Finder) and `.zip` compress/extract via `ditto`.
 - On-demand directory size calculation.
