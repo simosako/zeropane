@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::fs::{self as zp_fs, EntryKind};
+use crate::macos_clone::{self, CloneAttempt};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -610,9 +611,48 @@ fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-/// Copies a file, symlink, directory, or `.app` bundle recursively, preserving POSIX permissions
-/// and internal symlinks without dereferencing links.
+/// Per-operation state threaded through recursive copies to avoid repeated failing `clonefile(2)`
+/// syscalls on cross-volume or non-APFS destinations.
+struct CopyContext {
+    dst_dev: Option<u64>,
+    clone_supported: bool,
+}
+
+impl CopyContext {
+    fn for_destination(dst: &Path) -> Self {
+        let parent = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dst_dev = fs::metadata(parent).ok().map(|meta| meta.dev());
+        Self {
+            dst_dev,
+            clone_supported: true,
+        }
+    }
+
+    fn should_try_clone(&self, src_dev: u64) -> bool {
+        self.clone_supported && self.dst_dev == Some(src_dev)
+    }
+}
+
+/// Copies a file, symlink, directory, or `.app` bundle recursively, using macOS APFS
+/// Copy-on-Write `clonefile(2)` for same-volume regular files and falling back transparently to
+/// standard copying across volumes or on non-APFS filesystems.
 fn copy_entry_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut ctx = CopyContext::for_destination(dst);
+    copy_entry_recursive_with(src, dst, &mut ctx, &mut macos_clone::try_clone_file)
+}
+
+fn copy_entry_recursive_with<F>(
+    src: &Path,
+    dst: &Path,
+    ctx: &mut CopyContext,
+    cloner: &mut F,
+) -> io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
+{
     let meta = fs::symlink_metadata(src)?;
     let file_type = meta.file_type();
 
@@ -628,15 +668,41 @@ fn copy_entry_recursive(src: &Path, dst: &Path) -> io::Result<()> {
             let entry = entry_res?;
             let child_src = entry.path();
             let child_dst = dst.join(entry.file_name());
-            copy_entry_recursive(&child_src, &child_dst)?;
+            copy_entry_recursive_with(&child_src, &child_dst, ctx, cloner)?;
         }
         // Apply original directory permissions after populating children so read-only folders copy.
         let _ = fs::set_permissions(dst, meta.permissions());
         return Ok(());
     }
 
+    copy_regular_file_with(src, dst, &meta, ctx, cloner)
+}
+
+fn copy_regular_file_with<F>(
+    src: &Path,
+    dst: &Path,
+    src_meta: &fs::Metadata,
+    ctx: &mut CopyContext,
+    cloner: &mut F,
+) -> io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
+{
+    if src_meta.is_file() && ctx.should_try_clone(src_meta.dev()) {
+        match cloner(src, dst)? {
+            CloneAttempt::Cloned => return Ok(()),
+            CloneAttempt::Unsupported => {
+                // Remember non-support for remaining entries in this recursive copy operation.
+                ctx.clone_supported = false;
+            }
+            CloneAttempt::CrossDevice => {
+                // Fall back for this file only; other subtrees may still share the APFS volume.
+            }
+        }
+    }
+
     fs::copy(src, dst)?;
-    let _ = fs::set_permissions(dst, meta.permissions());
+    let _ = fs::set_permissions(dst, src_meta.permissions());
     Ok(())
 }
 
@@ -1144,6 +1210,177 @@ mod tests {
             execute_create_folder(&root, "assets"),
             OpOutcome::Error(msg) if msg.contains("already exists")
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_entry_recursive_uses_cloner_for_same_device_files_and_preserves_read_only_dirs() {
+        let root = temp_dir("clone-dispatch");
+        let src_dir = root.join("src");
+        let ro_sub = src_dir.join("readonly");
+        fs::create_dir_all(&ro_sub).expect("create readonly dir");
+        fs::write(src_dir.join("a.txt"), b"alpha").expect("write a");
+        fs::write(ro_sub.join("b.txt"), b"beta").expect("write b");
+        std::os::unix::fs::symlink("a.txt", src_dir.join("link.txt")).expect("create symlink");
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o555)).expect("chmod ro dir");
+
+        let dst_dir = root.join("dst");
+        let mut ctx = CopyContext::for_destination(&dst_dir);
+        let mut clone_calls = 0usize;
+        copy_entry_recursive_with(&src_dir, &dst_dir, &mut ctx, &mut |src, dst| {
+            clone_calls += 1;
+            macos_clone::try_clone_file(src, dst)
+        })
+        .expect("copy directory tree");
+
+        assert_eq!(
+            clone_calls, 2,
+            "cloner must be invoked once per regular file, never for directories or symlinks"
+        );
+        assert_eq!(fs::read(dst_dir.join("a.txt")).expect("read a"), b"alpha");
+        assert_eq!(
+            fs::read(dst_dir.join("readonly/b.txt")).expect("read b"),
+            b"beta"
+        );
+        assert!(
+            fs::symlink_metadata(dst_dir.join("link.txt"))
+                .expect("lstat link")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::metadata(dst_dir.join("readonly"))
+                .expect("stat copied ro dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+
+        // Restore write permissions on read-only directories so cleanup succeeds cleanly.
+        let _ = fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(dst_dir.join("readonly"), fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_entry_recursive_disables_cloning_for_remaining_files_after_unsupported() {
+        let root = temp_dir("clone-unsupported");
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).expect("create src");
+        fs::write(src_dir.join("one.txt"), b"111").expect("write one");
+        fs::write(src_dir.join("two.txt"), b"222").expect("write two");
+        fs::write(src_dir.join("three.txt"), b"333").expect("write three");
+
+        let dst_dir = root.join("dst");
+        let mut ctx = CopyContext::for_destination(&dst_dir);
+        let mut clone_calls = 0usize;
+        copy_entry_recursive_with(&src_dir, &dst_dir, &mut ctx, &mut |_src, _dst| {
+            clone_calls += 1;
+            Ok(CloneAttempt::Unsupported)
+        })
+        .expect("fallback copy should succeed");
+
+        assert_eq!(
+            clone_calls, 1,
+            "Unsupported must disable further clone attempts for the rest of the recursive copy"
+        );
+        assert!(!ctx.clone_supported);
+        assert_eq!(fs::read(dst_dir.join("one.txt")).expect("read one"), b"111");
+        assert_eq!(fs::read(dst_dir.join("two.txt")).expect("read two"), b"222");
+        assert_eq!(
+            fs::read(dst_dir.join("three.txt")).expect("read three"),
+            b"333"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_entry_recursive_falls_back_per_file_on_cross_device_and_skips_mismatched_dev() {
+        let root = temp_dir("clone-xdev");
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).expect("create src");
+        fs::write(src_dir.join("one.txt"), b"one").expect("write one");
+        fs::write(src_dir.join("two.txt"), b"two").expect("write two");
+
+        // 1. CrossDevice falls back for that file without permanently disabling clone_supported.
+        let dst_xdev = root.join("dst-xdev");
+        let mut ctx_xdev = CopyContext::for_destination(&dst_xdev);
+        let mut xdev_calls = 0usize;
+        copy_entry_recursive_with(&src_dir, &dst_xdev, &mut ctx_xdev, &mut |_src, _dst| {
+            xdev_calls += 1;
+            Ok(CloneAttempt::CrossDevice)
+        })
+        .expect("xdev fallback copy should succeed");
+        assert_eq!(xdev_calls, 2);
+        assert!(ctx_xdev.clone_supported);
+        assert_eq!(
+            fs::read(dst_xdev.join("one.txt")).expect("read one"),
+            b"one"
+        );
+        assert_eq!(
+            fs::read(dst_xdev.join("two.txt")).expect("read two"),
+            b"two"
+        );
+
+        // 2. When dst_dev differs from src_dev, cloner is skipped entirely (zero syscalls).
+        let dst_other_dev = root.join("dst-other-dev");
+        let src_dev = fs::symlink_metadata(src_dir.join("one.txt"))
+            .expect("stat src")
+            .dev();
+        let mut ctx_other = CopyContext {
+            dst_dev: Some(src_dev.wrapping_add(1)),
+            clone_supported: true,
+        };
+        let mut skipped_calls = 0usize;
+        copy_entry_recursive_with(
+            &src_dir,
+            &dst_other_dev,
+            &mut ctx_other,
+            &mut |_src, _dst| {
+                skipped_calls += 1;
+                Ok(CloneAttempt::Cloned)
+            },
+        )
+        .expect("cross-volume fallback copy should succeed");
+        assert_eq!(skipped_calls, 0);
+        assert_eq!(
+            fs::read(dst_other_dev.join("one.txt")).expect("read one"),
+            b"one"
+        );
+        assert_eq!(
+            fs::read(dst_other_dev.join("two.txt")).expect("read two"),
+            b"two"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_entry_recursive_propagates_hard_clone_errors_without_falling_back() {
+        let root = temp_dir("clone-hard-err");
+        let src = root.join("src.txt");
+        let dst = root.join("dst.txt");
+        fs::write(&src, b"incoming").expect("write src");
+        fs::write(&dst, b"existing").expect("write dst");
+
+        let mut ctx = CopyContext::for_destination(&dst);
+        let err = copy_entry_recursive_with(&src, &dst, &mut ctx, &mut |_src, _dst| {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            ))
+        })
+        .expect_err("hard AlreadyExists error must propagate");
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&dst).expect("existing dst preserved"),
+            b"existing",
+            "fallback fs::copy must NOT overwrite destination after a hard clone error"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

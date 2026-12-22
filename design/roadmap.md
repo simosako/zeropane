@@ -15,7 +15,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
   - Opposite-pane Quick Look toggle: `Space` (with `⌥Z` line wrap toggle, `←`/`→` PDF paging & media seek, `⇧Space` media play/pause)
   - Cross-pane operations: `F5` (Copy to opposite pane), `F6` (Move to opposite pane), `F8` / `⌘⌫` (Move to macOS Trash), standard macOS clipboard workflow (`⌘C` / `⌘V` / `⌥⌘V`), plus native in-app and external macOS drag-and-drop.
 - **Lightweight First**:
-  - Enforce `#![forbid(unsafe_code)]` across the crate and keep dependencies minimal.
+  - Enforce `#![deny(unsafe_code)]` across the crate (confining required Darwin syscalls such as `clonefile(2)` to small, well-tested FFI boundary modules) and keep dependencies minimal.
   - Use `El::virtual_rows` for directory lists and large previews so large folders and files remain fast and low-memory.
   - Perform filesystem reads, preview loading, and file operations off the UI thread (`rune::Latest<T>`, `rune::task::spawn`).
   - Keep idle CPU/GPU usage near zero (event-driven commits only, `GpuMemoryPolicy`, `rune::prewarm_gpu()`, and window-closed Dock standby via `App::keep_running` + `App::release_gpu_when_closed`).
@@ -194,9 +194,18 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 
 ---
 
-### Future Backlog (Post-v0.3.3)
+## Completed Changes (Post-v0.3.3 / Unreleased)
+
+### Change 27: `apfs-clonefile-copy` *(Completed & Archived)*
+**Goal**: Near-instant, zero-duplication regular-file copying on the same macOS APFS volume.
+- Added an isolated zero-dependency macOS FFI boundary (`src/macos_clone.rs`) wrapping Darwin's `clonefile(2)` (`CLONE_NOFOLLOW | CLONE_NOOWNERCOPY`) while keeping `#![deny(unsafe_code)]` across the rest of the crate.
+- Integrated per-file APFS Copy-on-Write cloning into `copy_entry_recursive` across all copy workflows (`F5`, `⌘V`, drag-and-drop copy, `Keep Both`, staged `Overwrite`, and files inside copied directories / `.app` bundles), with same-volume `dev()` pre-checking, sticky fallback on non-APFS volumes, per-file `EXDEV` fallback, and strict propagation of hard errors (`EEXIST`, `EACCES`, `ENOSPC`, etc.).
+
+---
+
+### Future Backlog
 - macOS `QLThumbnailGenerator` integration in Quick Look for third-party document thumbnails and unsupported container previews.
-- Large operation progress indicator (byte/item progress bar) & mid-transfer cancellation + APFS fast clone (`clonefile`) optimization.
+- Large operation progress indicator (byte/item progress bar) & mid-transfer cancellation.
 - Undo (`⌘Z`) for recent move/rename operations.
 - External app integration (`⌥⌘C` copy path, Open in Terminal, Reveal in Finder) and `.zip` compress/extract via `ditto`.
 - On-demand directory size calculation.

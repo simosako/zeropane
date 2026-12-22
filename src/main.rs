@@ -1,8 +1,9 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod app;
 mod branding;
 mod fs;
+mod macos_clone;
 mod menu;
 mod ops;
 mod pane;

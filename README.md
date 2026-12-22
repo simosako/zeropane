@@ -61,11 +61,11 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 
 - **Dual-Pane Browsing** — Browse two independent directories side by side and copy or move files directly across panes.
 - **Opposite-Pane Quick Look** — Preview syntax-highlighted source code and plain text (with toggleable line wrapping), scaled images, or file metadata in the opposite pane without losing its directory state.
-- **Native File Operations** — Copy, move, drag-and-drop (single or multi-selected items in-app with macOS Finder volume and `⌥`/`⌘` rules, plus symmetric Copy-only drag-out and drop-in with Finder and other macOS apps), inline rename (including APFS case-only renames), create folders, resolve destination conflicts inline, use Finder-compatible clipboard copy/paste/move, and delete safely to the macOS Trash.
+- **Native File Operations** — Copy (using APFS Copy-on-Write `clonefile` on the same volume with transparent fallback across volumes or non-APFS filesystems), move, drag-and-drop (single or multi-selected items in-app with macOS Finder volume and `⌥`/`⌘` rules, plus symmetric Copy-only drag-out and drop-in with Finder and other macOS apps), inline rename (including APFS case-only renames), create folders, resolve destination conflicts inline, use Finder-compatible clipboard copy/paste/move, and delete safely to the macOS Trash.
 - **Multi-Selection & Context Menus** — Select multiple items per pane for batch operations and use native macOS right-click context menus.
 - **Fast Navigation & Organization** — Navigate with per-pane Back/Forward history, an in-memory quick filter, type-ahead filename jump, Go to Folder path entry, independent per-pane sorting, dotfiles toggle, a Bookmarks & Quick Access popover, and a macOS Dock right-click bookmarks menu that opens folders directly in the left pane.
 - **Live Directory Updates** — Automatically refreshes panes and open Quick Look previews on external file changes via native macOS FSEvents.
-- **Lightweight & macOS-Native** — Built in safe Rust (`#![forbid(unsafe_code)]`) with Apple Metal rendering, virtualized lists, off-thread filesystem I/O, zero polling loops, low-resource window-closed Dock standby (releasing GPU and watchers until reopened), native `.app`/document launching, and standard macOS menu bar integration.
+- **Lightweight & macOS-Native** — Built in Rust (`#![deny(unsafe_code)]`, with FFI confined to a tiny isolated macOS `clonefile(2)` boundary) with Apple Metal rendering, virtualized lists, off-thread filesystem I/O, zero polling loops, low-resource window-closed Dock standby (releasing GPU and watchers until reopened), native `.app`/document launching, and standard macOS menu bar integration.
 
 ## Keyboard Shortcuts
 
