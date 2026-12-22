@@ -8,20 +8,21 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 
 ## Core Technical Decisions
 
-- **Target OS**: macOS only (Apple Metal via Rune, native macOS window chrome, LaunchServices / `Tx::open_path`, macOS Trash).
-- **Rune Dependency Strategy**: Pin `rune` and all required `[patch.crates-io]` entries (`winit`, `sctk-adwaita`, `parley_engine`, `wgpu-hal`, `naga`) to an immutable commit revision (`rev`) from the `dev` branch (`cfb58d28f7ac4e3633835bc3104ff0ae0c290b81` as baseline, synced against `../rune`).
-- **Keyboard Shortcuts**: Follow **macOS standard conventions** — do not hijack system-standard shortcuts such as `⌘M` (Minimize Window) or `⌘Q` (Quit).
+- **Target OS**: macOS only (Apple Metal via Rune, native macOS window chrome, LaunchServices / `Tx::open_path`, macOS Trash, native Dock menu, and AppKit drag-and-drop).
+- **Rune Dependency Strategy**: Pin `rune`, `rune-highlights`, `rune-kit-core` (`markdown`, `syntax`, `mermaid`, `ansi-log`), and all required `[patch.crates-io]` entries (`winit`, `sctk-adwaita`, `parley_engine`, `wgpu-hal`, `naga`) to an immutable commit revision (`rev`) from the `dev` branch (`cfb58d28f7ac4e3633835bc3104ff0ae0c290b81` as baseline, synced against `../rune`).
+- **Keyboard Shortcuts**: Follow **macOS standard conventions** — do not hijack system-standard shortcuts such as `⌘M` (Minimize Window), `⌘W` (Close Window), or `⌘Q` (Quit).
   - Active pane switch: `Tab`
-  - Opposite-pane Quick Look toggle: `Space`
-  - Cross-pane operations (Change 3): `F5` (Copy to opposite pane), `F6` (Move to opposite pane), `F8` / `⌘⌫` (Move to macOS Trash), plus standard macOS clipboard workflow (`⌘C` / `⌘V` / `⌥⌘V`).
+  - Opposite-pane Quick Look toggle: `Space` (with `⌥Z` line wrap toggle, `←`/`→` PDF paging & media seek, `⇧Space` media play/pause)
+  - Cross-pane operations: `F5` (Copy to opposite pane), `F6` (Move to opposite pane), `F8` / `⌘⌫` (Move to macOS Trash), standard macOS clipboard workflow (`⌘C` / `⌘V` / `⌥⌘V`), plus native in-app and external macOS drag-and-drop.
 - **Lightweight First**:
-  - Use `El::virtual_rows` for directory lists so large folders remain fast and low-memory.
+  - Enforce `#![forbid(unsafe_code)]` across the crate and keep dependencies minimal.
+  - Use `El::virtual_rows` for directory lists and large previews so large folders and files remain fast and low-memory.
   - Perform filesystem reads, preview loading, and file operations off the UI thread (`rune::Latest<T>`, `rune::task::spawn`).
-  - Keep idle CPU/GPU usage near zero (event-driven commits only, `GpuMemoryPolicy`, `rune::prewarm_gpu()`).
-- **Quick Look Initial Scope (Change 2)**:
-  - Keep initial preview minimal and fast: **text/code (with syntax highlighting)** and **images** only.
+  - Keep idle CPU/GPU usage near zero (event-driven commits only, `GpuMemoryPolicy`, `rune::prewarm_gpu()`, and window-closed Dock standby via `App::keep_running` + `App::release_gpu_when_closed`).
+- **Quick Look Scope**:
+  - Bounded, off-UI-thread opposite-pane previews covering: **text/code** (with syntax highlighting and toggleable line wrapping), **images & `.icns`**, **rich Markdown** (with `Source`/`Rendered` toggle, GFM tables, bounded local images, and embedded Mermaid), **standalone Mermaid diagrams**, **Diff/Patch** (`Split`/`Unified`), **ANSI-colored logs**, **read-only `.zip` archive listings**, **on-demand PDF page rasterization**, and **native AVFoundation video (poster-first) & audio (paused-by-default) playback**.
   - All other file types (and directories) display concise **metadata** (size, kind, modified date, permissions/item count).
-  - Richer formats (e.g., PDF, video, macOS QuickLook thumbnails) are deferred to a later change after core functionality is complete.
+  - macOS `QLThumbnailGenerator` integration for arbitrary third-party document thumbnails remains deferred to the post-v0.3.3 backlog.
 
 ---
 
@@ -121,9 +122,81 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 
 ---
 
-### Future Backlog (Post-v0.2.0)
-- Extended Quick Look previews (PDF, audio/video, macOS `QLThumbnailGenerator` integration).
-- Large operation progress indicator & cancellation + APFS fast clone optimization.
+## Completed Changes (v0.2.1 – v0.2.5)
+
+*(Note: `v0.2.1` shipped a maintenance fix avoiding a UTF-8 boundary panic in `is_app_bundle_name`.)*
+
+### Change 15: `homebrew-cask-distribution` *(v0.2.2 — Completed & Archived)*
+**Goal**: Zero-friction macOS installation and upgrades via a dedicated Homebrew custom tap Cask.
+- Published `Casks/zeropane.rb` in `simosako/homebrew-tap` with automated `com.apple.quarantine` clearing in `postflight_steps` for ad-hoc signed builds.
+- Added deterministic Cask rendering (`scripts/render-homebrew-cask.sh`) and an automated `update-homebrew-tap` job in `.github/workflows/release.yml` on `v*` tag pushes.
+- Updated `README.md` with `brew install --cask simosako/tap/zeropane` as the recommended installation method alongside manual `.dmg` instructions.
+
+### Change 16: `dock-bookmarks-menu` *(v0.2.3 — Completed & Archived)*
+**Goal**: Native macOS Dock right-click bookmarks menu with low-resource window-closed standby.
+- Populated the macOS Dock icon right-click menu (`MenuItem::dock()`) with Quick Access folders and user bookmarks (disambiguating duplicate names), dynamically synced on bookmark changes and opening selected folders directly into the left pane.
+- Enabled macOS-standard window-closed standby (`App::keep_running` + `App::release_gpu_when_closed`), pausing FSEvents watchers and flushing persisted state when closed (`⌘W`) and reopening cleanly via Dock click, Dock bookmark, or `File -> New Window` (`⌘N`).
+
+### Change 17: `preview-text-wrap` *(v0.2.4 — Completed & Archived)*
+**Goal**: Readable long prose and code lines in Quick Look text previews without ellipsis truncation.
+- Enabled soft line wrapping by default (`preview_wrap = true`) inside virtualized text/code Quick Look rows, with a header `Wrap` button, `⌥Z` shortcut, and `View -> Wrap Preview Lines` menu item.
+- Added unwrapped horizontal-scrolling mode (`scroll_xy`) when wrap is toggled off and persisted `preview_wrap` in `state.conf`.
+
+### Change 18: `zip-archive-preview` *(v0.2.5 — Completed & Archived)*
+**Goal**: Fast, bounded, read-only `.zip` archive inspection in Quick Look with zero extra dependencies.
+- Added a pure-Rust off-UI-thread ZIP Central Directory (including ZIP64) parser enforcing strict entry and byte bounds without decompressing payloads.
+- Rendered a virtualized archive listing (`Name`, `Size`, `Packed`) with summary bar (item count, uncompressed size, savings ratio, encryption badge) and graceful metadata fallback for corrupt/unsupported archives.
+
+### Change 19: `markdown-rich-preview` *(v0.2.5 — Completed & Archived)*
+**Goal**: Crisp formatted Markdown rendering by default in Quick Look with on-demand raw source inspection.
+- Integrated `rune-kit-core` (`markdown`, `syntax`) to render `.md` / `.markdown` files with headings, emphasis, lists, task checkboxes, blockquotes, syntax-highlighted code blocks, GFM tables, clickable external links, and bounded async local image loading (capped at 16 images per document).
+- Added a compact `Source` / `Rendered` header toggle (showing `Wrap` / `⌥Z` in raw source mode) and prompt cache/image release on preview close or target switch.
+
+### Change 20: `pdf-and-icns-preview` *(v0.2.5 — Completed & Archived)*
+**Goal**: Native macOS PDF document pagination and `.icns` icon previews in Quick Look with zero new dependencies.
+- Routed `.icns` files through Rune's bounded `ImageCache` pipeline (`macOS Icon`).
+- Added off-UI-thread PDF rasterization via macOS CoreGraphics (`rune::PdfPreview`, <= 64 MiB limit, `max_edge_px = 1920`, single active page in memory) with `Prev` / `Next` controls, `Page N / M` indicator, `←` / `→` page turning, and latest-wins cancellation.
+
+### Change 21: `developer-rich-previews` *(v0.2.5 — Completed & Archived)*
+**Goal**: First-class developer previews for Mermaid diagrams, diffs/patches, and ANSI-colored logs.
+- Enabled `rune-kit-core` `"mermaid"` and `"ansi-log"` features (workspace-internal only, zero new third-party crates).
+- Added native vector Mermaid diagram rendering (embedded ` ```mermaid ` blocks inside Markdown and standalone `.mmd` / `.mermaid` files with `Source` / `Rendered` toggle), virtualized `DiffView` for `.diff` / `.patch` files (`Split` / `Unified` toggle, `+added / -removed` stats, synced `Wrap`), and virtualized `LogView` for `.ansi` / `.ans` and ANSI-escaped `.log` / text files.
+
+### Change 22: `media-playback-preview` *(v0.2.5 — Completed & Archived)*
+**Goal**: Native macOS video and audio Quick Look previews with zero idle redraws when paused or settled.
+- Added off-thread media probing (`rune::probe_media`) and native AVFoundation/CoreVideo playback for video (`.mp4`, `.mov`, `.m4v` — poster-first, paused on load) and audio (`.mp3`, `.m4a`, `.wav`, `.aac`, `.aif`, `.aiff`, `.flac`, `.caf` — paused on load).
+- Provided compact transport controls (Play/Pause + `⇧Space`, `-5s` / `+5s` + `←` / `→`, scrub slider, `MM:SS / MM:SS`, Mute/Unmute), subtitle duration/dimensions, immediate player teardown on close/switch, and metadata fallback for unsupported/corrupt media.
+- Also refreshed macOS application icon assets in `v0.2.5`.
+
+---
+
+## Completed Changes (v0.3.0 – v0.3.3)
+
+### Change 23: `unified-titlebar-and-pane-path-edit` *(v0.3.0 — Completed & Archived)*
+**Goal**: Reclaim vertical listing space and allow direct per-pane inline path editing.
+- Removed the redundant global top navigation bar (`top-bar`) and active-pane badge; moved the `Bookmarks` trigger and conditional `Hidden Off` indicator into the trailing side of the unified macOS titlebar.
+- Made both left and right pane header path areas directly clickable to focus an inline path editor in place (matching `⇧⌘G` / `⌘L`), moving contextual `[Return] Go  [Esc] Cancel` hints and path validation errors to the bottom status bar.
+
+### Change 24: `add-in-app-file-drag-and-drop` *(v0.3.1 — Completed & Archived)*
+**Goal**: Native mouse drag-and-drop for single and multi-selected files inside zeropane.
+- Added in-app drag-and-drop via Rune's `app_drag` and `on_modifiers` APIs supporting single items and active multi-selections across panes, into subfolders, and onto `..` (rejecting `.app` bundles as folder targets, self/descendant drops, same-directory drops, and Quick Look panes).
+- Implemented Finder-compliant Move/Copy resolution (same-volume Move, cross-volume Copy, `⌥` forces Copy, `⌘` forces Move) using cached per-pane `dev_id`, with dimmed source rows, floating drag pill with live Copy/Move badge, single-target drop highlights, and shared conflict-aware off-thread transfer execution.
+
+### Change 25: `add-external-file-drag-and-drop` *(v0.3.2 — Completed & Archived)*
+**Goal**: Seamless drag-in and drag-out interoperability with Finder, Desktop, and other macOS apps.
+- Added external file drop-in (`El::on_drop_files`) accepting files, directories, `.app` bundles, and staged macOS file promises/images into either pane, folder rows, or `..` as off-thread Copy transfers with target-pane activation and inline conflict handling.
+- Added seamless external drag-out handoff (`El::drag_out`) transitioning from in-app drag to a native `NSDraggingSession` when leaving the window with symmetric Copy-only semantics, no in-app re-drop after handoff, preserved source dimming across the session, and post-drop cleanup/synchronization.
+
+### Change 26: `per-arch-macos-distribution` *(v0.3.3 — Completed & Archived)*
+**Goal**: Halve download and installed bundle size by shipping architecture-specific macOS builds.
+- Replaced the tag-release Universal `.dmg` with separate Apple Silicon (`arm64`) and Intel (`x86_64`) `.dmg` artifacts and `.sha256` checksums in `.github/workflows/release.yml`.
+- Updated `scripts/render-homebrew-cask.sh` and `simosako/homebrew-tap` to use Homebrew Cask's `arch arm: "arm64", intel: "x86_64"` selector, keeping `brew install` / `brew upgrade` identical on every Mac while retaining local `--arch universal` support in `scripts/package-macos.sh`.
+
+---
+
+### Future Backlog (Post-v0.3.3)
+- macOS `QLThumbnailGenerator` integration in Quick Look for third-party document thumbnails and unsupported container previews.
+- Large operation progress indicator (byte/item progress bar) & mid-transfer cancellation + APFS fast clone (`clonefile`) optimization.
 - Undo (`⌘Z`) for recent move/rename operations.
 - External app integration (`⌥⌘C` copy path, Open in Terminal, Reveal in Finder) and `.zip` compress/extract via `ditto`.
 - On-demand directory size calculation.
