@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
@@ -211,7 +212,7 @@ pub struct MarkdownPreview {
     pub truncated: bool,
     pub mode: MarkdownViewMode,
     pub source_cache: Option<TextPreview>,
-    pub images: Vec<(String, Image)>,
+    pub images: Arc<[(String, Image)]>,
     pub pending_images: usize,
 }
 
@@ -237,7 +238,7 @@ impl MarkdownPreview {
             truncated,
             mode: MarkdownViewMode::Rendered,
             source_cache: None,
-            images,
+            images: Arc::from(images),
             pending_images,
         }
     }
@@ -659,45 +660,53 @@ impl PreviewState {
     /// Formats the subtitle line beneath `Quick Look: <name>` (e.g., `2.6 KB • Rust source file`).
     #[must_use]
     pub fn subtitle(&self) -> String {
-        let mut parts: Vec<String> = Vec::with_capacity(3);
+        let mut out = String::with_capacity(48);
+        let push_sep = |out: &mut String| {
+            if !out.is_empty() {
+                out.push_str(" • ");
+            }
+        };
         if let Some(bytes) = self.file_size {
-            parts.push(zfs::format_bytes(bytes));
+            out.push_str(&zfs::format_bytes(bytes));
         }
         if !self.kind_label.is_empty() {
-            parts.push(self.kind_label.clone());
+            push_sep(&mut out);
+            out.push_str(&self.kind_label);
         }
         match &self.content {
             PreviewContent::Image(img) => {
                 if let ImageStatus::Ready([w, h]) = img.status {
-                    parts.push(format!("{w} × {h} px"));
+                    push_sep(&mut out);
+                    let _ = write!(&mut out, "{w} × {h} px");
                 }
             }
             PreviewContent::Archive(archive) => {
-                parts.push(format_item_count(archive.total_entries));
+                push_sep(&mut out);
+                write_count(&mut out, archive.total_entries, "item", "items");
             }
             PreviewContent::Pdf(pdf) => {
-                parts.push(format_page_count(pdf.page_count));
+                push_sep(&mut out);
+                write_count(&mut out, pdf.page_count as u64, "page", "pages");
             }
             PreviewContent::Media(media) => {
                 if media.kind == MediaKind::Video
                     && let Some((w, h)) = media.effective_size()
                 {
-                    parts.push(format!("{w} × {h}"));
+                    push_sep(&mut out);
+                    let _ = write!(&mut out, "{w} × {h}");
                 }
                 if let Some(dur) = media.effective_duration() {
-                    parts.push(format_media_duration(dur));
+                    push_sep(&mut out);
+                    write_media_duration(&mut out, dur);
                 }
             }
             PreviewContent::Diff(diff) => {
-                parts.push(format_diff_summary(
-                    diff.file_count,
-                    diff.additions,
-                    diff.deletions,
-                ));
+                push_sep(&mut out);
+                write_diff_summary(&mut out, diff.file_count, diff.additions, diff.deletions);
             }
             _ => {}
         }
-        parts.join(" • ")
+        out
     }
 
     /// Stable scroll container key for scrollable preview content.
@@ -1517,44 +1526,54 @@ fn resolve_zip64_entry_sizes(
     Err(ZipReadError::Invalid("Missing ZIP64 extra field"))
 }
 
+fn write_thousands(out: &mut String, n: u64) {
+    // Max `u64` is 20 digits + 6 commas = 26 ASCII bytes.
+    let mut buf = [0u8; 26];
+    let mut pos = buf.len();
+    let mut rem = n;
+    let mut group = 0u8;
+    loop {
+        if group == 3 {
+            pos -= 1;
+            buf[pos] = b',';
+            group = 0;
+        }
+        pos -= 1;
+        buf[pos] = b'0' + (rem % 10) as u8;
+        rem /= 10;
+        group += 1;
+        if rem == 0 {
+            break;
+        }
+    }
+    if let Ok(formatted) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(formatted);
+    }
+}
+
 /// Formats a non-negative integer with thousands separators (e.g., `15,432`).
 #[must_use]
 pub fn format_thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let len = digits.len();
-    if len <= 3 {
-        return digits;
-    }
-    let mut out = String::with_capacity(len + (len - 1) / 3);
-    for (idx, ch) in digits.chars().enumerate() {
-        if idx > 0 && (len - idx).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
+    let mut out = String::with_capacity(8);
+    write_thousands(&mut out, n);
     out
 }
 
-fn format_count(count: u64, singular: &str, plural: &str) -> String {
-    let noun = if count == 1 { singular } else { plural };
-    format!("{} {noun}", format_thousands(count))
+fn write_count(out: &mut String, count: u64, singular: &str, plural: &str) {
+    write_thousands(out, count);
+    out.push(' ');
+    out.push_str(if count == 1 { singular } else { plural });
 }
 
 /// Formats an item count with singular/plural noun and thousands separators (e.g., `1 item`, `2,000 items`).
 #[must_use]
 pub fn format_item_count(count: u64) -> String {
-    format_count(count, "item", "items")
+    let mut out = String::with_capacity(16);
+    write_count(&mut out, count, "item", "items");
+    out
 }
 
-/// Formats a PDF page count with singular/plural noun and thousands separators (e.g., `1 page`, `12 pages`).
-#[must_use]
-fn format_page_count(count: usize) -> String {
-    format_count(count as u64, "page", "pages")
-}
-
-/// Formats a media duration or playback position as `M:SS` or `H:MM:SS` (e.g., `0:34`, `1:02:05`).
-#[must_use]
-pub fn format_media_duration(seconds: f64) -> String {
+fn write_media_duration(out: &mut String, seconds: f64) {
     let total = if seconds.is_finite() && seconds > 0.0 {
         seconds.floor() as u64
     } else {
@@ -1564,10 +1583,18 @@ pub fn format_media_duration(seconds: f64) -> String {
     let minutes = (total % 3_600) / 60;
     let secs = total % 60;
     if hours > 0 {
-        format!("{hours}:{minutes:02}:{secs:02}")
+        let _ = write!(out, "{hours}:{minutes:02}:{secs:02}");
     } else {
-        format!("{minutes}:{secs:02}")
+        let _ = write!(out, "{minutes}:{secs:02}");
     }
+}
+
+/// Formats a media duration or playback position as `M:SS` or `H:MM:SS` (e.g., `0:34`, `1:02:05`).
+#[must_use]
+pub fn format_media_duration(seconds: f64) -> String {
+    let mut out = String::with_capacity(8);
+    write_media_duration(&mut out, seconds);
+    out
 }
 
 /// Synthesizes a valid minimal 16-bit mono PCM WAV buffer in memory (used by headless scenes and tests).
@@ -1594,15 +1621,12 @@ pub fn synth_pcm_wav_bytes(sample_rate: u32, frame_count: usize) -> Vec<u8> {
     out
 }
 
-/// Formats a diff file/line summary for the Quick Look subtitle (e.g., `2 files • +14 −6`).
-#[must_use]
-fn format_diff_summary(file_count: usize, additions: usize, deletions: usize) -> String {
-    format!(
-        "{} • +{} −{}",
-        format_count(file_count as u64, "file", "files"),
-        format_thousands(additions as u64),
-        format_thousands(deletions as u64)
-    )
+fn write_diff_summary(out: &mut String, file_count: usize, additions: usize, deletions: usize) {
+    write_count(out, file_count as u64, "file", "files");
+    out.push_str(" • +");
+    write_thousands(out, additions as u64);
+    out.push_str(" −");
+    write_thousands(out, deletions as u64);
 }
 
 /// Returns `true` when `source` contains at least one ANSI CSI escape prefix (`ESC [`).
@@ -1910,12 +1934,12 @@ fn read_bounded_utf8_text(
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) => {
-            return BoundedUtf8Outcome::Fallback(Box::new(PreviewOutcome {
-                path: path.to_path_buf(),
-                kind_label: kind_label.to_owned(),
-                file_size: None,
-                payload: PreviewPayload::Error(format_read_error(path, &err)),
-            }));
+            return BoundedUtf8Outcome::Fallback(Box::new(PreviewOutcome::error(
+                path,
+                kind_label,
+                None,
+                format_read_error(path, &err),
+            )));
         }
     };
 
@@ -1931,12 +1955,12 @@ fn read_bounded_utf8_text(
         .take((TEXT_PREVIEW_MAX_BYTES + 1) as u64)
         .read_to_end(&mut buf)
     {
-        return BoundedUtf8Outcome::Fallback(Box::new(PreviewOutcome {
-            path: path.to_path_buf(),
-            kind_label: kind_label.to_owned(),
-            file_size: meta_len,
-            payload: PreviewPayload::Error(format_read_error(path, &err)),
-        }));
+        return BoundedUtf8Outcome::Fallback(Box::new(PreviewOutcome::error(
+            path,
+            kind_label,
+            meta_len,
+            format_read_error(path, &err),
+        )));
     }
 
     let truncated = buf.len() > TEXT_PREVIEW_MAX_BYTES;
@@ -1962,8 +1986,8 @@ fn read_bounded_utf8_text(
         )));
     }
 
-    let Some(valid_len) = bounded_utf8_valid_len(&buf, truncated) else {
-        return BoundedUtf8Outcome::Fallback(Box::new(load_metadata_outcome(
+    let non_utf8_fallback = || {
+        BoundedUtf8Outcome::Fallback(Box::new(load_metadata_outcome(
             path,
             EntryKind::File,
             "Binary file",
@@ -1973,23 +1997,23 @@ fn read_bounded_utf8_text(
                 "Non-UTF-8 content cannot be displayed as text — press Return to open with the default macOS app."
                     .to_owned(),
             ),
-        )));
+        )))
     };
-    buf.truncate(valid_len);
 
-    // `valid_len` is verified UTF-8 above, so conversion succeeds without scanning again.
-    let Ok(source) = String::from_utf8(buf) else {
-        return BoundedUtf8Outcome::Fallback(Box::new(load_metadata_outcome(
-            path,
-            EntryKind::File,
-            "Binary file",
-            home_dir,
-            now,
-            Some(
-                "Non-UTF-8 content cannot be displayed as text — press Return to open with the default macOS app."
-                    .to_owned(),
-            ),
-        )));
+    // Validate and transfer ownership in a single UTF-8 pass; when truncated mid-character at the
+    // read cap, trim the trailing incomplete sequence and convert the valid prefix.
+    let source = match String::from_utf8(buf) {
+        Ok(source) => source,
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+            let valid_len = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid_len);
+            match String::from_utf8(bytes) {
+                Ok(source) => source,
+                Err(_) => return non_utf8_fallback(),
+            }
+        }
+        Err(_) => return non_utf8_fallback(),
     };
 
     BoundedUtf8Outcome::Text {
@@ -2040,10 +2064,10 @@ fn extract_local_markdown_images(base_dir: Option<&Path>, source: &str) -> Vec<M
     out
 }
 
-fn collect_local_images_from_blocks(
-    blocks: &[Block],
+fn collect_local_images_from_blocks<'a>(
+    blocks: &'a [Block],
     base_dir: Option<&Path>,
-    seen: &mut HashSet<String>,
+    seen: &mut HashSet<&'a str>,
     out: &mut Vec<MarkdownImageRef>,
 ) {
     for block in blocks {
@@ -2052,7 +2076,7 @@ fn collect_local_images_from_blocks(
         }
         match block {
             Block::Image { src, .. } => {
-                if !seen.insert(src.clone()) {
+                if !seen.insert(src.as_str()) {
                     continue;
                 }
                 if let Some(resolved_path) = resolve_local_markdown_image(base_dir, src) {
@@ -2078,6 +2102,12 @@ fn collect_local_images_from_blocks(
     }
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 fn resolve_local_markdown_image(base_dir: Option<&Path>, raw_src: &str) -> Option<PathBuf> {
     let trimmed = raw_src.trim();
     if trimmed.is_empty() {
@@ -2085,23 +2115,19 @@ fn resolve_local_markdown_image(base_dir: Option<&Path>, raw_src: &str) -> Optio
     }
 
     // Reject remote or non-file URI schemes so previewing Markdown never performs network I/O.
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("data:")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("javascript:")
-        || lower.starts_with("ftp://")
+    if starts_with_ignore_ascii_case(trimmed, "http://")
+        || starts_with_ignore_ascii_case(trimmed, "https://")
+        || starts_with_ignore_ascii_case(trimmed, "data:")
+        || starts_with_ignore_ascii_case(trimmed, "mailto:")
+        || starts_with_ignore_ascii_case(trimmed, "javascript:")
+        || starts_with_ignore_ascii_case(trimmed, "ftp://")
     {
         return None;
     }
 
-    let (candidate, prefer_decoded) = if lower.starts_with("file://") {
+    let (candidate, prefer_decoded) = if starts_with_ignore_ascii_case(trimmed, "file://") {
         let rest = &trimmed[7..];
-        let path_part = if rest
-            .get(..10)
-            .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
-        {
+        let path_part = if starts_with_ignore_ascii_case(rest, "localhost/") {
             &rest[9..]
         } else {
             rest
@@ -2325,18 +2351,6 @@ fn load_text_or_binary_preview(
     }
 }
 
-/// Returns the valid UTF-8 prefix length of `buf`, trimming an incomplete trailing multi-byte sequence when `truncated`.
-fn bounded_utf8_valid_len(buf: &[u8], truncated: bool) -> Option<usize> {
-    match std::str::from_utf8(buf) {
-        Ok(_) => Some(buf.len()),
-        Err(err) if truncated && err.error_len().is_none() => {
-            // Cut fell mid-character at the read cap; keep the valid UTF-8 prefix.
-            Some(err.valid_up_to())
-        }
-        Err(_) => None,
-    }
-}
-
 /// Highlights `source` using `rune-highlights` and builds virtual-row-ready lines with capped width.
 #[must_use]
 pub fn highlight_text_source(
@@ -2355,6 +2369,7 @@ pub fn highlight_text_source(
     };
 
     let mut lines = Vec::new();
+    let mut byte_map = Vec::new();
     let bytes = source.as_bytes();
     let mut line_start = 0usize;
     let mut tok_idx = 0usize;
@@ -2375,7 +2390,13 @@ pub fn highlight_text_source(
         }
 
         let raw_line = &source[line_start..content_end];
-        let highlighted = build_highlighted_line(raw_line, line_start, &tokens[tok_idx..], &syntax);
+        let highlighted = build_highlighted_line(
+            raw_line,
+            line_start,
+            &tokens[tok_idx..],
+            &syntax,
+            &mut byte_map,
+        );
         lines.push(highlighted);
 
         if line_end >= bytes.len() {
@@ -2408,9 +2429,39 @@ fn build_highlighted_line(
     line_start: usize,
     tokens: &[(std::ops::Range<usize>, rune_highlights::Token)],
     syntax: &theme::SyntaxPalette,
+    byte_map: &mut Vec<usize>,
 ) -> HighlightedLine {
+    // Fast path: lines without tabs within the byte cap have 1:1 raw-to-output byte offsets.
+    if raw_line.len() <= MAX_LINE_BYTES && !raw_line.as_bytes().contains(&b'\t') {
+        let capped_end_abs = line_start + raw_line.len();
+        let mut spans = Vec::new();
+        for (range, tok) in tokens {
+            if range.start >= capped_end_abs {
+                break;
+            }
+            let start_abs = range.start.max(line_start);
+            let end_abs = range.end.min(capped_end_abs);
+            if start_abs < end_abs {
+                spans.push(
+                    Span::new(start_abs - line_start, end_abs - line_start)
+                        .color(theme::syntax_color(tok.name(), syntax)),
+                );
+            }
+        }
+        return HighlightedLine {
+            text: raw_line.to_owned(),
+            spans,
+        };
+    }
+
     let mut expanded = String::with_capacity(raw_line.len().min(MAX_LINE_BYTES));
-    let mut byte_map = vec![0usize; raw_line.len() + 1];
+    let has_tokens = tokens
+        .first()
+        .is_some_and(|(range, _)| range.start < line_start + raw_line.len());
+    if has_tokens {
+        byte_map.clear();
+        byte_map.resize(raw_line.len() + 1, 0);
+    }
     let mut raw_prefix_end = 0usize;
     let mut line_truncated = false;
 
@@ -2430,30 +2481,35 @@ fn build_highlighted_line(
         }
         let out_end = expanded.len();
 
-        for slot in &mut byte_map[byte_idx..byte_idx + char_len] {
-            *slot = out_start;
-        }
         raw_prefix_end = byte_idx + char_len;
-        byte_map[raw_prefix_end] = out_end;
+        if has_tokens {
+            for slot in &mut byte_map[byte_idx..raw_prefix_end] {
+                *slot = out_start;
+            }
+            byte_map[raw_prefix_end] = out_end;
+        }
     }
 
-    let capped_end_abs = line_start + raw_prefix_end;
     let mut spans = Vec::new();
-    for (range, tok) in tokens {
-        if range.start >= capped_end_abs {
-            break;
-        }
-        let start_abs = range.start.max(line_start);
-        let end_abs = range.end.min(capped_end_abs);
-        if start_abs >= end_abs {
-            continue;
-        }
-        let mapped_start = byte_map[start_abs - line_start];
-        let mapped_end = byte_map[end_abs - line_start];
-        if mapped_start < mapped_end {
-            spans.push(
-                Span::new(mapped_start, mapped_end).color(theme::syntax_color(tok.name(), syntax)),
-            );
+    if has_tokens {
+        let capped_end_abs = line_start + raw_prefix_end;
+        for (range, tok) in tokens {
+            if range.start >= capped_end_abs {
+                break;
+            }
+            let start_abs = range.start.max(line_start);
+            let end_abs = range.end.min(capped_end_abs);
+            if start_abs >= end_abs {
+                continue;
+            }
+            let mapped_start = byte_map[start_abs - line_start];
+            let mapped_end = byte_map[end_abs - line_start];
+            if mapped_start < mapped_end {
+                spans.push(
+                    Span::new(mapped_start, mapped_end)
+                        .color(theme::syntax_color(tok.name(), syntax)),
+                );
+            }
         }
     }
 
@@ -2559,7 +2615,8 @@ fn format_posix_permissions(mode: u32) -> String {
         text.push(if triad & 0o2 != 0 { 'w' } else { '-' });
         text.push(if triad & 0o1 != 0 { 'x' } else { '-' });
     }
-    format!("{text} ({bits:04o})")
+    let _ = write!(&mut text, " ({bits:04o})");
+    text
 }
 
 fn format_read_error(path: &Path, err: &std::io::Error) -> String {
@@ -2756,11 +2813,25 @@ mod tests {
     fn formatting_helpers_and_ansi_detection() {
         assert_eq!(format_posix_permissions(0o100_755), "rwxr-xr-x (0755)");
         assert_eq!(format_posix_permissions(0o100_644), "rw-r--r-- (0644)");
-        assert_eq!(format_page_count(1), "1 page");
-        assert_eq!(format_page_count(12), "12 pages");
-        assert_eq!(format_page_count(1_250), "1,250 pages");
-        assert_eq!(format_diff_summary(1, 2, 1), "1 file • +2 −1");
-        assert_eq!(format_diff_summary(3, 1_200, 45), "3 files • +1,200 −45");
+        assert_eq!(format_thousands(0), "0");
+        assert_eq!(format_thousands(999), "999");
+        assert_eq!(format_thousands(1_000), "1,000");
+        assert_eq!(format_thousands(1_234_567), "1,234,567");
+        let fmt_pages = |n: u64| {
+            let mut s = String::new();
+            write_count(&mut s, n, "page", "pages");
+            s
+        };
+        assert_eq!(fmt_pages(1), "1 page");
+        assert_eq!(fmt_pages(12), "12 pages");
+        assert_eq!(fmt_pages(1_250), "1,250 pages");
+        let fmt_diff = |files, add, del| {
+            let mut s = String::new();
+            write_diff_summary(&mut s, files, add, del);
+            s
+        };
+        assert_eq!(fmt_diff(1, 2, 1), "1 file • +2 −1");
+        assert_eq!(fmt_diff(3, 1_200, 45), "3 files • +1,200 −45");
         assert!(contains_ansi_csi("\x1b[32mPASS\x1b[0m"));
         assert!(!contains_ansi_csi("plain log line without escapes"));
     }

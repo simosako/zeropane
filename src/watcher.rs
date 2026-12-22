@@ -290,7 +290,7 @@ mod tests {
         let right_raw = PathBuf::from("/tmp/zeropane-right");
         let targets = WatchedTargets {
             left: Some(WatchedDir {
-                raw: left_raw.clone(),
+                raw: left_raw,
                 canonical: Some(PathBuf::from("/private/tmp/zeropane-left")),
             }),
             right: Some(WatchedDir {

@@ -203,12 +203,13 @@ impl DirEntry {
     }
 }
 
-/// Directory listing result bundled with cached volume device IDs for `dir` and its parent.
+/// Directory listing result bundled with cached volume device IDs and canonical path for `dir`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirListing {
     pub entries: Vec<DirEntry>,
     pub dev_id: Option<u64>,
     pub parent_dev_id: Option<u64>,
+    pub canonical_cwd: Option<PathBuf>,
 }
 
 /// Returns `true` for Unix dotfiles (names starting with `.`), excluding the synthetic `..` row.
@@ -424,6 +425,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 pub fn read_directory_listing(dir: &Path, now: SystemTime) -> Result<DirListing, String> {
     let read_dir = fs::read_dir(dir).map_err(|err| format_io_error(dir, &err))?;
     let (dev_id, parent_dev_id) = read_dir_dev_ids(dir);
+    let canonical_cwd = fs::canonicalize(dir).ok();
 
     let mut entries: Vec<DirEntry> = Vec::new();
     if let Some(parent) = dir.parent() {
@@ -463,6 +465,7 @@ pub fn read_directory_listing(dir: &Path, now: SystemTime) -> Result<DirListing,
         entries,
         dev_id,
         parent_dev_id,
+        canonical_cwd,
     })
 }
 
@@ -787,7 +790,7 @@ mod tests {
         // Relative path with ".." normalization.
         assert_eq!(
             resolve_jump_path("../../docs", &sub, Some(&root)),
-            Ok(JumpTarget::Directory(sibling.clone()))
+            Ok(JumpTarget::Directory(sibling))
         );
 
         // Regular file resolves to parent directory + entry name.

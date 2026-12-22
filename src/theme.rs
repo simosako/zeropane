@@ -1,5 +1,7 @@
 //! Dark visual palette, typography tokens, and lightweight vector icons calibrated to `design/mock.jpg`.
 
+use std::sync::LazyLock;
+
 use rune::{Color, El, LineCap, Shape, TextStyle, canvas};
 
 /// Calibrated dark-theme colors decoded cleanly from sRGB hex into Rune's linear `Color`.
@@ -70,119 +72,110 @@ pub struct SyntaxPalette {
     pub diff_minus: Color,
 }
 
+static DARK_PALETTE: LazyLock<Palette> = LazyLock::new(|| Palette {
+    titlebar_bg: Color::srgb(0x26282C),
+    toolbar_bg: Color::srgb(0x212327),
+    pane_bg: Color::srgb(0x1C1E22),
+    pane_header_bg: Color::srgb(0x1F2126),
+    statusbar_bg: Color::srgb(0x212327),
+    border: Color::srgb(0x32353D),
+    border_subtle: Color::srgb(0x282B32),
+    row_hover: Color::srgb(0x252830),
+    row_press: Color::srgb(0x2B2F38),
+    row_selected_active: Color::srgb(0x0D6CE8),
+    row_selected_inactive: Color::srgb(0x2B2F3A),
+    text_primary: Color::srgb(0xE6E8EC),
+    text_secondary: Color::srgb(0x99A0AD),
+    text_muted: Color::srgb(0x6D7482),
+    text_on_accent: Color::srgb(0xFFFFFF),
+    icon_folder: Color::srgb(0x4BA3FF),
+    icon_folder_muted: Color::srgb(0x3E7EC2),
+    icon_file: Color::srgb(0x9BA3B2),
+    icon_app: Color::srgb(0x6EC6FF),
+    active_accent: Color::srgb(0x3B8BFF),
+    error_bg: Color::srgb(0x2E1F23),
+    error_border: Color::srgb(0x6B323B),
+    error_text: Color::srgb(0xF49BA3),
+    preview_bg: Color::srgb(0x1D222B),
+    preview_header_bg: Color::srgb(0x20252F),
+    preview_card_bg: Color::srgb(0x242A35),
+    preview_badge_bg: Color::srgb(0x2B313E),
+    preview_badge_hover: Color::srgb(0x343C4C),
+    preview_badge_press: Color::srgb(0x3C4557),
+    preview_banner_bg: Color::srgb(0x282F3D),
+    preview_banner_text: Color::srgb(0xB8C3D6),
+    code_text: Color::srgb(0xDCE2EC),
+    conflict_bg: Color::srgb(0x282522),
+    conflict_border: Color::srgb(0x7A5A2B),
+    conflict_accent: Color::srgb(0xE8B056),
+    btn_primary_bg: Color::srgb(0x0D6CE8),
+    btn_primary_hover: Color::srgb(0x1E7BF5),
+    btn_primary_press: Color::srgb(0x0A5CC7),
+    btn_danger_bg: Color::srgb(0x52262C),
+    btn_danger_hover: Color::srgb(0x6B2F37),
+    btn_danger_press: Color::srgb(0x3F1C21),
+    btn_danger_text: Color::srgb(0xFAD2D6),
+    drag_copy_badge_bg: Color::srgb(0x1E8E4E),
+    drag_copy_badge_text: Color::srgb(0xFFFFFF),
+});
+
+static DARK_SYNTAX_PALETTE: LazyLock<SyntaxPalette> = LazyLock::new(|| SyntaxPalette {
+    default: Color::srgb(0xDCE2EC),
+    keyword: Color::srgb(0xC792EA),
+    string: Color::srgb(0x7FD4B0),
+    comment: Color::srgb(0x747E91),
+    function: Color::srgb(0x6DB6FF),
+    type_name: Color::srgb(0xF0C674),
+    number: Color::srgb(0xF6B26B),
+    constant: Color::srgb(0xF6B26B),
+    attribute: Color::srgb(0xE0A86A),
+    property: Color::srgb(0x9AD1FF),
+    operator: Color::srgb(0xA6B2C5),
+    tag: Color::srgb(0xF07178),
+    diff_plus: Color::srgb(0x7FD4B0),
+    diff_minus: Color::srgb(0xF48A92),
+});
+
 /// Returns the default dark palette aligned with `design/mock.jpg`.
 #[must_use]
 pub fn dark_palette() -> Palette {
-    Palette {
-        titlebar_bg: Color::srgb(0x26282C),
-        toolbar_bg: Color::srgb(0x212327),
-        pane_bg: Color::srgb(0x1C1E22),
-        pane_header_bg: Color::srgb(0x1F2126),
-        statusbar_bg: Color::srgb(0x212327),
-        border: Color::srgb(0x32353D),
-        border_subtle: Color::srgb(0x282B32),
-        row_hover: Color::srgb(0x252830),
-        row_press: Color::srgb(0x2B2F38),
-        row_selected_active: Color::srgb(0x0D6CE8),
-        row_selected_inactive: Color::srgb(0x2B2F3A),
-        text_primary: Color::srgb(0xE6E8EC),
-        text_secondary: Color::srgb(0x99A0AD),
-        text_muted: Color::srgb(0x6D7482),
-        text_on_accent: Color::srgb(0xFFFFFF),
-        icon_folder: Color::srgb(0x4BA3FF),
-        icon_folder_muted: Color::srgb(0x3E7EC2),
-        icon_file: Color::srgb(0x9BA3B2),
-        icon_app: Color::srgb(0x6EC6FF),
-        active_accent: Color::srgb(0x3B8BFF),
-        error_bg: Color::srgb(0x2E1F23),
-        error_border: Color::srgb(0x6B323B),
-        error_text: Color::srgb(0xF49BA3),
-        preview_bg: Color::srgb(0x1D222B),
-        preview_header_bg: Color::srgb(0x20252F),
-        preview_card_bg: Color::srgb(0x242A35),
-        preview_badge_bg: Color::srgb(0x2B313E),
-        preview_badge_hover: Color::srgb(0x343C4C),
-        preview_badge_press: Color::srgb(0x3C4557),
-        preview_banner_bg: Color::srgb(0x282F3D),
-        preview_banner_text: Color::srgb(0xB8C3D6),
-        code_text: Color::srgb(0xDCE2EC),
-        conflict_bg: Color::srgb(0x282522),
-        conflict_border: Color::srgb(0x7A5A2B),
-        conflict_accent: Color::srgb(0xE8B056),
-        btn_primary_bg: Color::srgb(0x0D6CE8),
-        btn_primary_hover: Color::srgb(0x1E7BF5),
-        btn_primary_press: Color::srgb(0x0A5CC7),
-        btn_danger_bg: Color::srgb(0x52262C),
-        btn_danger_hover: Color::srgb(0x6B2F37),
-        btn_danger_press: Color::srgb(0x3F1C21),
-        btn_danger_text: Color::srgb(0xFAD2D6),
-        drag_copy_badge_bg: Color::srgb(0x1E8E4E),
-        drag_copy_badge_text: Color::srgb(0xFFFFFF),
-    }
+    *DARK_PALETTE
 }
 
 /// Returns the dark syntax-highlighting palette aligned with `design/mock.jpg`.
 #[must_use]
 pub fn dark_syntax_palette() -> SyntaxPalette {
-    SyntaxPalette {
-        default: Color::srgb(0xDCE2EC),
-        keyword: Color::srgb(0xC792EA),
-        string: Color::srgb(0x7FD4B0),
-        comment: Color::srgb(0x747E91),
-        function: Color::srgb(0x6DB6FF),
-        type_name: Color::srgb(0xF0C674),
-        number: Color::srgb(0xF6B26B),
-        constant: Color::srgb(0xF6B26B),
-        attribute: Color::srgb(0xE0A86A),
-        property: Color::srgb(0x9AD1FF),
-        operator: Color::srgb(0xA6B2C5),
-        tag: Color::srgb(0xF07178),
-        diff_plus: Color::srgb(0x7FD4B0),
-        diff_minus: Color::srgb(0xF48A92),
-    }
+    *DARK_SYNTAX_PALETTE
 }
 
 /// Maps a `rune-highlights` Zed capture name to its dark-theme syntax color.
 #[must_use]
 pub fn syntax_color(token_name: &str, syntax: &SyntaxPalette) -> Color {
-    if token_name.starts_with("keyword") {
-        syntax.keyword
-    } else if token_name.starts_with("string") || token_name == "link_uri" {
-        syntax.string
-    } else if token_name.starts_with("comment") {
-        syntax.comment
-    } else if token_name.starts_with("function") || token_name == "constructor" {
-        syntax.function
-    } else if token_name.starts_with("type")
-        || token_name == "enum"
-        || token_name == "variant"
-        || token_name == "namespace"
-        || token_name == "title"
-    {
-        syntax.type_name
-    } else if token_name == "number" {
-        syntax.number
-    } else if token_name == "boolean" || token_name.starts_with("constant") || token_name == "label"
-    {
-        syntax.constant
-    } else if token_name.starts_with("attribute") || token_name == "preproc" {
-        syntax.attribute
-    } else if token_name.starts_with("property")
-        || token_name == "variable.parameter"
-        || token_name == "variable.special"
-        || token_name == "link_text"
-    {
-        syntax.property
-    } else if token_name.starts_with("tag") || token_name.starts_with("selector") {
-        syntax.tag
-    } else if token_name == "diff.plus" {
-        syntax.diff_plus
-    } else if token_name == "diff.minus" {
-        syntax.diff_minus
-    } else if token_name == "operator" || token_name.starts_with("punctuation") {
-        syntax.operator
-    } else {
-        syntax.default
+    match token_name {
+        "link_uri" => return syntax.string,
+        "constructor" => return syntax.function,
+        "enum" | "variant" | "namespace" | "title" => return syntax.type_name,
+        "number" => return syntax.number,
+        "boolean" | "label" => return syntax.constant,
+        "preproc" => return syntax.attribute,
+        "variable.parameter" | "variable.special" | "link_text" => return syntax.property,
+        "diff.plus" => return syntax.diff_plus,
+        "diff.minus" => return syntax.diff_minus,
+        "operator" => return syntax.operator,
+        _ => {}
+    }
+    match token_name.split('.').next().unwrap_or(token_name) {
+        "keyword" => syntax.keyword,
+        "string" => syntax.string,
+        "comment" => syntax.comment,
+        "function" => syntax.function,
+        "type" => syntax.type_name,
+        "constant" => syntax.constant,
+        "attribute" => syntax.attribute,
+        "property" => syntax.property,
+        "tag" | "selector" => syntax.tag,
+        "punctuation" => syntax.operator,
+        _ => syntax.default,
     }
 }
 

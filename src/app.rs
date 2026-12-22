@@ -515,6 +515,8 @@ pub struct AppState {
     pub status_notice: Option<String>,
     /// User-saved bookmarked directories (ordered, deduplicated, capped at `MAX_BOOKMARKS`).
     pub bookmarks: Vec<PathBuf>,
+    /// Canonicalized paths corresponding to `bookmarks` so per-frame UI checks avoid disk I/O.
+    canonical_bookmarks: Vec<Option<PathBuf>>,
     /// Active Bookmarks popover state (when open via `⌘B` or titlebar button).
     pub bookmarks_popover: Option<BookmarksPopoverState>,
     /// Active on-demand Terminal App picker popover state (when open via `zeropane > Terminal App…`).
@@ -620,6 +622,11 @@ impl AppState {
         right.sort = persisted.right_sort;
 
         let last_saved_state = persistence_path.as_ref().map(|_| persisted.clone());
+        let canonical_bookmarks = persisted
+            .bookmarks
+            .iter()
+            .map(|path| std::fs::canonicalize(path).ok())
+            .collect();
 
         Self {
             left,
@@ -632,6 +639,7 @@ impl AppState {
             app_handle,
             status_notice: None,
             bookmarks: persisted.bookmarks,
+            canonical_bookmarks,
             bookmarks_popover: None,
             terminal_picker: None,
             terminal_scan_gen: 0,
@@ -2161,9 +2169,12 @@ impl AppState {
         let Some(target_pane) = self.path_jump.as_ref().map(|jump| jump.target_pane) else {
             return false;
         };
-        let raw = self.path_jump_edit.text.clone();
-        let cwd = self.pane(target_pane).cwd.clone();
-        match fs::resolve_jump_path(&raw, &cwd, self.home_dir.as_deref()) {
+        let resolved = fs::resolve_jump_path(
+            &self.path_jump_edit.text,
+            &self.pane(target_pane).cwd,
+            self.home_dir.as_deref(),
+        );
+        match resolved {
             Ok(JumpTarget::Directory(dir)) => {
                 self.path_jump = None;
                 self.path_jump_edit = TextEdit::default();
@@ -2263,9 +2274,8 @@ impl AppState {
         };
         let src_path = meta.src_path.clone();
         let original_name = meta.original_name.clone();
-        let raw = self.rename_edit.text.clone();
 
-        let trimmed = match ops::validate_entry_name(&raw) {
+        let trimmed = match ops::validate_entry_name(&self.rename_edit.text) {
             Ok(name) => name.to_owned(),
             Err(msg) => {
                 if let Some(meta_mut) = self.rename.as_mut() {
@@ -2558,18 +2568,21 @@ impl AppState {
         false
     }
 
-    /// Returns `true` if `dir` is currently saved in user bookmarks.
-    #[must_use]
-    pub fn is_bookmarked(&self, dir: &Path) -> bool {
-        self.bookmarks
-            .iter()
-            .any(|saved| same_directory(saved, dir))
-    }
-
-    /// Returns `true` if the active pane's current directory is bookmarked.
+    /// Returns `true` if the active pane's current directory is bookmarked without touching the
+    /// filesystem on the UI thread.
     #[must_use]
     pub fn is_active_dir_bookmarked(&self) -> bool {
-        self.is_bookmarked(&self.active_pane().cwd)
+        let pane = self.active_pane();
+        let cwd = pane.cwd.as_path();
+        if self.bookmarks.iter().any(|saved| saved == cwd) {
+            return true;
+        }
+        let Some(canon_cwd) = pane.canonical_cwd.as_deref() else {
+            return false;
+        };
+        self.canonical_bookmarks
+            .iter()
+            .any(|canon| canon.as_deref() == Some(canon_cwd))
     }
 
     /// Resolves currently available macOS Quick Access directories.
@@ -2957,6 +2970,9 @@ impl AppState {
         let label = fs::dir_title(&cwd);
         if let Some(pos) = self.bookmarks.iter().position(|b| same_directory(b, &cwd)) {
             self.bookmarks.remove(pos);
+            if pos < self.canonical_bookmarks.len() {
+                self.canonical_bookmarks.remove(pos);
+            }
             self.clamp_popover_selection();
             self.status_notice = Some(format!("Removed bookmark \"{label}\""));
             self.flush_persisted_state();
@@ -2967,7 +2983,13 @@ impl AppState {
             self.status_notice = Some(format!("Bookmark limit reached ({MAX_BOOKMARKS})"));
             return false;
         }
+        let canon = self
+            .active_pane()
+            .canonical_cwd
+            .clone()
+            .or_else(|| std::fs::canonicalize(&cwd).ok());
         self.bookmarks.push(cwd);
+        self.canonical_bookmarks.push(canon);
         self.clamp_popover_selection();
         self.status_notice = Some(format!("Bookmarked \"{label}\""));
         self.flush_persisted_state();
@@ -2981,6 +3003,9 @@ impl AppState {
             return false;
         }
         let removed = self.bookmarks.remove(bookmark_index);
+        if bookmark_index < self.canonical_bookmarks.len() {
+            self.canonical_bookmarks.remove(bookmark_index);
+        }
         let label = fs::dir_title(&removed);
         self.clamp_popover_selection();
         self.status_notice = Some(format!("Removed bookmark \"{label}\""));
@@ -3057,9 +3082,8 @@ impl AppState {
             return false;
         };
         let parent_dir = meta.parent_dir.clone();
-        let raw = self.new_folder_edit.text.clone();
 
-        let trimmed = match ops::validate_entry_name(&raw) {
+        let trimmed = match ops::validate_entry_name(&self.new_folder_edit.text) {
             Ok(name) => name.to_owned(),
             Err(msg) => {
                 if let Some(meta_mut) = self.new_folder.as_mut() {
@@ -3726,8 +3750,9 @@ impl AppState {
                 }
             }
             PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                let new_side = target.side();
                 let next_hover = HoveredDropTarget {
-                    target: target.clone(),
+                    target,
                     dst_dir,
                     dst_dev_id,
                 };
@@ -3737,7 +3762,7 @@ impl AppState {
                     }
                     let prev_side = drag.hovered_target.as_ref().map(|h| h.target.side());
                     drag.hovered_target = Some(next_hover);
-                    Some((prev_side, target.side()))
+                    Some((prev_side, new_side))
                 });
                 if let Some((prev_side, new_side)) = changed_sides {
                     self.pane_mut(new_side).bump_revision();
@@ -3834,16 +3859,20 @@ impl AppState {
             return;
         };
         let source_side = drag_out.source_side;
-        let source_paths: Vec<PathBuf> = drag_out.source_paths.into_iter().collect();
-        let item_desc = if drag_out.item_names.len() == 1 {
-            format!("\"{}\"", drag_out.item_names[0])
-        } else {
-            format!("{} items", drag_out.item_names.len())
-        };
         self.pane_mut(source_side).bump_revision();
+
+        let format_item_desc = |names: &[String]| {
+            if let [single] = names {
+                format!("\"{single}\"")
+            } else {
+                format!("{} items", names.len())
+            }
+        };
 
         match outcome {
             DragOutcome::Moved => {
+                let source_paths: Vec<PathBuf> = drag_out.source_paths.into_iter().collect();
+                let item_desc = format_item_desc(&drag_out.item_names);
                 self.pane_mut(source_side).clear_selection();
                 if self.preview.as_ref().is_some_and(|preview| {
                     source_paths
@@ -3856,10 +3885,12 @@ impl AppState {
                 self.status_notice = Some(format!("Moved {item_desc}"));
             }
             DragOutcome::Copied => {
+                let item_desc = format_item_desc(&drag_out.item_names);
                 self.pane_mut(source_side).clear_selection();
                 self.status_notice = Some(format!("Copied {item_desc}"));
             }
             DragOutcome::Linked => {
+                let item_desc = format_item_desc(&drag_out.item_names);
                 self.pane_mut(source_side).clear_selection();
                 self.status_notice = Some(format!("Linked {item_desc}"));
             }
@@ -3905,14 +3936,14 @@ impl AppState {
     pub fn handle_file_drop(
         &mut self,
         payload: &FileDragPayload,
-        target: DropTarget,
-        dst_dir: PathBuf,
+        target: &DropTarget,
+        dst_dir: &Path,
         dst_dev_id: Option<u64>,
         tx: &mut Tx,
     ) {
         let mods = tx.mods();
         self.active_mods = mods;
-        if !self.accepts_file_drop_target(payload, &target) {
+        if !self.accepts_file_drop_target(payload, target) {
             self.end_file_drag(PayloadDragOutcome::Cancelled);
             return;
         }
@@ -3920,7 +3951,7 @@ impl AppState {
         let sources: Vec<PathBuf> = payload.items.iter().map(|i| i.path.clone()).collect();
         let source_side = payload.source_side;
         self.end_file_drag(PayloadDragOutcome::Dropped);
-        self.enqueue_dropped_transfer(sources, &dst_dir, kind, Some(source_side), tx);
+        self.enqueue_dropped_transfer(sources, dst_dir, kind, Some(source_side), tx);
     }
 
     /// Returns the currently hovered drop target for either an active in-app drag or an active
@@ -3989,8 +4020,9 @@ impl AppState {
         }
 
         let item_count = tx.drag_paths().map_or(1, |paths| paths.len().max(1));
+        let new_side = target.side();
         let next_hover = HoveredDropTarget {
-            target: target.clone(),
+            target,
             dst_dir,
             dst_dev_id: None,
         };
@@ -4010,7 +4042,6 @@ impl AppState {
             hovered_target: Some(next_hover),
             item_count,
         });
-        let new_side = target.side();
         self.pane_mut(new_side).bump_revision();
         if let Some(prev) = prev_side
             && prev != new_side
@@ -4041,12 +4072,12 @@ impl AppState {
     pub fn handle_external_file_drop(
         &mut self,
         paths: &[PathBuf],
-        target: DropTarget,
-        dst_dir: PathBuf,
+        target: &DropTarget,
+        dst_dir: &Path,
         tx: &mut Tx,
     ) -> bool {
         self.clear_external_drop();
-        if !self.accepts_external_drop_target(paths, &target) {
+        if !self.accepts_external_drop_target(paths, target) {
             return false;
         }
         self.clear_type_ahead();
@@ -4054,7 +4085,7 @@ impl AppState {
         self.status_notice = None;
         tx.blur();
         self.set_active_pane(target.side());
-        self.enqueue_external_dropped_transfer(paths.to_vec(), &dst_dir, tx)
+        self.enqueue_external_dropped_transfer(paths.to_vec(), dst_dir, tx)
     }
 
     fn enqueue_validated_transfers(
@@ -7945,6 +7976,34 @@ mod tests {
     }
 
     #[test]
+    fn is_active_dir_bookmarked_matches_symlink_alias_via_cached_canonical_paths() {
+        let (root, left, right) = temp_workspace("bookmarks-symlink-cache");
+        let alias = root.join("left-link");
+        std::os::unix::fs::symlink(&left, &alias).expect("create symlink alias");
+
+        let state = real_dir_state(&left, &right);
+        let mut rt = runtime_with_keys(state);
+
+        // Bookmark the real directory, then navigate to its symlink alias.
+        assert_key_captured(&mut rt, Key::Command('d'), Mods::CMD);
+        assert!(rt.state.is_active_dir_bookmarked());
+
+        rt.update(|s, _tx| {
+            s.navigate_pane(PaneSide::Left, alias.clone(), None);
+            let gen_id = s.left.load_gen;
+            let listing = fs::read_directory_listing(&alias, SystemTime::now());
+            assert!(s.apply_listing_result(PaneSide::Left, gen_id, listing));
+        });
+        assert_eq!(rt.state.left.cwd, alias);
+        assert!(rt.state.is_active_dir_bookmarked());
+
+        // Toggling again from the symlink alias removes the matching bookmark.
+        assert_key_captured(&mut rt, Key::Command('d'), Mods::CMD);
+        assert!(rt.state.bookmarks.is_empty());
+        assert!(!rt.state.is_active_dir_bookmarked());
+    }
+
+    #[test]
     fn bookmarks_popover_keyboard_jump_delete_and_escape() {
         let (root, left, right) = temp_workspace("bookmarks-popover-keys");
         let fake_home = root.join("home");
@@ -8946,7 +9005,7 @@ mod tests {
         );
         let left_dev = rt.state.left.dev_id;
         rt.update(|s, tx| {
-            s.handle_file_drop(&gamma_payload, sub_target, left_sub.clone(), left_dev, tx);
+            s.handle_file_drop(&gamma_payload, &sub_target, &left_sub, left_dev, tx);
         });
         assert!(rt.state.active_drag.is_none());
         assert!(!left.join("gamma.txt").exists());
@@ -9174,8 +9233,8 @@ mod tests {
         rt.update(|s, tx| {
             let ok = s.handle_external_file_drop(
                 &dropped,
-                DropTarget::Pane(PaneSide::Right),
-                right.clone(),
+                &DropTarget::Pane(PaneSide::Right),
+                &right,
                 tx,
             );
             assert!(ok);
@@ -9194,8 +9253,8 @@ mod tests {
         rt.update(|s, tx| {
             let ok = s.handle_external_file_drop(
                 &same_parent,
-                DropTarget::Pane(PaneSide::Right),
-                right.clone(),
+                &DropTarget::Pane(PaneSide::Right),
+                &right,
                 tx,
             );
             assert!(ok);

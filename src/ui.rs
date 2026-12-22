@@ -1,6 +1,8 @@
 //! Dark dual-pane workspace UI aligned with `design/mock.jpg`.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -398,7 +400,10 @@ fn bookmarks_popover_card(
     let qa_height = if popover.quick_access.is_empty() {
         0.0
     } else {
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "quick access list has at most 5 items"
+        )]
         {
             24.0 + (popover.quick_access.len() as f32) * 30.0
         }
@@ -406,7 +411,10 @@ fn bookmarks_popover_card(
     let bm_height = if state.bookmarks.is_empty() {
         34.0
     } else {
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "bookmarks list is bounded by MAX_BOOKMARKS (32)"
+        )]
         {
             (state.bookmarks.len() as f32) * 36.0
         }
@@ -423,11 +431,13 @@ fn bookmarks_popover_card(
         .gap(2.0)
         .scroll(ScrollSpec::default());
 
+    const POPOVER_DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
     if !popover.quick_access.is_empty() {
         list = list.child(popover_section_label(p, "QUICK ACCESS"));
         for (idx, item) in popover.quick_access.iter().enumerate() {
             let is_selected = popover.selected == idx;
-            let digit_badge = (idx < 9).then(|| (idx + 1).to_string());
+            let digit_badge = POPOVER_DIGITS.get(idx).copied();
             let row_bg = if is_selected {
                 p.row_selected_active
             } else {
@@ -495,7 +505,7 @@ fn bookmarks_popover_card(
                 );
             }
             if let Some(digit) = digit_badge {
-                badges = badges.child(popover_digit_badge(p, &digit, is_selected));
+                badges = badges.child(popover_digit_badge(p, digit, is_selected));
             }
             item_row = item_row.child(badges);
 
@@ -524,7 +534,7 @@ fn bookmarks_popover_card(
         for (bm_idx, path) in state.bookmarks.iter().enumerate() {
             let combined_idx = qa_len + bm_idx;
             let is_selected = popover.selected == combined_idx;
-            let digit_badge = (combined_idx < 9).then(|| (combined_idx + 1).to_string());
+            let digit_badge = POPOVER_DIGITS.get(combined_idx).copied();
             let title = fs::dir_title(path);
             let sub_path = fs::abbreviate_home(path, state.home_dir.as_deref());
 
@@ -583,7 +593,7 @@ fn bookmarks_popover_card(
                                 .min_w(0.0)
                                 .gap(1.0)
                                 .child(
-                                    text(title)
+                                    text(title.as_str())
                                         .font(theme::FONT_LABEL)
                                         .color(title_color)
                                         .truncate(),
@@ -597,13 +607,13 @@ fn bookmarks_popover_card(
                         ),
                 );
             if let Some(digit) = digit_badge {
-                jump_btn = jump_btn.child(popover_digit_badge(p, &digit, is_selected));
+                jump_btn = jump_btn.child(popover_digit_badge(p, digit, is_selected));
             }
 
             let remove_btn = el()
                 .key(format!("bookmarks-remove-{bm_idx}"))
                 .role("button")
-                .label(format!("Remove bookmark {}", fs::dir_title(path)))
+                .label(format!("Remove bookmark {title}"))
                 .w(22.0)
                 .h(22.0)
                 .center()
@@ -1444,7 +1454,7 @@ fn preview_markdown_body(
         ));
     }
 
-    let images = md.images.clone();
+    let images = Arc::clone(&md.images);
     let style = zeropane_markdown_style(p);
     let doc = Markdown::from_shared(Arc::clone(&md.source))
         .key("quick-look-markdown-doc")
@@ -2180,20 +2190,20 @@ fn preview_media_body(p: Palette, preview: &PreviewState, media: &MediaPreview, 
 }
 
 fn format_archive_summary(archive: &ArchivePreview) -> String {
-    let mut parts = Vec::with_capacity(3);
-    parts.push(preview::format_item_count(archive.total_entries));
-    parts.push(format!(
-        "{} uncompressed",
+    let mut out = preview::format_item_count(archive.total_entries);
+    let _ = write!(
+        &mut out,
+        " • {} uncompressed",
         fs::format_bytes(archive.total_uncompressed)
-    ));
+    );
     if archive.total_uncompressed > 0 && archive.total_compressed < archive.total_uncompressed {
         let saved_pct = ((archive.total_uncompressed - archive.total_compressed) * 100)
             / archive.total_uncompressed;
         if saved_pct > 0 {
-            parts.push(format!("{saved_pct}% saved"));
+            let _ = write!(&mut out, " • {saved_pct}% saved");
         }
     }
-    parts.join(" • ")
+    out
 }
 
 fn preview_archive_body(
@@ -2360,14 +2370,15 @@ fn preview_archive_body(
                     );
                 }
 
-                let (size_label, packed_label) = if entry.is_dir {
-                    ("--".to_owned(), "--".to_owned())
-                } else {
-                    (
-                        fs::format_bytes(entry.uncompressed_size),
-                        fs::format_bytes(entry.compressed_size),
-                    )
-                };
+                let (size_label, packed_label): (Cow<'static, str>, Cow<'static, str>) =
+                    if entry.is_dir {
+                        (Cow::Borrowed("--"), Cow::Borrowed("--"))
+                    } else {
+                        (
+                            Cow::Owned(fs::format_bytes(entry.uncompressed_size)),
+                            Cow::Owned(fs::format_bytes(entry.compressed_size)),
+                        )
+                    };
 
                 row()
                     .w_full()
@@ -2378,14 +2389,14 @@ fn preview_archive_body(
                     .child(name_cell)
                     .child(
                         row().w(theme::SIZE_COL_WIDTH).justify_end().child(
-                            text(size_label)
+                            text(size_label.as_ref())
                                 .font(theme::FONT_META)
                                 .color(p.text_secondary),
                         ),
                     )
                     .child(
                         row().w(theme::SIZE_COL_WIDTH).justify_end().child(
-                            text(packed_label)
+                            text(packed_label.as_ref())
                                 .font(theme::FONT_META)
                                 .color(p.text_muted),
                         ),
@@ -2991,15 +3002,15 @@ fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -
             );
         }
         PaneLoadState::Ready if pane.entries.is_empty() => {
-            let empty_msg = if pane.has_active_filter() {
-                format!("No items match \"{}\"", pane.filter_query)
+            let empty_msg: Cow<'_, str> = if pane.has_active_filter() {
+                Cow::Owned(format!("No items match \"{}\"", pane.filter_query))
             } else {
-                "Empty directory".to_owned()
+                Cow::Borrowed("Empty directory")
             };
             empty_or_loading_state(
                 p,
                 side,
-                empty_msg,
+                empty_msg.as_ref(),
                 match side {
                     PaneSide::Left => "pane-left-empty",
                     PaneSide::Right => "pane-right-empty",
@@ -3040,7 +3051,7 @@ fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -
             move |s: &mut AppState, payload: &FileDragPayload, _pt, tx: &mut rune::Tx| {
                 let dst_dir = s.pane(side).cwd.clone();
                 let dst_dev_id = s.pane(side).dev_id;
-                s.handle_file_drop(payload, DropTarget::Pane(side), dst_dir, dst_dev_id, tx);
+                s.handle_file_drop(payload, &DropTarget::Pane(side), &dst_dir, dst_dev_id, tx);
             },
         )
         .accepts_drag(move |s: &AppState, paths: &[std::path::PathBuf]| {
@@ -3053,7 +3064,7 @@ fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -
         .on_drop_files(
             move |s: &mut AppState, paths: &[std::path::PathBuf], tx: &mut rune::Tx| {
                 let dst_dir = s.pane(side).cwd.clone();
-                s.handle_external_file_drop(paths, DropTarget::Pane(side), dst_dir, tx);
+                s.handle_external_file_drop(paths, &DropTarget::Pane(side), &dst_dir, tx);
             },
         );
 
@@ -3075,7 +3086,7 @@ fn virtual_entry_list(p: Palette, state: &AppState, side: PaneSide, is_active: b
         .filter(|r| r.side == side)
         .map(|r| (r.index, r.error.is_some(), &state.rename_edit));
     let version = (pane.revision, is_active, pane.selected, rename_ver);
-    let scroll_tracker = pane.scroll_y.clone();
+    let scroll_tracker = Arc::clone(&pane.scroll_y);
 
     col()
         .key(side.scroll_key())
@@ -3146,7 +3157,39 @@ fn virtual_entry_list(p: Palette, state: &AppState, side: PaneSide, is_active: b
         )
 }
 
-#[allow(clippy::too_many_arguments)]
+fn row_drop_info(
+    s: &AppState,
+    side: PaneSide,
+    index: usize,
+) -> Option<(DropTarget, PathBuf, Option<u64>)> {
+    let pane = s.pane(side);
+    let entry = pane.entries.get(index)?;
+    match entry.kind {
+        EntryKind::Directory => Some((
+            DropTarget::DirectoryRow {
+                side,
+                index,
+                path: entry.path.clone(),
+            },
+            entry.path.clone(),
+            entry.dev_id.or(pane.dev_id),
+        )),
+        EntryKind::Parent => Some((
+            DropTarget::ParentRow {
+                side,
+                path: entry.path.clone(),
+            },
+            entry.path.clone(),
+            entry.dev_id.or(pane.parent_dev_id),
+        )),
+        EntryKind::File | EntryKind::AppBundle => None,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "virtual row renderer takes explicit precomputed row state flags"
+)]
 fn entry_row(
     p: Palette,
     state: &AppState,
@@ -3200,14 +3243,14 @@ fn entry_row(
 
     let icon = entry_icon(p, entry.kind, active_selected);
 
-    let display_name = match entry.kind {
-        EntryKind::Directory => format!("{}/", entry.name),
-        EntryKind::Parent | EntryKind::AppBundle | EntryKind::File => entry.name.clone(),
+    let display_name: Cow<'_, str> = match entry.kind {
+        EntryKind::Directory => Cow::Owned(format!("{}/", entry.name)),
+        EntryKind::Parent | EntryKind::AppBundle | EntryKind::File => Cow::Borrowed(&entry.name),
     };
 
     let mut row_el = row()
         .role("option")
-        .label(display_name.clone())
+        .label(display_name.as_ref())
         .checked(selected)
         .w_full()
         .h(ROW_HEIGHT)
@@ -3276,82 +3319,44 @@ fn entry_row(
         }
 
         if matches!(entry.kind, EntryKind::Directory | EntryKind::Parent) {
-            let row_target = match entry.kind {
-                EntryKind::Directory => DropTarget::DirectoryRow {
-                    side,
-                    index,
-                    path: entry.path.clone(),
-                },
-                EntryKind::Parent => DropTarget::ParentRow {
-                    side,
-                    path: entry.path.clone(),
-                },
-                EntryKind::File | EntryKind::AppBundle => unreachable!(),
-            };
-            let accept_target = row_target.clone();
-            let hover_target = row_target.clone();
-            let hover_path = entry.path.clone();
-            let hover_dev_id = match entry.kind {
-                EntryKind::Parent => entry.dev_id.or(state.pane(side).parent_dev_id),
-                EntryKind::Directory => entry.dev_id.or(state.pane(side).dev_id),
-                EntryKind::File | EntryKind::AppBundle => None,
-            };
-            let drop_target = row_target.clone();
-            let drop_path = entry.path.clone();
-            let drop_dev_id = hover_dev_id;
-            let ext_accept_target = row_target.clone();
-            let ext_hover_target = row_target.clone();
-            let ext_hover_path = entry.path.clone();
-            let ext_drop_target = row_target;
-            let ext_drop_path = entry.path.clone();
-
             row_el = row_el
                 .accepts_payload(move |s: &AppState, payload: &DragPayload| {
+                    let Some((target, _, _)) = row_drop_info(s, side, index) else {
+                        return false;
+                    };
                     payload
                         .downcast_ref::<FileDragPayload>()
-                        .is_some_and(|p| s.accepts_file_drop_target(p, &accept_target))
+                        .is_some_and(|p| s.accepts_file_drop_target(p, &target))
                 })
                 .on_payload_hover(
                     move |s: &mut AppState, hover: &PayloadHover, tx: &mut rune::Tx| {
-                        s.update_drag_hover(
-                            hover_target.clone(),
-                            hover_path.clone(),
-                            hover_dev_id,
-                            hover.phase(),
-                            tx,
-                        );
+                        if let Some((target, dst_dir, dev_id)) = row_drop_info(s, side, index) {
+                            s.update_drag_hover(target, dst_dir, dev_id, hover.phase(), tx);
+                        }
                     },
                 )
                 .on_payload_drop_as(
                     move |s: &mut AppState, payload: &FileDragPayload, _pt, tx: &mut rune::Tx| {
-                        s.handle_file_drop(
-                            payload,
-                            drop_target.clone(),
-                            drop_path.clone(),
-                            drop_dev_id,
-                            tx,
-                        );
+                        if let Some((target, dst_dir, dev_id)) = row_drop_info(s, side, index) {
+                            s.handle_file_drop(payload, &target, &dst_dir, dev_id, tx);
+                        }
                     },
                 )
-                .accepts_drag(move |s: &AppState, paths: &[std::path::PathBuf]| {
-                    s.accepts_external_drop_target(paths, &ext_accept_target)
+                .accepts_drag(move |s: &AppState, paths: &[PathBuf]| {
+                    row_drop_info(s, side, index).is_some_and(|(target, _, _)| {
+                        s.accepts_external_drop_target(paths, &target)
+                    })
                 })
                 .on_drop_hover(move |s: &mut AppState, over: bool, tx: &mut rune::Tx| {
-                    s.update_external_drop_hover(
-                        ext_hover_target.clone(),
-                        ext_hover_path.clone(),
-                        over,
-                        tx,
-                    );
+                    if let Some((target, dst_dir, _)) = row_drop_info(s, side, index) {
+                        s.update_external_drop_hover(target, dst_dir, over, tx);
+                    }
                 })
                 .on_drop_files(
-                    move |s: &mut AppState, paths: &[std::path::PathBuf], tx: &mut rune::Tx| {
-                        s.handle_external_file_drop(
-                            paths,
-                            ext_drop_target.clone(),
-                            ext_drop_path.clone(),
-                            tx,
-                        );
+                    move |s: &mut AppState, paths: &[PathBuf], tx: &mut rune::Tx| {
+                        if let Some((target, dst_dir, _)) = row_drop_info(s, side, index) {
+                            s.handle_external_file_drop(paths, &target, &dst_dir, tx);
+                        }
                     },
                 );
         }
@@ -3415,7 +3420,7 @@ fn entry_row(
                     }),
             )
     } else {
-        text(display_name)
+        text(display_name.as_ref())
             .grow(1.0)
             .min_w(0.0)
             .font(theme::FONT_BODY)
@@ -3599,17 +3604,11 @@ fn error_state(p: Palette, side: PaneSide, message: &str) -> El {
         )
 }
 
-fn empty_or_loading_state(
-    p: Palette,
-    side: PaneSide,
-    label: impl Into<String>,
-    key: &'static str,
-) -> El {
-    let label = label.into();
+fn empty_or_loading_state(p: Palette, side: PaneSide, label: &str, key: &'static str) -> El {
     col()
         .key(key)
         .role("status")
-        .label(label.clone())
+        .label(label)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -3881,11 +3880,10 @@ fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
 
 fn format_status_summary(state: &AppState) -> String {
     if let Some(drag) = &state.active_drag {
-        let count = drag.payload.items.len();
-        let item_desc = if count == 1 {
-            format!("\"{}\"", drag.payload.items[0].name)
+        let item_desc = if let [first] = drag.payload.items.as_slice() {
+            format!("\"{}\"", first.name)
         } else {
-            format!("{count} items")
+            format!("{} items", drag.payload.items.len())
         };
         if let Some(hovered) = &drag.hovered_target {
             let action = match state

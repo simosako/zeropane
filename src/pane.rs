@@ -82,6 +82,8 @@ pub enum PaneLoadState {
 #[derive(Clone, Debug)]
 pub struct PaneState {
     pub cwd: PathBuf,
+    /// Cached canonical path of `cwd` resolved off the UI thread during directory loads.
+    pub canonical_cwd: Option<PathBuf>,
     /// Cached POSIX device ID (`st_dev`) of `cwd` captured off the UI thread during directory loads.
     pub dev_id: Option<u64>,
     /// Cached POSIX device ID (`st_dev`) of `cwd.parent()` captured off the UI thread during loads.
@@ -125,6 +127,7 @@ impl PaneState {
     pub fn new(cwd: PathBuf) -> Self {
         Self {
             cwd,
+            canonical_cwd: None,
             dev_id: None,
             parent_dev_id: None,
             entries: Vec::new(),
@@ -254,6 +257,7 @@ impl PaneState {
     ) -> u64 {
         self.load_gen = self.load_gen.wrapping_add(1).max(1);
         self.cwd = target_dir;
+        self.canonical_cwd = None;
         self.dev_id = None;
         self.parent_dev_id = None;
         self.stashed_entries.clear();
@@ -296,6 +300,7 @@ impl PaneState {
         let fallback_index = self.pending_fallback_index.take();
         match result {
             Ok(listing) => {
+                self.canonical_cwd = listing.canonical_cwd;
                 self.dev_id = listing.dev_id;
                 self.parent_dev_id = listing.parent_dev_id;
                 let raw_entries = listing.entries;
@@ -349,6 +354,7 @@ impl PaneState {
                 self.load_state = PaneLoadState::Ready;
             }
             Err(message) => {
+                self.canonical_cwd = None;
                 self.dev_id = None;
                 self.parent_dev_id = None;
                 self.pending_select_name = None;
@@ -379,6 +385,7 @@ impl PaneState {
             entries,
             dev_id: None,
             parent_dev_id: None,
+            canonical_cwd: None,
         });
         self.apply_listing_result(generation, mapped, show_hidden)
     }
@@ -651,14 +658,22 @@ impl PaneState {
     /// Drops any selected paths that are no longer present in `self.entries`.
     pub fn prune_selection_to_visible(&mut self) {
         if !self.selected_paths.is_empty() {
-            let visible: HashSet<&Path> = self
-                .entries
-                .iter()
-                .filter(|entry| entry.kind != EntryKind::Parent)
-                .map(|entry| entry.path.as_path())
-                .collect();
-            self.selected_paths
-                .retain(|path| visible.contains(path.as_path()));
+            if self.selected_paths.len() <= 8 {
+                self.selected_paths.retain(|path| {
+                    self.entries
+                        .iter()
+                        .any(|entry| entry.kind != EntryKind::Parent && entry.path == *path)
+                });
+            } else {
+                let visible: HashSet<&Path> = self
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.kind != EntryKind::Parent)
+                    .map(|entry| entry.path.as_path())
+                    .collect();
+                self.selected_paths
+                    .retain(|path| visible.contains(path.as_path()));
+            }
         }
         if self.selected_paths.is_empty() {
             self.selection_anchor = None;
@@ -893,7 +908,7 @@ impl PaneState {
             return false;
         }
         let Some(index) = self.entries.iter().position(|entry| {
-            entry.kind != EntryKind::Parent && entry.name.to_lowercase().starts_with(prefix_lower)
+            entry.kind != EntryKind::Parent && starts_with_ignore_case(&entry.name, prefix_lower)
         }) else {
             return false;
         };
@@ -914,7 +929,7 @@ impl PaneState {
             .chain(0..=current)
             .find(|&idx| {
                 let entry = &self.entries[idx];
-                entry.kind != EntryKind::Parent && entry.name.to_lowercase().starts_with(ch_lower)
+                entry.kind != EntryKind::Parent && starts_with_ignore_case(&entry.name, ch_lower)
             });
         match next {
             Some(index) => self.select_index(index),
@@ -957,6 +972,35 @@ impl PaneState {
     }
 }
 
+fn starts_with_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() {
+        if !needle_lower.is_ascii() {
+            return false;
+        }
+        return haystack
+            .as_bytes()
+            .get(..needle_lower.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle_lower.as_bytes()));
+    }
+    haystack.to_lowercase().starts_with(needle_lower)
+}
+
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() {
+        if !needle_lower.is_ascii() {
+            return false;
+        }
+        return haystack
+            .as_bytes()
+            .windows(needle_lower.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_lower.as_bytes()));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 fn entry_matches_view(entry: &DirEntry, show_hidden: bool, filter_lower: &str) -> bool {
     if entry.kind == EntryKind::Parent {
         return true;
@@ -964,10 +1008,7 @@ fn entry_matches_view(entry: &DirEntry, show_hidden: bool, filter_lower: &str) -
     if !show_hidden && fs::is_hidden_entry(entry) {
         return false;
     }
-    if filter_lower.is_empty() {
-        return true;
-    }
-    entry.name.to_lowercase().contains(filter_lower)
+    contains_ignore_case(&entry.name, filter_lower)
 }
 
 #[cfg(test)]
@@ -1570,6 +1611,7 @@ mod tests {
             ],
             dev_id: Some(20),
             parent_dev_id: Some(10),
+            canonical_cwd: None,
         };
         assert!(pane.apply_listing_result(gen1, Ok(listing), true));
         assert_eq!(pane.dev_id, Some(20));

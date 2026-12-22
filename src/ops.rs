@@ -984,7 +984,7 @@ mod tests {
         ));
 
         // Exercise mixed success, missing-path, and delete-error aggregation in order.
-        let batch = vec![file_a.clone(), missing.clone(), file_b.clone()];
+        let batch = vec![file_a.clone(), missing, file_b.clone()];
         let outcome = trash_entries_with(&batch, |path| {
             if path == file_b {
                 Err("permission denied".to_owned())
