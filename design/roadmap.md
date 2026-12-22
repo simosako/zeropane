@@ -22,7 +22,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 - **Quick Look Scope**:
   - Bounded, off-UI-thread opposite-pane previews covering: **text/code** (with syntax highlighting and toggleable line wrapping), **images & `.icns`**, **rich Markdown** (with `Source`/`Rendered` toggle, GFM tables, bounded local images, and embedded Mermaid), **standalone Mermaid diagrams**, **Diff/Patch** (`Split`/`Unified`), **ANSI-colored logs**, **read-only `.zip` archive listings**, **on-demand PDF page rasterization**, and **native AVFoundation video (poster-first) & audio (paused-by-default) playback**.
   - All other file types (and directories) display concise **metadata** (size, kind, modified date, permissions/item count).
-  - macOS `QLThumbnailGenerator` integration for arbitrary third-party document thumbnails remains deferred to the post-v0.3.3 backlog.
+  - macOS `QLThumbnailGenerator` integration for arbitrary third-party document thumbnails remains deferred to the post-v0.3.4 backlog.
 
 ---
 
@@ -170,7 +170,7 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 
 ---
 
-## Completed Changes (v0.3.0 – v0.3.3)
+## Completed Changes (v0.3.0 – v0.3.4)
 
 ### Change 23: `unified-titlebar-and-pane-path-edit` *(v0.3.0 — Completed & Archived)*
 **Goal**: Reclaim vertical listing space and allow direct per-pane inline path editing.
@@ -192,16 +192,12 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 - Replaced the tag-release Universal `.dmg` with separate Apple Silicon (`arm64`) and Intel (`x86_64`) `.dmg` artifacts and `.sha256` checksums in `.github/workflows/release.yml`.
 - Updated `scripts/render-homebrew-cask.sh` and `simosako/homebrew-tap` to use Homebrew Cask's `arch arm: "arm64", intel: "x86_64"` selector, keeping `brew install` / `brew upgrade` identical on every Mac while retaining local `--arch universal` support in `scripts/package-macos.sh`.
 
----
-
-## Completed Changes (Post-v0.3.3 / Unreleased)
-
-### Change 27: `apfs-clonefile-copy` *(Completed & Archived)*
+### Change 27: `apfs-clonefile-copy` *(v0.3.4 — Completed & Archived)*
 **Goal**: Near-instant, zero-duplication regular-file copying on the same macOS APFS volume.
 - Added an isolated zero-dependency macOS FFI boundary (`src/macos_clone.rs`) wrapping Darwin's `clonefile(2)` (`CLONE_NOFOLLOW | CLONE_NOOWNERCOPY`) while keeping `#![deny(unsafe_code)]` across the rest of the crate.
 - Integrated per-file APFS Copy-on-Write cloning into `copy_entry_recursive` across all copy workflows (`F5`, `⌘V`, drag-and-drop copy, `Keep Both`, staged `Overwrite`, and files inside copied directories / `.app` bundles), with same-volume `dev()` pre-checking, sticky fallback on non-APFS volumes, per-file `EXDEV` fallback, and strict propagation of hard errors (`EEXIST`, `EACCES`, `ENOSPC`, etc.).
 
-### Change 28: `open-in-terminal` *(Completed & Archived)*
+### Change 28: `open-in-terminal` *(v0.3.4 — Completed & Archived)*
 **Goal**: Fast, zero-startup-scan "Open in Terminal" workflow from pane/folder context menus, `File` menu, and `⌃⌘T`.
 - Added `src/terminal.rs` with a curated macOS terminal catalog (`Terminal`, `iTerm2`, `Ghostty`, `Warp`, `WezTerm`, `kitty`, `Alacritty`, `Rio`, `Hyper`, `Tabby`), custom `.app` support, and off-UI-thread `/usr/bin/open` launching (applying `--working-directory` for `Alacritty`, zero AppleScript, explicit missing-app error reporting without silent fallback).
 - Added dynamic `Open in <Terminal>` to empty pane background right-click menus (disabled on load errors), single regular directory row right-click menus, and `File -> Open in <Terminal>` (`⌃⌘T`, always targeting the active pane's current directory).
