@@ -4948,7 +4948,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zeropane"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "icu_provider",
  "notify",
