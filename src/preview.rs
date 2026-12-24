@@ -866,6 +866,15 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {
         };
     }
 
+    // Keep `.log` files on the plain-text path so ANSI-escaped logs auto-upgrade to `AnsiLog`
+    // and plain logs stay on the lightweight text path even though `rune-highlights` recognizes
+    // `"log"`.
+    if ext == "log" {
+        return PreviewKind::PlainText {
+            kind_label: "Plain text",
+        };
+    }
+
     if let Some((lang, kind_label)) = classify_code_extension(&ext) {
         return PreviewKind::Code { lang, kind_label };
     }

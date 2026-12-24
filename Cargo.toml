@@ -10,24 +10,51 @@ readme = "README.md"
 keywords = ["macos", "file-manager", "finder", "dual-pane", "midnight-commander"]
 categories = ["os::macos-apis", "gui", "filesystem"]
 
+[features]
+# Opt-in headless/agent tooling (`--snap`, `--tree`, `--script`) for local UI verification:
+# `cargo run --features devtools -- --scene default --snap ...`
+devtools = ["rune/devtools", "rune/headless"]
+
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
-rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
-rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81", default-features = false, features = ["markdown", "syntax", "mermaid", "ansi-log"] }
+# Lean macOS-only Rune feature set: omits `retained-paint` (avoids an upstream `PaintKeep`
+# `fast_clean_own` debug assertion bug on `fe9b5cfd` with virtual lists), release-unused
+# `devtools`/`headless` tooling, and non-macOS/unused features (`cpu-boot`, `hunspell`,
+# `spellcheck`, `dbus`, `x11`, `web-*`, `windows-*`).
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = [
+    "accessibility",
+    "aat",
+    "animated",
+    "autohint",
+    "bmp",
+    "desktop-shell",
+    "embedded-fonts",
+    "gif",
+    "icc",
+    "ico",
+    "icons",
+    "jpeg",
+    "layer-effects",
+    "macos-media",
+    "macos-standard-menus",
+    "metal-backend",
+    "partial-damage",
+    "pdf-preview",
+    "png",
+    "svg",
+    "svg-raster",
+    "text-edit",
+    "text-full",
+    "tt-hinting",
+    "virtual-list",
+    "webp",
+] }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["markdown", "syntax", "mermaid", "ansi-log"] }
 trash = "5"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
-# Route ICU4X debug-build DataError diagnostics through the `log` crate instead of raw `eprintln!`.
-# On macOS, Rune delegates CJK word segmentation to `/usr/lib/libicucore.A.dylib` (saving ~3.8 MB
-# of baked ICU4X dictionaries), so `icu_segmenter::WordSegmenter::new_for_non_complex_scripts`
-# intentionally runs without a baked CJK model and would otherwise spam stderr in debug builds.
-icu_provider = { version = "2", default-features = false, features = ["logging"] }
 
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "cfb58d28f7ac4e3633835bc3104ff0ae0c290b81" }
+[dev-dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["devtools", "headless"] }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -37,7 +64,9 @@ opt-level = 1
 debug = false
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = "symbols"
 
 [lints.rust]

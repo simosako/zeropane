@@ -22,8 +22,8 @@ Instructions and engineering guidelines for AI coding agents working on **zeropa
 - **Language**: Rust (stable toolchain via `rustup`).
 - **GUI Framework**: [Rune](https://github.com/anomalyco/rune) — a native GPU-rendered Rust UI framework using Apple Metal on macOS.
   - Rune is pre-release and pinned to an immutable commit revision (`rev`) on its `dev` branch.
-  - Because Cargo does not inherit `[patch.crates-io]` from Git dependencies, mirror Rune's required `[patch.crates-io]` entries (`winit`, `sctk-adwaita`, `parley_engine`, `wgpu-hal`, `naga` — verify against Rune's `Cargo.toml` on any bump) in the workspace root `Cargo.toml` using the exact same repository URL and `rev`.
-  - Leverage Rune's built-in headless runtime (`--snap`, `--tree`, `--script`) to verify UI layouts, visual regressions, and interactions without requiring manual GUI inspection.
+  - Because Cargo does not inherit `[patch.crates-io]` from Git dependencies, check Rune's root `Cargo.toml` on any bump and mirror any required `[patch.crates-io]` entries using the exact same repository URL and `rev` (currently none are required on `fe9b5cfd`).
+  - Leverage Rune's built-in headless runtime (`cargo run --features devtools -- --snap ...` / `--tree` / `--script`) to verify UI layouts, visual regressions, and interactions without requiring manual GUI inspection.
 - **Specification-Driven Development**: [OpenSpec](https://github.com/Fission-AI/openspec) (`openspec/`).
 - **Code Search & Navigation**: [CodeGraph](https://github.com/colbymchenry/codegraph) (local index in `.codegraph/`, kept out of Git).
 
@@ -67,7 +67,7 @@ Instructions and engineering guidelines for AI coding agents working on **zeropa
   - `cargo fmt --check`
   - `cargo clippy --all-targets -- -D warnings`
   - `cargo test`
-- Verify UI changes headlessly with Rune (`--snap` / `--tree`) once the UI crate is in place.
+- Verify UI changes headlessly with Rune (`cargo run --features devtools -- --snap ...` / `--tree`) once the UI crate is in place.
 - Handle errors explicitly with `Result`; avoid `.unwrap()` / `.expect()` in production code paths unless an invariant is strictly guaranteed and documented.
 - Minimize `unsafe` code. Confine any required macOS FFI (`objc2`, CoreFoundation, AppKit, LaunchServices, POSIX/Darwin syscalls) to small, well-tested boundary modules with explicit `// SAFETY:` comments.
 
