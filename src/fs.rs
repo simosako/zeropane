@@ -469,6 +469,22 @@ pub fn read_directory_listing(dir: &Path, now: SystemTime) -> Result<DirListing,
     })
 }
 
+/// Reads the POSIX device ID (`st_dev`) for `path` off the UI thread.
+///
+/// Uses `symlink_metadata` first so symlinks report the volume where the link entry itself lives,
+/// falling back to `metadata` and finally `path.parent()` if needed.
+#[must_use]
+pub fn device_id(path: &Path) -> Option<u64> {
+    fs::symlink_metadata(path)
+        .or_else(|_| fs::metadata(path))
+        .ok()
+        .map(|meta| meta.dev())
+        .or_else(|| {
+            path.parent()
+                .and_then(|parent| fs::metadata(parent).ok().map(|meta| meta.dev()))
+        })
+}
+
 /// Reads the POSIX device IDs (`st_dev`) for `dir` and its parent directory off the UI thread.
 #[must_use]
 fn read_dir_dev_ids(dir: &Path) -> (Option<u64>, Option<u64>) {

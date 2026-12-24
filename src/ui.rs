@@ -8,9 +8,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rune::{
-    Align, Color, Cx, DragOutcome, DragPayload, El, GrowthSpec, Key, Mods, PayloadDragOutcome,
-    PayloadHover, PlayerState, PointerPress, ScrollPos, ScrollSpec, Side, SurfaceFit, col, el,
-    rich, row, text, text_input,
+    Align, Color, Cx, DragOutcome, DragPayload, DropFeedback, DropInfo, El, GrowthSpec, Key, Mods,
+    PayloadDragOutcome, PayloadHover, PlayerState, PointerPress, ScrollPos, ScrollSpec, Side,
+    SurfaceFit, col, el, rich, row, text, text_input,
 };
 use rune_kit_core::ansi_log::LogView;
 use rune_kit_core::diff::{DiffMode, DiffView};
@@ -3070,14 +3070,31 @@ fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -
         .accepts_drag(move |s: &AppState, paths: &[std::path::PathBuf]| {
             s.accepts_external_drop_target(paths, &DropTarget::Pane(side))
         })
+        .drop_feedback(move |s: &AppState, info: &DropInfo<'_>| {
+            let pane = s.pane(side);
+            s.evaluate_external_drop_feedback(&DropTarget::Pane(side), &pane.cwd, pane.dev_id, info)
+        })
         .on_drop_hover(move |s: &mut AppState, over: bool, tx: &mut rune::Tx| {
             let dst_dir = s.pane(side).cwd.clone();
-            s.update_external_drop_hover(DropTarget::Pane(side), dst_dir, over, tx);
+            let dst_dev_id = s.pane(side).dev_id;
+            s.update_external_drop_hover(DropTarget::Pane(side), dst_dir, dst_dev_id, over, tx);
+        })
+        .on_drop_move(move |s: &mut AppState, _pt, tx: &mut rune::Tx| {
+            let dst_dir = s.pane(side).cwd.clone();
+            let dst_dev_id = s.pane(side).dev_id;
+            s.update_external_drop_move(DropTarget::Pane(side), dst_dir, dst_dev_id, tx);
         })
         .on_drop_files(
             move |s: &mut AppState, paths: &[std::path::PathBuf], tx: &mut rune::Tx| {
                 let dst_dir = s.pane(side).cwd.clone();
-                s.handle_external_file_drop(paths, &DropTarget::Pane(side), &dst_dir, tx);
+                let dst_dev_id = s.pane(side).dev_id;
+                s.handle_external_file_drop(
+                    paths,
+                    &DropTarget::Pane(side),
+                    &dst_dir,
+                    dst_dev_id,
+                    tx,
+                );
             },
         );
 
@@ -3360,15 +3377,28 @@ fn entry_row(
                         s.accepts_external_drop_target(paths, &target)
                     })
                 })
+                .drop_feedback(move |s: &AppState, info: &DropInfo<'_>| {
+                    row_drop_info(s, side, index).map_or_else(
+                        DropFeedback::none,
+                        |(target, dst_dir, dev_id)| {
+                            s.evaluate_external_drop_feedback(&target, &dst_dir, dev_id, info)
+                        },
+                    )
+                })
                 .on_drop_hover(move |s: &mut AppState, over: bool, tx: &mut rune::Tx| {
-                    if let Some((target, dst_dir, _)) = row_drop_info(s, side, index) {
-                        s.update_external_drop_hover(target, dst_dir, over, tx);
+                    if let Some((target, dst_dir, dev_id)) = row_drop_info(s, side, index) {
+                        s.update_external_drop_hover(target, dst_dir, dev_id, over, tx);
+                    }
+                })
+                .on_drop_move(move |s: &mut AppState, _pt, tx: &mut rune::Tx| {
+                    if let Some((target, dst_dir, dev_id)) = row_drop_info(s, side, index) {
+                        s.update_external_drop_move(target, dst_dir, dev_id, tx);
                     }
                 })
                 .on_drop_files(
                     move |s: &mut AppState, paths: &[PathBuf], tx: &mut rune::Tx| {
-                        if let Some((target, dst_dir, _)) = row_drop_info(s, side, index) {
-                            s.handle_external_file_drop(paths, &target, &dst_dir, tx);
+                        if let Some((target, dst_dir, dev_id)) = row_drop_info(s, side, index) {
+                            s.handle_external_file_drop(paths, &target, &dst_dir, dev_id, tx);
                         }
                     },
                 );
@@ -3851,8 +3881,12 @@ fn conflict_banner(p: Palette, state: &AppState, conflict: &ConflictPrompt, hair
 fn status_shortcut_hints(state: &AppState) -> &'static str {
     if state.active_drag.is_some() {
         DRAG_STATUS_HINTS
-    } else if state.external_drop.is_some() {
-        EXTERNAL_DROP_STATUS_HINTS
+    } else if let Some(ext) = &state.external_drop {
+        if ext.source_ephemeral {
+            EXTERNAL_DROP_STATUS_HINTS
+        } else {
+            DRAG_STATUS_HINTS
+        }
     } else if state.path_jump.is_some() {
         PATH_JUMP_STATUS_HINTS
     } else {
@@ -3925,10 +3959,18 @@ fn format_status_summary(state: &AppState) -> String {
             format!("{} items", ext.item_count)
         };
         if let Some(hovered) = &ext.hovered_target {
+            let action = match ext.resolved_kind {
+                TransferKind::Copy => "Copy",
+                TransferKind::Move => "Move",
+            };
             let dst_display = fs::abbreviate_home(&hovered.dst_dir, state.home_dir.as_deref());
-            return format!("Copy {item_desc} → {dst_display}");
+            return format!("{action} {item_desc} → {dst_display}");
         }
-        return format!("Drop to copy {item_desc}…");
+        let verb = match ext.resolved_kind {
+            TransferKind::Copy => "copy",
+            TransferKind::Move => "move",
+        };
+        return format!("Drop to {verb} {item_desc}…");
     }
     if let Some(error) = state.path_jump.as_ref().and_then(|j| j.error.as_deref()) {
         return error.to_owned();
@@ -4069,6 +4111,7 @@ mod tests {
             .init(move || state)
             .on_key_capture(AppState::on_key_capture)
             .on_modifiers(AppState::update_modifiers)
+            .on_file_drag(AppState::handle_window_file_drag)
             .headless_runtime((1180.0, 740.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt
@@ -6179,7 +6222,7 @@ mod tests {
             Some(&DropTarget::Pane(PaneSide::Right))
         );
         assert!(format_status_summary(&rt.state).starts_with("Copy 2 items →"));
-        assert_eq!(status_shortcut_hints(&rt.state), EXTERNAL_DROP_STATUS_HINTS);
+        assert_eq!(status_shortcut_hints(&rt.state), DRAG_STATUS_HINTS);
 
         // Moving onto Right pane regular folder `inbox/` switches highlight exclusively to DirectoryRow.
         let (rsub_x, rsub_y) = rt
@@ -6296,6 +6339,148 @@ mod tests {
         rt.drop_files(vec![fx.external.join("ext_a.txt")], Some((px, py)));
         rt.frame(0.0);
         assert!(!fx.ws.right.join("ext_a.txt").exists());
+    }
+
+    #[test]
+    fn headless_external_drop_in_feedback_live_modifiers_same_folder_and_move_copy() {
+        use rune::{DragOperation, DragOperations};
+
+        let fx = DndFixture::new("ui-ext-drop-finder");
+        // Left pane on volume 1, Right pane on volume 2.
+        let mut rt = runtime(fx.make_state(Some(1), Some(2)));
+        let copy_move = DragOperations::COPY | DragOperations::MOVE;
+        let alt = Mods {
+            alt: true,
+            ..Mods::NONE
+        };
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::NONE
+        };
+
+        let (lx, ly) = rt
+            .find(&row_key(&rt, PaneSide::Left, "one.txt"))
+            .expect("left one.txt");
+        let (rx, ry) = rt
+            .find(&row_key(&rt, PaneSide::Right, "target.txt"))
+            .expect("right target.txt");
+        let ext_a = vec![fx.external.join("ext_a.txt")];
+
+        // 1. Before source_dev_id probe completes, hover fails safe to Copy.
+        rt.drag_files_with(ext_a.clone(), Some((lx, ly)), Mods::NONE, copy_move);
+        rt.frame(0.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::copy()));
+        assert!(format_status_summary(&rt.state).starts_with("Copy 1 item →"));
+        assert_eq!(status_shortcut_hints(&rt.state), DRAG_STATUS_HINTS);
+
+        // Once source_dev_id=1 arrives (matching Left pane dev_id=1), a frame commits and the
+        // next drag update promotes native feedback to Move.
+        let drag_id = rt.state.external_drop.as_ref().and_then(|d| d.drag_id);
+        rt.update(|s, _| {
+            assert!(s.apply_external_source_dev_id(drag_id, Some(1)));
+        });
+        rt.frame(0.0);
+        rt.drag_files_to_with(Some((lx, ly)), Mods::NONE, copy_move);
+        rt.frame(0.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::move_files()));
+        assert!(format_status_summary(&rt.state).starts_with("Move 1 item →"));
+
+        // Holding ⌥ Option mid-hover switches live to Copy (+ badge & status bar).
+        rt.drag_files_to_with(Some((lx, ly)), alt, DragOperations::COPY);
+        rt.frame(0.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::copy()));
+        assert!(format_status_summary(&rt.state).starts_with("Copy 1 item →"));
+
+        // Moving to cross-volume Right pane (dev_id=2) defaults to Copy without modifiers.
+        rt.drag_files_to_with(Some((rx, ry)), Mods::NONE, copy_move);
+        rt.frame(0.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::copy()));
+        assert!(format_status_summary(&rt.state).starts_with("Copy 1 item →"));
+
+        // Holding ⌘ Command over cross-volume Right pane switches live to Move.
+        rt.drag_files_to_with(Some((rx, ry)), cmd, copy_move);
+        rt.frame(0.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::move_files()));
+        assert!(format_status_summary(&rt.state).starts_with("Move 1 item →"));
+
+        // Dropping with ⌘ Move moves ext_a.txt into Right pane and removes original.
+        rt.drop_files_with(
+            ext_a,
+            Some((rx, ry)),
+            cmd,
+            copy_move,
+            Some(DragOperation::Move),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, PaneSide::Right);
+        assert!(fx.ws.right.join("ext_a.txt").is_file());
+        assert!(!fx.external.join("ext_a.txt").exists());
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Moved \"ext_a.txt\"")
+        );
+
+        // 2. Same-folder external Move is refused; holding ⌥ Option enables highlight & Copy conflict.
+        let same_folder_file = vec![fx.ws.left.join("one.txt")];
+        rt.drag_files_with(
+            same_folder_file.clone(),
+            Some((lx, ly)),
+            Mods::NONE,
+            copy_move,
+        );
+        rt.frame(0.0);
+        let drag_id = rt.state.external_drop.as_ref().and_then(|d| d.drag_id);
+        rt.update(|s, _| {
+            assert!(s.apply_external_source_dev_id(drag_id, Some(1)));
+        });
+        rt.frame(0.0);
+        rt.drag_files_to_with(Some((lx, ly)), Mods::NONE, copy_move);
+        rt.frame(0.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::none()));
+        assert!(
+            rt.state.hovered_drop_target().is_none(),
+            "same-folder external Move must not highlight target"
+        );
+
+        // Pressing ⌥ Option over same-folder pane activates highlight and Copy feedback.
+        rt.drag_files_to_with(Some((lx, ly)), alt, DragOperations::COPY);
+        rt.frame(0.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::copy()));
+        assert_eq!(
+            rt.state.hovered_drop_target().map(|h| &h.target),
+            Some(&DropTarget::Pane(PaneSide::Left))
+        );
+        rt.drop_files_with(
+            same_folder_file,
+            Some((lx, ly)),
+            alt,
+            DragOperations::COPY,
+            Some(DragOperation::Copy),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .pending_conflict
+                .as_ref()
+                .is_some_and(|c| !c.info.allow_overwrite),
+            "same-folder ⌥ Copy must open non-overwrite conflict banner"
+        );
+        rt.update(|s, _| s.cancel_conflict());
+        rt.frame(0.0);
+
+        // 3. Ephemeral promise/image hover stand-in stays Copy-only even with ⌘ and shows Cancel-only hints.
+        rt.drag_files_with(
+            vec![PathBuf::from("File.png")],
+            Some((lx, ly)),
+            cmd,
+            copy_move,
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::copy()));
+        assert_eq!(status_shortcut_hints(&rt.state), EXTERNAL_DROP_STATUS_HINTS);
+        rt.drag_files_leave();
+        rt.frame(0.0);
+        assert!(rt.state.external_drop.is_none());
     }
 
     #[test]

@@ -21,8 +21,8 @@ Instructions and engineering guidelines for AI coding agents working on **zeropa
 
 - **Language**: Rust (stable toolchain via `rustup`).
 - **GUI Framework**: [Rune](https://github.com/anomalyco/rune) — a native GPU-rendered Rust UI framework using Apple Metal on macOS.
-  - Rune is pre-release and pinned to an immutable commit revision (`rev`) on its `dev` branch.
-  - Because Cargo does not inherit `[patch.crates-io]` from Git dependencies, check Rune's root `Cargo.toml` on any bump and mirror any required `[patch.crates-io]` entries using the exact same repository URL and `rev` (currently none are required on `fe9b5cfd`).
+  - Rune is pre-release and pinned to an immutable commit revision (`rev`). Currently pinned to the public fork [`simosako/rune`](https://github.com/simosako/rune) (`feat/macos-drop-feedback` at `0dce7be7`, branched from `anomalyco/rune@fe9b5cfd`) for macOS file-drop `DropFeedback`/modifier forwarding until upstreamed.
+  - Because Cargo does not inherit `[patch.crates-io]` from Git dependencies, check Rune's root `Cargo.toml` on any bump and mirror any required `[patch.crates-io]` entries using the exact same repository URL and `rev` (currently none are required on `fe9b5cfd` / `0dce7be7`).
   - Leverage Rune's built-in headless runtime (`cargo run --features devtools -- --snap ...` / `--tree` / `--script`) to verify UI layouts, visual regressions, and interactions without requiring manual GUI inspection.
 - **Specification-Driven Development**: [OpenSpec](https://github.com/Fission-AI/openspec) (`openspec/`).
 - **Code Search & Navigation**: [CodeGraph](https://github.com/colbymchenry/codegraph) (local index in `.codegraph/`, kept out of Git).

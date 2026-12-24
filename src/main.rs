@@ -21,7 +21,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rune::{
-    App, AppSpec, ColorScheme, ImageCache, MacWindowOptions, MediaStream, Mods, Player, TextEdit,
+    App, AppSpec, ColorScheme, DragOperations, ImageCache, MacWindowOptions, MediaStream, Mods,
+    Player, TextEdit,
 };
 use rune_highlights::Lang;
 use rune_kit_core::ansi_log::AnsiLog;
@@ -966,6 +967,14 @@ fn scene_external_drop(state: &mut AppState) {
         dst_dev_id: None,
     });
     state.external_drop = Some(ExternalDropState {
+        drag_id: None,
+        source_probe_path: None,
+        source_dev_id: Some(1),
+        source_ephemeral: false,
+        mods: Mods::NONE,
+        allowed: DragOperations::COPY | DragOperations::MOVE,
+        resolved_kind: TransferKind::Move,
+        source_paths: Vec::new(),
         hovered_target,
         item_count: 2,
     });
