@@ -982,6 +982,9 @@ fn pane_path_jump(p: Palette, state: &AppState, jump: &PathJumpMeta) -> El {
         .radius(5.0)
         .fill(p.pane_bg)
         .border(1.0, border_color)
+        .on_background_press(|_: &mut AppState, tx: &mut rune::Tx| {
+            tx.focus(PATH_JUMP_INPUT_KEY, false);
+        })
         .child(theme::folder_icon(p.icon_folder))
         .child(
             text_input(&state.path_jump_edit, theme::FONT_LABEL)
@@ -1046,7 +1049,9 @@ fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
         .min_h(0.0)
         .h_full()
         .fill(p.pane_bg)
-        .on_press(move |s: &mut AppState| s.set_active_pane(side))
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            s.click_pane_background(side, tx);
+        })
         .child(pane_header(p, state, side, hair))
         .child(pane_body(p, state, side, is_active, hair))
 }
@@ -2661,7 +2666,9 @@ fn pane_header(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
         .gap(8.0)
         .fill(p.pane_header_bg)
         .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
-        .on_press(move |s: &mut AppState| s.set_active_pane(side))
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            s.click_pane_background(side, tx);
+        })
         .child(
             el().key("active-dot")
                 .size(6.0, 6.0)
@@ -2813,6 +2820,9 @@ fn quick_filter_bar(
         .center_y()
         .fill(p.pane_header_bg)
         .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .on_background_press(move |_: &mut AppState, tx: &mut rune::Tx| {
+            tx.focus(side.filter_input_key(), false);
+        })
         .child(input_box)
 }
 
@@ -2983,6 +2993,9 @@ fn new_folder_bar(p: Palette, state: &AppState, meta: &NewFolderMeta, hair: f32)
         .center_y()
         .fill(p.pane_header_bg)
         .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .on_background_press(|_: &mut AppState, tx: &mut rune::Tx| {
+            tx.focus(NEW_FOLDER_INPUT_KEY, false);
+        })
         .child(input_box)
 }
 
@@ -3396,6 +3409,9 @@ fn entry_row(
             .radius(4.0)
             .fill(p.pane_bg)
             .border(1.0, border_color)
+            .on_background_press(|_: &mut AppState, tx: &mut rune::Tx| {
+                tx.focus(RENAME_INPUT_KEY, false);
+            })
             .child(
                 text_input(&state.rename_edit, theme::FONT_BODY)
                     .key(RENAME_INPUT_KEY)
@@ -3552,7 +3568,9 @@ fn error_state(p: Palette, side: PaneSide, message: &str) -> El {
         .py(20.0)
         .center()
         .gap(12.0)
-        .on_press(move |s: &mut AppState| s.set_active_pane(side))
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            s.click_pane_background(side, tx);
+        })
         .on_secondary_press(
             move |s: &mut AppState, press: PointerPress, tx: &mut rune::Tx| {
                 s.open_pane_context_menu(side, press, tx);
@@ -3613,7 +3631,9 @@ fn empty_or_loading_state(p: Palette, side: PaneSide, label: &str, key: &'static
         .grow(1.0)
         .min_h(0.0)
         .center()
-        .on_press(move |s: &mut AppState| s.set_active_pane(side))
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            s.click_pane_background(side, tx);
+        })
         .on_secondary_press(
             move |s: &mut AppState, press: PointerPress, tx: &mut rune::Tx| {
                 s.open_pane_context_menu(side, press, tx);
@@ -4806,6 +4826,126 @@ mod tests {
         assert!(rt.state.rename.is_none());
         assert!(rt.find(RENAME_INPUT_KEY).is_none());
         assert!(root.join("entry.rs").exists());
+    }
+
+    #[test]
+    fn inline_rename_cancels_when_clicking_empty_space_in_same_pane() {
+        let root = TestDir::new("ui-inline-rename-empty-click");
+        let main_file = root.join("main.rs");
+        std::fs::write(&main_file, b"fn main() {}").expect("write main.rs");
+        std::fs::write(root.join("other.rs"), b"// other").expect("write other.rs");
+
+        let left_entries =
+            fs::read_directory_entries(&root, std::time::SystemTime::now()).expect("read left dir");
+        let main_idx = left_entries
+            .iter()
+            .position(|e| e.name == "main.rs")
+            .expect("main.rs index");
+        let left = PaneState::with_entries(root.to_path_buf(), left_entries, main_idx);
+        let right = PaneState::with_entries(root.to_path_buf(), Vec::new(), 0);
+        let mut rt = runtime(AppState::with_panes(
+            left,
+            right,
+            PaneSide::Left,
+            Some(root.to_path_buf()),
+        ));
+
+        // 1. Start inline rename on main.rs in the Left pane.
+        press_key(&mut rt, Key::Function(2), Mods::default());
+        assert!(rt.state.rename.is_some());
+        assert!(rt.find(RENAME_INPUT_KEY).is_some());
+
+        // 2. Clicking inside the rename text_input keeps inline rename active.
+        let (ix, iy) = rt.find(RENAME_INPUT_KEY).expect("rename input");
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(0.0);
+        assert!(rt.state.rename.is_some());
+
+        // 3. Clicking the rename box's inner left padding keeps inline rename active and focused.
+        let rename_box = rect_of(&rt, "inline-rename-box");
+        let pad_x = rename_box[0] + 2.0;
+        let pad_y = rename_box[1] + rename_box[3] * 0.5;
+        rt.pointer_down(pad_x, pad_y);
+        rt.pointer_up(pad_x, pad_y);
+        rt.frame(0.0);
+        assert!(rt.state.rename.is_some());
+        let text_before_pad_type = rt.state.rename_edit.text.clone();
+        type_text(&mut rt, "1");
+        assert_ne!(
+            rt.state.rename_edit.text, text_before_pad_type,
+            "typing after clicking rename box padding should still edit the rename input"
+        );
+
+        // 4. Dragging text selection from inside the input out into empty pane space keeps rename active.
+        let left_scroll = rect_of(&rt, "pane-left-scroll");
+        let empty_x = left_scroll[0] + left_scroll[2] * 0.5;
+        let empty_y = left_scroll[1] + left_scroll[3] - 24.0;
+        rt.pointer_down(ix, iy);
+        rt.pointer_move(empty_x, empty_y);
+        rt.pointer_up(empty_x, empty_y);
+        rt.frame(0.0);
+        assert!(rt.state.rename.is_some());
+
+        // 5. Clicking empty space below the rows in the same (Left) pane cancels inline rename,
+        // preserves selection and active pane, leaves disk untouched, and returns keyboard focus.
+        rt.pointer_down(empty_x, empty_y);
+        rt.pointer_up(empty_x, empty_y);
+        rt.frame(0.0);
+        assert!(rt.state.rename.is_none());
+        assert!(rt.find(RENAME_INPUT_KEY).is_none());
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert_eq!(rt.state.left.selected, main_idx);
+        assert!(main_file.exists());
+
+        // Workspace keyboard navigation works immediately after background-click cancel.
+        press_key(&mut rt, Key::Down, Mods::default());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("other.rs")
+        );
+
+        // 6. Trigger a rename collision error, then cancel via empty space click -> clears error too.
+        press_key(&mut rt, Key::Up, Mods::default());
+        assert_eq!(rt.state.left.selected, main_idx);
+        press_key(&mut rt, Key::Function(2), Mods::default());
+        type_text(&mut rt, "other");
+        press_key(&mut rt, Key::Enter, Mods::default());
+        assert!(rt.state.rename.is_some());
+        assert!(rt.state.status_notice.is_some());
+
+        rt.pointer_down(empty_x, empty_y);
+        rt.pointer_up(empty_x, empty_y);
+        rt.frame(0.0);
+        assert!(rt.state.rename.is_none());
+        assert!(rt.state.status_notice.is_none());
+        assert!(main_file.exists());
+
+        // 7. Clicking the non-input trailing area (size/date columns) of the renaming row cancels too.
+        press_key(&mut rt, Key::Function(2), Mods::default());
+        assert!(rt.state.rename.is_some());
+        let rename_box = rect_of(&rt, "inline-rename-box");
+        let trailing_x =
+            (rename_box[0] + rename_box[2] + 40.0).min(left_scroll[0] + left_scroll[2] - 20.0);
+        let trailing_y = rename_box[1] + rename_box[3] * 0.5;
+        rt.pointer_down(trailing_x, trailing_y);
+        rt.pointer_up(trailing_x, trailing_y);
+        rt.frame(0.0);
+        assert!(rt.state.rename.is_none());
+        assert_eq!(rt.state.active, PaneSide::Left);
+        assert_eq!(rt.state.left.selected, main_idx);
+
+        // 8. Clicking empty space in the opposite (Right) pane cancels rename and activates Right pane.
+        press_key(&mut rt, Key::Function(2), Mods::default());
+        assert!(rt.state.rename.is_some());
+        let right_empty = rect_of(&rt, "pane-right-empty");
+        let rx = right_empty[0] + right_empty[2] * 0.5;
+        let ry = right_empty[1] + right_empty[3] * 0.5;
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+        assert!(rt.state.rename.is_none());
+        assert_eq!(rt.state.active, PaneSide::Right);
     }
 
     #[test]

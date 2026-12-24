@@ -852,6 +852,16 @@ impl AppState {
         self.set_active_pane(self.active.opposite());
     }
 
+    /// Handles a primary click on empty pane space: dismisses active inline editors (such as
+    /// inline rename), activates `side`, and closes any empty quick-filter bar without altering
+    /// the pane's current row selection.
+    pub fn click_pane_background(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.dismiss_inline_editors(tx);
+        self.set_active_pane(side);
+        self.close_empty_filter_bar(side);
+        self.last_click = None;
+    }
+
     /// Sets active focus to `side`, refreshing both panes so active/inactive highlight updates.
     pub fn set_active_pane(&mut self, side: PaneSide) {
         if self.active != side {
