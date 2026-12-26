@@ -16,6 +16,7 @@ use rune::{
 use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{DiffMode, DiffState};
 
+use crate::finder::{self, FinderLaunchError, MAX_REVEAL_BATCH};
 use crate::fs::{self, DirEntry, EntryKind, JumpTarget, SortColumn, SortDirection, SortSpec};
 use crate::ops::{
     self, ConflictInfo, ConflictResolution, HistoryFailure, HistoryFailureKind, HistoryOutcome,
@@ -69,6 +70,10 @@ const CTX_RENAME: &str = "rename";
 const CTX_COPY_OPPOSITE: &str = "copy-opposite";
 const CTX_MOVE_OPPOSITE: &str = "move-opposite";
 const CTX_COPY_CLIPBOARD: &str = "copy-clipboard";
+const CTX_COPY_PATH: &str = "copy-path";
+const CTX_COPY_PANE_PATH: &str = "copy-pane-path";
+const CTX_REVEAL_IN_FINDER: &str = "reveal-in-finder";
+const CTX_OPEN_FINDER_PANE: &str = "open-finder-pane";
 const CTX_TRASH: &str = "trash";
 const CTX_CLEAR_SELECTION: &str = "clear-selection";
 const CTX_NEW_FOLDER: &str = "new-folder";
@@ -647,6 +652,27 @@ pub const fn resolve_drag_transfer_kind(
 }
 
 /// Root state for the zeropane window.
+/// Recorded macOS Finder launch request inspected in headless unit/runtime tests.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinderLaunchRequest {
+    Reveal(Vec<PathBuf>),
+    OpenDir(PathBuf),
+}
+
+/// Internal description of an off-thread Finder launch used to format status feedback.
+#[derive(Clone, Debug)]
+enum FinderDispatch {
+    Reveal {
+        paths: Vec<PathBuf>,
+        single_name: Option<String>,
+    },
+    OpenDir {
+        dir: PathBuf,
+        batch_overflow_count: Option<usize>,
+    },
+}
+
 pub struct AppState {
     pub left: PaneState,
     pub right: PaneState,
@@ -671,6 +697,8 @@ pub struct AppState {
     terminal_scan_gen: u64,
     #[cfg(test)]
     pub last_terminal_launch: Option<(TerminalPreference, PathBuf)>,
+    #[cfg(test)]
+    pub last_finder_launch: Option<FinderLaunchRequest>,
     /// Last non-maximized/non-fullscreen logical window size reported by `App::on_window_geometry`.
     pub window_size: Option<(u32, u32)>,
     /// Optional path to persist lightweight session state (`None` in headless scenes/tests).
@@ -796,6 +824,8 @@ impl AppState {
             terminal_scan_gen: 0,
             #[cfg(test)]
             last_terminal_launch: None,
+            #[cfg(test)]
+            last_finder_launch: None,
             window_size: persisted.window_size,
             persistence_path,
             last_saved_state,
@@ -3117,6 +3147,144 @@ impl AppState {
         }
     }
 
+    /// Reveals the active pane's selected entry (or multi-selection) in macOS Finder (`⌥⌘R` /
+    /// `File -> Reveal in Finder`), falling back to opening the active pane's directory when no
+    /// real entry is selected or when selection exceeds `MAX_REVEAL_BATCH`.
+    pub fn reveal_active_in_finder(&mut self, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
+        self.reveal_pane_selection_in_finder(self.active, tx)
+    }
+
+    /// Reveals `side`'s selected item(s) in macOS Finder, or opens `side`'s current directory
+    /// when no real item is selected or the selection exceeds `MAX_REVEAL_BATCH`.
+    pub fn reveal_pane_selection_in_finder(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
+        let targets = self.pane(side).action_targets();
+        if targets.is_empty() {
+            return self.open_pane_in_finder(side, tx);
+        }
+        if targets.len() > MAX_REVEAL_BATCH {
+            if matches!(self.pane(side).load_state, PaneLoadState::Error(_)) {
+                self.status_notice =
+                    Some("Cannot open in Finder: directory unavailable".to_owned());
+                return false;
+            }
+            let dir = self.pane(side).cwd.clone();
+            return self.launch_finder(
+                FinderDispatch::OpenDir {
+                    dir,
+                    batch_overflow_count: Some(targets.len()),
+                },
+                tx,
+            );
+        }
+
+        let single_name = (targets.len() == 1).then(|| targets[0].name.clone());
+        let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
+        self.launch_finder(FinderDispatch::Reveal { paths, single_name }, tx)
+    }
+
+    /// Opens `side`'s current directory in macOS Finder off the UI thread.
+    pub fn open_pane_in_finder(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
+        if matches!(self.pane(side).load_state, PaneLoadState::Error(_)) {
+            self.status_notice = Some("Cannot open in Finder: directory unavailable".to_owned());
+            return false;
+        }
+        let dir = self.pane(side).cwd.clone();
+        self.launch_finder(
+            FinderDispatch::OpenDir {
+                dir,
+                batch_overflow_count: None,
+            },
+            tx,
+        )
+    }
+
+    /// Executes a macOS Finder launch off the UI thread, recording requests safely without
+    /// spawning external Finder processes during headless runs or automated tests.
+    fn launch_finder(&mut self, request: FinderDispatch, tx: &mut Tx) -> bool {
+        self.clear_type_ahead();
+        self.close_bookmarks_popover();
+        self.close_terminal_picker();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+
+        if let Some(handle) = self.app_handle.clone() {
+            let _ = rune::task::spawn("zeropane-finder-launch", move || {
+                let outcome = match &request {
+                    FinderDispatch::Reveal { paths, .. } => finder::reveal_in_finder(paths),
+                    FinderDispatch::OpenDir { dir, .. } => finder::open_dir_in_finder(dir),
+                };
+                handle.update(move |s, tx| {
+                    s.finish_finder_launch(&request, outcome);
+                    tx.instant();
+                });
+            });
+        } else {
+            #[cfg(test)]
+            {
+                self.last_finder_launch = Some(match &request {
+                    FinderDispatch::Reveal { paths, .. } => {
+                        FinderLaunchRequest::Reveal(paths.clone())
+                    }
+                    FinderDispatch::OpenDir { dir, .. } => {
+                        FinderLaunchRequest::OpenDir(dir.clone())
+                    }
+                });
+            }
+            self.finish_finder_launch(&request, Ok(()));
+        }
+        true
+    }
+
+    /// Updates `status_notice` after an off-thread Finder launch completes or fails.
+    fn finish_finder_launch(
+        &mut self,
+        request: &FinderDispatch,
+        outcome: Result<(), FinderLaunchError>,
+    ) {
+        match outcome {
+            Ok(()) => match request {
+                FinderDispatch::Reveal {
+                    paths,
+                    single_name: Some(name),
+                } if paths.len() == 1 => {
+                    self.status_notice = Some(format!("Revealed \"{name}\" in Finder"));
+                }
+                FinderDispatch::Reveal { paths, .. } => {
+                    self.status_notice = Some(format!("Revealed {} items in Finder", paths.len()));
+                }
+                FinderDispatch::OpenDir {
+                    dir,
+                    batch_overflow_count: Some(count),
+                } => {
+                    let short_dir = fs::abbreviate_home(dir, self.home_dir.as_deref());
+                    self.status_notice = Some(format!(
+                        "Opened {short_dir} in Finder ({count} items exceeds reveal limit)"
+                    ));
+                }
+                FinderDispatch::OpenDir {
+                    dir,
+                    batch_overflow_count: None,
+                } => {
+                    let short_dir = fs::abbreviate_home(dir, self.home_dir.as_deref());
+                    self.status_notice = Some(format!("Opened {short_dir} in Finder"));
+                }
+            },
+            Err(err) => {
+                self.status_notice = Some(err.to_string());
+            }
+        }
+    }
+
     /// Returns total selectable entries currently visible inside the open Bookmarks popover.
     #[must_use]
     pub fn popover_item_count(&self) -> usize {
@@ -3478,6 +3646,49 @@ impl AppState {
         let content = ClipboardContent::new(label).with_files(paths);
         tx.copy_rich(content);
         self.status_notice = Some(format!("Copied {count} items to clipboard"));
+    }
+
+    /// Copies the absolute POSIX path(s) of the active pane's selected entry or multi-selection
+    /// as plain text (`⌥⌘C` / `Edit -> Copy Path`), falling back to the active pane's current
+    /// directory when no real entry is selected (such as on `..` or in an empty folder).
+    pub fn copy_selected_paths_to_clipboard(&mut self, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
+        self.clear_type_ahead();
+        let targets = self.active_pane().action_targets();
+        if targets.is_empty() {
+            return self.copy_pane_path_to_clipboard(self.active, tx);
+        }
+
+        if targets.len() == 1 {
+            let entry = &targets[0];
+            let text = finder::format_paths_for_clipboard(std::slice::from_ref(&entry.path));
+            tx.copy(text);
+            self.status_notice = Some(format!("Copied path for \"{}\"", entry.name));
+            return true;
+        }
+
+        let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
+        let count = paths.len();
+        let text = finder::format_paths_for_clipboard(&paths);
+        tx.copy(text);
+        self.status_notice = Some(format!("Copied {count} paths"));
+        true
+    }
+
+    /// Copies `side`'s current directory absolute POSIX path as plain text to the clipboard.
+    pub fn copy_pane_path_to_clipboard(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
+        self.clear_type_ahead();
+        let dir = self.pane(side).cwd.clone();
+        let text = finder::format_paths_for_clipboard(std::slice::from_ref(&dir));
+        tx.copy(text);
+        let short_dir = fs::abbreviate_home(&dir, self.home_dir.as_deref());
+        self.status_notice = Some(format!("Copied path \"{short_dir}\""));
+        true
     }
 
     /// Reads file URLs from the macOS clipboard asynchronously and copies (`⌘V`) or moves (`⌥⌘V`)
@@ -5062,23 +5273,27 @@ impl AppState {
                 None,
             ));
         }
-        menu.separator()
-            .item(popup_item(CTX_RENAME, "Rename", Some("f2")).enabled(can_mutate))
-            .item(
-                popup_item(CTX_COPY_OPPOSITE, "Copy to Opposite Pane", Some("f5"))
-                    .enabled(can_mutate),
-            )
-            .item(
-                popup_item(CTX_MOVE_OPPOSITE, "Move to Opposite Pane", Some("f6"))
-                    .enabled(can_mutate),
-            )
-            .item(popup_item(CTX_COPY_CLIPBOARD, "Copy", Some("cmd+c")))
-            .separator()
-            .item(
-                popup_item(CTX_TRASH, "Move to Trash", Some("cmd+backspace"))
-                    .enabled(can_mutate)
-                    .destructive(true),
-            )
+        menu.item(popup_item(
+            CTX_REVEAL_IN_FINDER,
+            "Reveal in Finder",
+            Some("alt+cmd+r"),
+        ))
+        .separator()
+        .item(popup_item(CTX_RENAME, "Rename", Some("f2")).enabled(can_mutate))
+        .item(
+            popup_item(CTX_COPY_OPPOSITE, "Copy to Opposite Pane", Some("f5")).enabled(can_mutate),
+        )
+        .item(
+            popup_item(CTX_MOVE_OPPOSITE, "Move to Opposite Pane", Some("f6")).enabled(can_mutate),
+        )
+        .item(popup_item(CTX_COPY_CLIPBOARD, "Copy", Some("cmd+c")))
+        .item(popup_item(CTX_COPY_PATH, "Copy Path", Some("alt+cmd+c")))
+        .separator()
+        .item(
+            popup_item(CTX_TRASH, "Move to Trash", Some("cmd+backspace"))
+                .enabled(can_mutate)
+                .destructive(true),
+        )
     }
 
     /// Builds a native macOS context menu for an active multi-selection of `count` entries.
@@ -5086,6 +5301,12 @@ impl AppState {
     pub fn build_batch_context_menu(&self, count: usize) -> PopupMenu {
         let can_mutate = self.can_mutate();
         PopupMenu::new()
+            .item(popup_item(
+                CTX_REVEAL_IN_FINDER,
+                "Reveal in Finder",
+                Some("alt+cmd+r"),
+            ))
+            .separator()
             .item(
                 popup_item(
                     CTX_COPY_OPPOSITE,
@@ -5106,6 +5327,11 @@ impl AppState {
                 CTX_COPY_CLIPBOARD,
                 format!("Copy {count} Items"),
                 Some("cmd+c"),
+            ))
+            .item(popup_item(
+                CTX_COPY_PATH,
+                format!("Copy {count} Paths"),
+                Some("alt+cmd+c"),
             ))
             .separator()
             .item(
@@ -5190,6 +5416,8 @@ impl AppState {
                 )
                 .enabled(readable),
             )
+            .item(popup_item(CTX_OPEN_FINDER_PANE, "Open in Finder", None).enabled(readable))
+            .item(popup_item(CTX_COPY_PANE_PATH, "Copy Folder Path", None))
             .separator()
             .item(popup_item(CTX_PASTE_COPY, paste_title, Some("cmd+v")).enabled(can_paste))
             .item(popup_item(CTX_PASTE_MOVE, move_here_title, Some("alt+cmd+v")).enabled(can_paste))
@@ -5290,6 +5518,18 @@ impl AppState {
             }
             CTX_COPY_CLIPBOARD => {
                 self.copy_selected_to_clipboard(tx);
+            }
+            CTX_COPY_PATH => {
+                let _ = self.copy_selected_paths_to_clipboard(tx);
+            }
+            CTX_COPY_PANE_PATH => {
+                let _ = self.copy_pane_path_to_clipboard(side, tx);
+            }
+            CTX_REVEAL_IN_FINDER => {
+                let _ = self.reveal_pane_selection_in_finder(side, tx);
+            }
+            CTX_OPEN_FINDER_PANE => {
+                let _ = self.open_pane_in_finder(side, tx);
             }
             CTX_TRASH => {
                 self.trigger_trash_selected();
@@ -5623,6 +5863,14 @@ impl AppState {
             return self.handle_bookmarks_popover_key(ev, tx);
         }
 
+        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'c') {
+            let _ = self.copy_selected_paths_to_clipboard(tx);
+            return true;
+        }
+        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'r') {
+            let _ = self.reveal_active_in_finder(tx);
+            return true;
+        }
         if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'v') {
             self.paste_from_clipboard(TransferKind::Move, tx);
             return true;
@@ -11405,6 +11653,411 @@ mod tests {
                 undo: StandardUndoItem::enabled_with_title("Undo Move \"notes.md\""),
                 redo: StandardUndoItem::disabled(),
             }
+        );
+    }
+
+    #[test]
+    fn copy_path_option_cmd_c_copies_plain_text_for_single_multi_parent_and_pane_background() {
+        let (_root, left, right) = temp_workspace("copy-path");
+        std::fs::write(left.join("alpha.txt"), b"alpha").expect("write alpha");
+        std::fs::write(left.join("beta.txt"), b"beta").expect("write beta");
+
+        let mem = rune::clipboard::memory();
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        rt.use_clipboard(&mem);
+
+        let cmd_alt = Mods::CMD | Mods::ALT;
+        let alpha_path = left.join("alpha.txt");
+        let beta_path = left.join("beta.txt");
+
+        // 1. Single selection: `⌥⌘C` writes plain POSIX path with zero file-URL attachments.
+        let alpha_idx = entry_index(&rt.state.left, "alpha.txt");
+        let _ = rt.state.left.select_index(alpha_idx);
+        send_key(&mut rt, Key::Text("c".into()), cmd_alt);
+        rt.frame(0.0);
+        let clip = mem.content().expect("single path clipboard content");
+        assert_eq!(clip.text(), alpha_path.to_string_lossy().as_ref());
+        assert!(clip.files().is_empty());
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Copied path for \"alpha.txt\"")
+        );
+
+        // A subsequent `⌘V` must see zero clipboard files and not copy any file.
+        send_key(&mut rt, Key::Tab, Mods::default());
+        send_key(&mut rt, Key::Command('v'), Mods::CMD);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("No files in clipboard")
+        );
+        assert!(!right.join("alpha.txt").exists());
+
+        // 2. Multi-selection: `⌥⌘C` joins absolute POSIX paths with `\n` in display order.
+        send_key(&mut rt, Key::Tab, Mods::default());
+        let alpha_idx = entry_index(&rt.state.left, "alpha.txt");
+        let beta_idx = entry_index(&rt.state.left, "beta.txt");
+        let _ = rt.state.left.select_index(alpha_idx);
+        assert!(rt.state.left.select_range_to(beta_idx));
+        send_key(&mut rt, Key::Text("c".into()), cmd_alt);
+        rt.frame(0.0);
+        let clip = mem.content().expect("multi path clipboard content");
+        assert_eq!(
+            clip.text(),
+            format!("{}\n{}", alpha_path.display(), beta_path.display())
+        );
+        assert!(clip.files().is_empty());
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Copied 2 paths"));
+
+        // 3. Cursor on synthetic `..` parent row falls back to the active pane's current directory.
+        let _ = rt.state.left.select_index(0);
+        send_key(&mut rt, Key::Text("c".into()), cmd_alt);
+        rt.frame(0.0);
+        let clip = mem.content().expect("fallback cwd clipboard content");
+        assert_eq!(clip.text(), left.to_string_lossy().as_ref());
+        assert!(clip.files().is_empty());
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Copied path \""))
+        );
+
+        // 4. Empty pane background `Copy Folder Path` copies that pane's cwd and activates it.
+        rt.update(|s, tx| s.handle_context_menu_action(PaneSide::Right, CTX_COPY_PANE_PATH, tx));
+        rt.frame(0.0);
+        assert_eq!(rt.state.active, PaneSide::Right);
+        let clip = mem.content().expect("pane cwd clipboard content");
+        assert_eq!(clip.text(), right.to_string_lossy().as_ref());
+        assert!(clip.files().is_empty());
+
+        // 5. Window-closed standby rejects menu-triggered path copy cleanly.
+        rt.state.window_closed = true;
+        let mut copied = true;
+        rt.update(|s, tx| {
+            copied = s.copy_selected_paths_to_clipboard(tx);
+        });
+        assert!(!copied);
+    }
+
+    #[test]
+    fn reveal_in_finder_option_cmd_r_handles_single_batch_fallback_overflow_errors_and_standby() {
+        let (_root, left, right) = temp_workspace("reveal-finder");
+        std::fs::write(left.join("alpha.txt"), b"alpha").expect("write alpha");
+        std::fs::write(left.join("beta.txt"), b"beta").expect("write beta");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        let cmd_alt = Mods::CMD | Mods::ALT;
+        let alpha_path = left.join("alpha.txt");
+        let beta_path = left.join("beta.txt");
+
+        // 1. Single entry selection reveals that entry via `-R`.
+        let alpha_idx = entry_index(&rt.state.left, "alpha.txt");
+        let _ = rt.state.left.select_index(alpha_idx);
+        send_key(&mut rt, Key::Text("r".into()), cmd_alt);
+        assert_eq!(
+            rt.state.last_finder_launch,
+            Some(FinderLaunchRequest::Reveal(vec![alpha_path.clone()]))
+        );
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Revealed \"alpha.txt\" in Finder")
+        );
+
+        // 2. Multi-selection reveals all selected items in one batch.
+        let beta_idx = entry_index(&rt.state.left, "beta.txt");
+        assert!(rt.state.left.select_range_to(beta_idx));
+        send_key(&mut rt, Key::Text("r".into()), cmd_alt);
+        assert_eq!(
+            rt.state.last_finder_launch,
+            Some(FinderLaunchRequest::Reveal(vec![alpha_path, beta_path]))
+        );
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Revealed 2 items in Finder")
+        );
+
+        // 3. Cursor on `..` (no real entry selected) falls back to opening the active pane's cwd.
+        let _ = rt.state.left.select_index(0);
+        send_key(&mut rt, Key::Text("r".into()), cmd_alt);
+        assert_eq!(
+            rt.state.last_finder_launch,
+            Some(FinderLaunchRequest::OpenDir(left.clone()))
+        );
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.ends_with(" in Finder"))
+        );
+
+        // 4. Selection exceeding MAX_REVEAL_BATCH falls back to opening cwd with a clear notice.
+        let mut many_entries = vec![DirEntry::from_parts(
+            "..".to_owned(),
+            left.parent().unwrap_or(&left).to_path_buf(),
+            EntryKind::Parent,
+            None,
+            "—".to_owned(),
+        )];
+        for idx in 0..=MAX_REVEAL_BATCH {
+            let name = format!("item-{idx:03}.txt");
+            many_entries.push(DirEntry::from_parts(
+                name.clone(),
+                left.join(&name),
+                EntryKind::File,
+                Some(1),
+                "—".to_owned(),
+            ));
+        }
+        rt.state.left = PaneState::with_entries(left.clone(), many_entries, 1);
+        assert!(rt.state.left.select_all());
+        assert_eq!(rt.state.left.action_target_count(), MAX_REVEAL_BATCH + 1);
+        send_key(&mut rt, Key::Text("r".into()), cmd_alt);
+        assert_eq!(
+            rt.state.last_finder_launch,
+            Some(FinderLaunchRequest::OpenDir(left.clone()))
+        );
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("exceeds reveal limit"))
+        );
+
+        // 5. Unreadable pane refuses Open in Finder with explicit status notice.
+        rt.state.last_finder_launch = None;
+        rt.state.right.load_state = PaneLoadState::Error("Permission denied".to_owned());
+        rt.update(|s, tx| {
+            assert!(!s.open_pane_in_finder(PaneSide::Right, tx));
+        });
+        assert!(rt.state.last_finder_launch.is_none());
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Cannot open in Finder: directory unavailable")
+        );
+
+        // 6. Launch errors surface cleanly in the status bar.
+        rt.state.finish_finder_launch(
+            &FinderDispatch::Reveal {
+                paths: vec![left.join("gone.txt")],
+                single_name: Some("gone.txt".to_owned()),
+            },
+            Err(FinderLaunchError::PathNotFound {
+                path: left.join("gone.txt"),
+            }),
+        );
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("\"gone.txt\" no longer exists"))
+        );
+
+        // 7. Window-closed standby ignores Reveal/Open in Finder cleanly.
+        rt.state.last_finder_launch = None;
+        rt.state.window_closed = true;
+        rt.update(|s, tx| {
+            assert!(!s.reveal_active_in_finder(tx));
+            assert!(!s.open_pane_in_finder(PaneSide::Left, tx));
+        });
+        assert!(rt.state.last_finder_launch.is_none());
+    }
+
+    #[test]
+    fn external_shortcuts_yield_to_inline_text_inputs_and_modal_overlays() {
+        let (_root, left, right) = temp_workspace("external-modal-guard");
+        std::fs::write(left.join("doc.txt"), b"doc").expect("write doc");
+
+        let mem = rune::clipboard::memory();
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        rt.use_clipboard(&mem);
+        let cmd_alt = Mods::CMD | Mods::ALT;
+
+        // 1. Bookmarks popover blocks `⌥⌘C` and `⌥⌘R`.
+        rt.update(|s, tx| {
+            let _ = s.open_bookmarks_popover(tx);
+        });
+        send_key(&mut rt, Key::Text("c".into()), cmd_alt);
+        send_key(&mut rt, Key::Text("r".into()), cmd_alt);
+        rt.frame(0.0);
+        assert!(mem.content().is_none());
+        assert!(rt.state.last_finder_launch.is_none());
+        rt.state.close_bookmarks_popover();
+
+        // 2. Terminal picker popover blocks `⌥⌘C` and `⌥⌘R`.
+        rt.state.open_terminal_picker_with_items(Vec::new());
+        send_key(&mut rt, Key::Text("c".into()), cmd_alt);
+        send_key(&mut rt, Key::Text("r".into()), cmd_alt);
+        rt.frame(0.0);
+        assert!(mem.content().is_none());
+        assert!(rt.state.last_finder_launch.is_none());
+        rt.state.close_terminal_picker();
+
+        // 3. Conflict banner blocks `⌥⌘C` and `⌥⌘R`.
+        rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
+            kind: TransferKind::Copy,
+            src: left.join("doc.txt"),
+            dst_dir: right.clone(),
+            target_name: "doc.txt".to_owned(),
+            allow_overwrite: true,
+        }));
+        send_key(&mut rt, Key::Text("c".into()), cmd_alt);
+        send_key(&mut rt, Key::Text("r".into()), cmd_alt);
+        rt.frame(0.0);
+        assert!(mem.content().is_none());
+        assert!(rt.state.last_finder_launch.is_none());
+        rt.state.pending_conflict = None;
+
+        // 4. Focused inline text input yields cleanly (`on_key_capture` returns `false`).
+        let mut rt_text = runtime_with_view(real_dir_state(&left, &right));
+        rt_text.use_clipboard(&mem);
+        rt_text.update(|s, tx| {
+            assert!(s.start_rename(tx));
+        });
+        rt_text.frame(0.0);
+        let mut copy_consumed = true;
+        let mut reveal_consumed = true;
+        rt_text.update(|s, tx| {
+            copy_consumed = s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Text("c".into()),
+                    mods: cmd_alt,
+                },
+                tx,
+            );
+            reveal_consumed = s.on_key_capture(
+                &KeyEvent {
+                    key: Key::Text("r".into()),
+                    mods: cmd_alt,
+                },
+                tx,
+            );
+        });
+        assert!(!copy_consumed);
+        assert!(!reveal_consumed);
+        assert!(mem.content().is_none());
+        assert!(rt_text.state.last_finder_launch.is_none());
+    }
+
+    #[test]
+    fn external_context_menus_expose_copy_path_and_finder_actions_and_dispatch() {
+        let (_root, left, right) = temp_workspace("external-ctx");
+        let sub_dir = left.join("subdir");
+        std::fs::create_dir(&sub_dir).expect("create subdir");
+        let file_path = left.join("notes.md");
+        std::fs::write(&file_path, b"notes").expect("write notes");
+
+        let mem = rune::clipboard::memory();
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        rt.use_clipboard(&mem);
+
+        // 1. Single file entry includes Reveal in Finder & Copy Path (and omits Open in Terminal).
+        let file_entry = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .find(|e| e.name == "notes.md")
+            .cloned()
+            .expect("notes.md entry");
+        let file_menu = rt.state.build_entry_context_menu(&file_entry);
+        assert!(file_menu.find(CTX_OPEN_TERMINAL_ENTRY).is_none());
+        assert_eq!(
+            file_menu.find(CTX_REVEAL_IN_FINDER).map(|i| i.title()),
+            Some("Reveal in Finder")
+        );
+        assert_eq!(
+            file_menu.find(CTX_COPY_PATH).map(|i| i.title()),
+            Some("Copy Path")
+        );
+
+        // 2. Regular directory entry includes Open in Terminal, Reveal in Finder, and Copy Path.
+        let dir_entry = rt
+            .state
+            .left
+            .entries
+            .iter()
+            .find(|e| e.name == "subdir")
+            .cloned()
+            .expect("subdir entry");
+        let dir_menu = rt.state.build_entry_context_menu(&dir_entry);
+        assert!(dir_menu.find(CTX_OPEN_TERMINAL_ENTRY).is_some());
+        assert!(dir_menu.find(CTX_REVEAL_IN_FINDER).is_some());
+        assert!(dir_menu.find(CTX_COPY_PATH).is_some());
+
+        // 3. Batch multi-selection menu includes Reveal in Finder & Copy N Paths.
+        let batch_menu = rt.state.build_batch_context_menu(2);
+        assert_eq!(
+            batch_menu.find(CTX_REVEAL_IN_FINDER).map(|i| i.title()),
+            Some("Reveal in Finder")
+        );
+        assert_eq!(
+            batch_menu.find(CTX_COPY_PATH).map(|i| i.title()),
+            Some("Copy 2 Paths")
+        );
+
+        // 4. Synthetic `..` parent menu stays minimal and omits Finder/Copy Path items.
+        let parent_menu = rt.state.build_parent_context_menu(PaneSide::Left);
+        assert!(parent_menu.find(CTX_REVEAL_IN_FINDER).is_none());
+        assert!(parent_menu.find(CTX_COPY_PATH).is_none());
+        assert!(parent_menu.find(CTX_OPEN_FINDER_PANE).is_none());
+        assert!(parent_menu.find(CTX_COPY_PANE_PATH).is_none());
+
+        // 5. Empty pane background menu exposes Open in Finder & Copy Folder Path, and disables
+        // only Open in Finder (while keeping Copy Folder Path enabled) on unreadable panes.
+        let pane_ok = rt.state.build_pane_context_menu(PaneSide::Left, 0);
+        assert_eq!(
+            pane_ok
+                .find(CTX_OPEN_FINDER_PANE)
+                .map(|i| (i.title(), i.is_enabled())),
+            Some(("Open in Finder", true))
+        );
+        assert_eq!(
+            pane_ok
+                .find(CTX_COPY_PANE_PATH)
+                .map(|i| (i.title(), i.is_enabled())),
+            Some(("Copy Folder Path", true))
+        );
+
+        rt.state.right.load_state = PaneLoadState::Error("Unavailable".to_owned());
+        let pane_err = rt.state.build_pane_context_menu(PaneSide::Right, 0);
+        assert!(
+            pane_err
+                .find(CTX_OPEN_FINDER_PANE)
+                .is_some_and(|i| !i.is_enabled())
+        );
+        assert!(
+            pane_err
+                .find(CTX_COPY_PANE_PATH)
+                .is_some_and(|i| i.is_enabled())
+        );
+
+        // 6. Dispatching row/pane actions executes Reveal in Finder, Open in Finder, and Copy Path.
+        let file_idx = entry_index(&rt.state.left, "notes.md");
+        let _ = rt.state.left.select_index(file_idx);
+        rt.update(|s, tx| {
+            s.handle_context_menu_action(PaneSide::Left, CTX_REVEAL_IN_FINDER, tx);
+        });
+        assert_eq!(
+            rt.state.last_finder_launch,
+            Some(FinderLaunchRequest::Reveal(vec![file_path.clone()]))
+        );
+
+        rt.update(|s, tx| {
+            s.handle_context_menu_action(PaneSide::Left, CTX_COPY_PATH, tx);
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            mem.content().map(|c| c.text().to_owned()),
+            Some(file_path.to_string_lossy().into_owned())
+        );
+
+        rt.update(|s, tx| {
+            s.handle_context_menu_action(PaneSide::Left, CTX_OPEN_FINDER_PANE, tx);
+        });
+        assert_eq!(
+            rt.state.last_finder_launch,
+            Some(FinderLaunchRequest::OpenDir(left))
         );
     }
 }

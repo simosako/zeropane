@@ -9,7 +9,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 ## Core Technical Decisions
 
 - **Target OS**: macOS only (Apple Metal via Rune, native macOS window chrome, LaunchServices / `Tx::open_path`, macOS Trash, native Dock menu, and AppKit drag-and-drop).
-- **Rune Dependency Strategy**: Pin `rune`, `rune-highlights`, `rune-kit-core` (`markdown`, `syntax`, `mermaid`, `ansi-log`), and all required `[patch.crates-io]` entries (`winit`, `sctk-adwaita`, `parley_engine`, `wgpu-hal`, `naga`) to an immutable commit revision (`rev`) from the `dev` branch (`cfb58d28f7ac4e3633835bc3104ff0ae0c290b81` as baseline, synced against `../rune`).
+- **Rune Dependency Strategy**: Pin `rune`, `rune-highlights`, and `rune-kit-core` (`markdown`, `syntax`, `mermaid`, `ansi-log`) to an immutable commit revision (`rev`) — currently on the public [`simosako/rune`](https://github.com/simosako/rune) fork (`ab4a9885`, branched from `anomalyco/rune@fe9b5cfd`, requiring no `[patch.crates-io]` overrides) for macOS `DropFeedback`/modifier forwarding and `validateMenuItem:` standard Edit Undo/Redo menu validation until upstreamed.
 - **Keyboard Shortcuts**: Follow **macOS standard conventions** — do not hijack system-standard shortcuts such as `⌘M` (Minimize Window), `⌘W` (Close Window), or `⌘Q` (Quit).
   - Active pane switch: `Tab`
   - Opposite-pane Quick Look toggle: `Space` (with `⌥Z` line wrap toggle, `←`/`→` PDF paging & media seek, `⇧Space` media play/pause)
@@ -22,7 +22,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 - **Quick Look Scope**:
   - Bounded, off-UI-thread opposite-pane previews covering: **text/code** (with syntax highlighting and toggleable line wrapping), **images & `.icns`**, **rich Markdown** (with `Source`/`Rendered` toggle, GFM tables, bounded local images, and embedded Mermaid), **standalone Mermaid diagrams**, **Diff/Patch** (`Split`/`Unified`), **ANSI-colored logs**, **read-only `.zip` archive listings**, **on-demand PDF page rasterization**, and **native AVFoundation video (poster-first) & audio (paused-by-default) playback**.
   - All other file types (and directories) display concise **metadata** (size, kind, modified date, permissions/item count).
-  - macOS `QLThumbnailGenerator` integration for arbitrary third-party document thumbnails remains deferred to the post-v0.3.4 backlog.
+  - macOS `QLThumbnailGenerator` integration for arbitrary third-party document thumbnails remains scheduled later in the roadmap.
 
 ---
 
@@ -205,9 +205,38 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 
 ---
 
-### Future Backlog
-- macOS `QLThumbnailGenerator` integration in Quick Look for third-party document thumbnails and unsupported container previews.
-- Large operation progress indicator (byte/item progress bar) & mid-transfer cancellation.
-- Undo (`⌘Z`) for recent move/rename operations.
-- External app integration (`⌥⌘C` copy path, Reveal in Finder) and `.zip` compress/extract via `ditto`.
-- On-demand directory size calculation.
+## Completed Changes (v0.3.5 – v0.3.8)
+
+*(Note: `v0.3.5` shipped code hardening, deduplication, test fixture consolidation, and hot-path allocation/UI-thread I/O optimizations; `v0.3.6` bumped Rune to `fe9b5cfd`, trimmed release binary size by disabling unused Rune features, and fixed canceling inline rename on empty pane clicks.)*
+
+### Change 29: `finder-compatible-external-dnd` *(v0.3.7 — Completed & Archived)*
+**Goal**: Full macOS Finder-compatible bidirectional external drag-and-drop with live volume/modifier cursor feedback.
+- Upgraded external drag-out (`zeropane → Finder`) to advertise Move, Copy, and Link (`⌥` Copy, `⌘` Move, `⌥⌘` Alias) with native Finder negotiation and non-destructive post-move synchronization.
+- Upgraded external drop-in (`Finder → zeropane`) to match Finder's volume and modifier rules (same-volume Move, cross-volume Copy, `⌥` Copy, `⌘` Move, same-parent Move refusal, Copy-only protection for staged promises/screenshots) with off-thread `dev_id` probing and live AppKit `DropFeedback` cursor badges via `simosako/rune`.
+
+### Change 30: `undo-redo-file-operations` *(v0.3.8 — Completed & Archived)*
+**Goal**: Safe, bounded in-memory Undo (`⌘Z`) and Redo (`⇧⌘Z`) for recent reversible file operations with native macOS Edit menu validation.
+- Recorded up to 50 recent reversible operations (single/batch non-overwrite Moves, Renames including APFS case-only renames, and empty New Folders) in bounded in-memory stacks cleared on quit.
+- Executed Undo/Redo asynchronously off the UI thread with strict non-destructive safety guards (refusing collisions, missing parents, and non-empty directories) and retry-aware failure retention.
+- Integrated dynamic macOS `Edit -> Undo` / `Edit -> Redo` titles and `validateMenuItem:` enablement via `simosako/rune`, automatically yielding to focused `TextEdit` undo history during inline text editing.
+
+### Change 31: `external-app-integration` *(Completed & Archived)*
+**Goal**: Native macOS Copy Path (`⌥⌘C`) and Reveal/Open in Finder (`⌥⌘R`) integration complementing `Open in Terminal`.
+- Added `src/finder.rs` for plain-text POSIX path formatting, `/usr/bin/open` / `/usr/bin/open -R` argument builders, dangling-symlink-safe existence checks, and off-UI-thread Finder launching with explicit error reporting.
+- Added `⌥⌘C` (`Edit -> Copy Path`, `Copy Path`, `Copy N Paths`, `Copy Folder Path`) writing plain text without file URLs and falling back to the active pane's current directory when no real entry is selected.
+- Added `⌥⌘R` (`File -> Reveal in Finder`, row/batch `Reveal in Finder`, pane background `Open in Finder`) with a 100-item batch-reveal safety fallback to opening the current folder, error-pane guards, and headless-safe test seams.
+
+---
+
+## Planned Roadmap (In Priority Order)
+
+1. **Codebase Modularization & Refactoring**
+   - Split overgrown monolithic source files (`src/app.rs` ~12k LOC, `src/ui.rs` ~231 KB) into focused, cohesive submodules with zero behavioral regressions before adding larger stateful workflows.
+2. **Large Operation Progress Indicator & Mid-Transfer Cancellation**
+   - Add throttled byte/item progress reporting, delayed status-bar progress indicator (avoiding flicker on fast APFS clones), and `AtomicBool`-based mid-transfer cancellation with safe partial-artifact cleanup across copy/move workflows.
+3. **`.zip` Compress & Extract via `ditto`**
+   - Add Finder-compatible `.zip` compression and extraction off the UI thread via macOS `/usr/bin/ditto`, reusing the shared progress/cancellation model and existing destination naming/conflict handling.
+4. **On-Demand Directory Size Calculation**
+   - Add user-triggered, off-UI-thread directory size calculation (zero background polling) with immediate cancellation on directory change, refresh, or FSEvents updates.
+5. **macOS `QLThumbnailGenerator` Integration in Quick Look**
+   - Generate on-demand macOS Quick Look thumbnails for third-party documents and unsupported container formats (e.g., Office, iWork, PSD) while preserving low memory usage and strict FFI isolation.

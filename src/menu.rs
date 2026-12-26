@@ -58,7 +58,7 @@ pub fn build_native_menu_items_with_quick_access(
     bookmarks: &[PathBuf],
     terminal_app: &TerminalPreference,
 ) -> Vec<MenuItem<AppState>> {
-    let mut items = Vec::with_capacity(17 + quick_access.len() + bookmarks.len() + 1);
+    let mut items = Vec::with_capacity(19 + quick_access.len() + bookmarks.len() + 1);
 
     // Application menu (custom About replacement + on-demand Terminal App selector).
     items.push(MenuItem::about("About zeropane", |_, _| {
@@ -102,6 +102,28 @@ pub fn build_native_menu_items_with_quick_access(
         "ctrl+cmd+t",
         |state, tx| {
             let _ = state.open_active_pane_in_terminal(tx);
+            tx.instant();
+        },
+    ));
+    items.push(menu_item_with_shortcut(
+        "Reveal in Finder",
+        "file-reveal-in-finder",
+        "File",
+        "alt+cmd+r",
+        |state, tx| {
+            let _ = state.reveal_active_in_finder(tx);
+            tx.instant();
+        },
+    ));
+
+    // Edit menu (merged cleanly into macOS standard Edit menu).
+    items.push(menu_item_with_shortcut(
+        "Copy Path",
+        "edit-copy-path",
+        "Edit",
+        "alt+cmd+c",
+        |state, tx| {
+            let _ = state.copy_selected_paths_to_clipboard(tx);
             tx.instant();
         },
     ));
@@ -319,6 +341,8 @@ mod tests {
             ("file-new-window", "File", "super+n"),
             ("file-new-folder", "File", "shift+super+n"),
             ("file-open-in-terminal", "File", "ctrl+super+t"),
+            ("file-reveal-in-finder", "File", "alt+super+r"),
+            ("edit-copy-path", "Edit", "alt+super+c"),
             ("view-quick-filter", "View", "super+f"),
             ("view-toggle-hidden", "View", "shift+super+period"),
             ("view-toggle-preview-wrap", "View", "alt+z"),
@@ -348,6 +372,10 @@ mod tests {
             assert!(item.is_keys_first());
             if id == "file-open-in-terminal" {
                 assert_eq!(item.title(), "Open in Terminal");
+            } else if id == "file-reveal-in-finder" {
+                assert_eq!(item.title(), "Reveal in Finder");
+            } else if id == "edit-copy-path" {
+                assert_eq!(item.title(), "Copy Path");
             }
         }
 

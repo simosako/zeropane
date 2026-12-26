@@ -2,6 +2,7 @@
 
 mod app;
 mod branding;
+mod finder;
 mod fs;
 mod macos_clone;
 mod menu;

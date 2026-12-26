@@ -5229,6 +5229,18 @@ mod tests {
                 .map(|i| i.title()),
             Some("Rename")
         );
+        assert_eq!(
+            rt.popup_menu()
+                .and_then(|m| m.find("reveal-in-finder"))
+                .map(|i| i.title()),
+            Some("Reveal in Finder")
+        );
+        assert_eq!(
+            rt.popup_menu()
+                .and_then(|m| m.find("copy-path"))
+                .map(|i| i.title()),
+            Some("Copy Path")
+        );
         rt.resolve_popup(None).expect("dismiss right row menu");
         rt.frame(0.0);
 
@@ -5269,6 +5281,8 @@ mod tests {
         assert_eq!(rt.state.active, PaneSide::Right);
         let pane_menu = rt.popup_menu().expect("pane background menu");
         assert!(pane_menu.find("new-folder").is_some());
+        assert!(pane_menu.find("open-finder-pane").is_some());
+        assert!(pane_menu.find("copy-pane-path").is_some());
         assert!(pane_menu.find("sort-size").is_some());
         assert!(pane_menu.find("rename").is_none());
         rt.resolve_popup(Some("new-folder"))
