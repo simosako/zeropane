@@ -805,6 +805,24 @@ impl PreviewState {
             PaneSide::Right => "preview-right-scroll",
         }
     }
+
+    /// Key path of the actual scrollable viewport element for the current preview content.
+    ///
+    /// `DiffView` and `LogView` wrap their internal `"scroll"` viewport beneath the keyed root,
+    /// whereas text, Markdown, Mermaid, and archive views key the scroll viewport directly.
+    #[must_use]
+    pub const fn scroll_viewport_key(&self) -> &'static str {
+        match (&self.content, self.target_pane) {
+            (PreviewContent::Diff(_) | PreviewContent::AnsiLog(_), PaneSide::Left) => {
+                "preview-left-scroll/scroll"
+            }
+            (PreviewContent::Diff(_) | PreviewContent::AnsiLog(_), PaneSide::Right) => {
+                "preview-right-scroll/scroll"
+            }
+            (_, PaneSide::Left) => "preview-left-scroll",
+            (_, PaneSide::Right) => "preview-right-scroll",
+        }
+    }
 }
 
 /// Off-thread preview work result delivered via `rune::Latest<PreviewOutcome>`.

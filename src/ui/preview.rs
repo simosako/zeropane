@@ -666,7 +666,8 @@ fn preview_ansi_log_body(
         .pad_x(16.0)
         .pad_y(12.0)
         .label(format!("ANSI log preview of {}", preview.entry_name))
-        .build(state, &kit);
+        .build(state, &kit)
+        .key(preview.scroll_key());
 
     container.child(col().w_full().grow(1.0).min_h(0.0).child(log_el))
 }
