@@ -1396,6 +1396,20 @@ fn preview_metadata_body(
     error_note: Option<String>,
     hair: f32,
 ) -> El {
+    if error_note.is_none()
+        && let Some(thumb) = meta.thumbnail.as_ref()
+        && let ImageStatus::Ready([width, height]) = thumb.status
+    {
+        return preview_thumbnail_hybrid_body(
+            p,
+            preview,
+            meta,
+            &thumb.image,
+            [width, height],
+            hair,
+        );
+    }
+
     let icon = entry_icon(p, preview.entry_kind, false);
 
     let mut card = col()
@@ -1516,6 +1530,82 @@ fn preview_metadata_body(
         .py(20.0)
         .center()
         .child(card)
+}
+
+fn preview_thumbnail_hybrid_body(
+    p: &'static Palette,
+    preview: &PreviewState,
+    meta: &MetadataPreview,
+    image: &rune::Image,
+    [width, height]: [u32; 2],
+    hair: f32,
+) -> El {
+    let stage = col()
+        .key("quick-look-thumbnail-stage")
+        .w_full()
+        .grow(1.0)
+        .min_h(160.0)
+        .px(20.0)
+        .py(16.0)
+        .center()
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .padding(12.0)
+                .center()
+                .radius(8.0)
+                .fill(p.preview_card_bg)
+                .border_sides([hair, hair, hair, hair], p.border_subtle)
+                .child(
+                    el().key("quick-look-thumbnail-canvas")
+                        .role("img")
+                        .label(format!(
+                            "{} thumbnail ({width} × {height} px)",
+                            preview.entry_name
+                        ))
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .radius(4.0)
+                        .clip_rounded(4.0)
+                        .pixels_fit(image.pixels(), SurfaceFit::Fit),
+                ),
+        );
+
+    let meta_strip = col()
+        .key("quick-look-thumbnail-meta")
+        .w_full()
+        .px(20.0)
+        .py(14.0)
+        .gap(6.0)
+        .fill(p.preview_card_bg)
+        .border_sides([hair.max(1.0), 0.0, 0.0, 0.0], p.border_subtle)
+        .child(metadata_row(p, "Kind", &meta.kind_label, None))
+        .child(metadata_row(
+            p,
+            "Size",
+            &meta.size_label,
+            Some("quick-look-metadata-size"),
+        ))
+        .child(metadata_row(p, "Modified", &meta.modified_label, None))
+        .child(metadata_row(p, "Location", &meta.display_path, None))
+        .child(
+            text("Quick Look thumbnail — press Return to open with the default macOS app.")
+                .key("quick-look-thumbnail-hint")
+                .font(theme::FONT_META)
+                .color(p.text_muted)
+                .truncate(),
+        );
+
+    col()
+        .key("quick-look-thumbnail-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(stage)
+        .child(meta_strip)
 }
 
 fn media_seek_back_action(s: &mut AppState, tx: &mut rune::Tx) {

@@ -57,6 +57,21 @@ rune-highlights = { git = "https://github.com/simosako/rune", rev = "cf087c85108
 rune-kit-core = { git = "https://github.com/simosako/rune", rev = "cf087c851089ccf917f06abc00e52ad65081e5ac", default-features = false, features = ["markdown", "syntax", "mermaid", "ansi-log"] }
 trash = "5"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+block2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString", "NSURL"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
+objc2-quick-look-thumbnailing = { version = "0.3", default-features = false, features = [
+    "std",
+    "QLThumbnailErrors",
+    "QLThumbnailGenerationRequest",
+    "QLThumbnailGenerator",
+    "QLThumbnailRepresentation",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
 
 [dev-dependencies]
 rune = { git = "https://github.com/simosako/rune", rev = "cf087c851089ccf917f06abc00e52ad65081e5ac", default-features = false, features = ["devtools", "headless"] }

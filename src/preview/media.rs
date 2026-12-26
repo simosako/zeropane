@@ -45,7 +45,15 @@ pub(super) fn load_image_handoff(
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
-    match load_file_metadata(path, EntryKind::File, kind_label, home_dir, now, None) {
+    match load_file_metadata(
+        path,
+        EntryKind::File,
+        kind_label,
+        home_dir,
+        now,
+        None,
+        false,
+    ) {
         Ok((fallback_meta, file_size)) => PreviewOutcome::new(
             path,
             kind_label,
@@ -65,11 +73,18 @@ pub(super) fn load_media_preview(
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
-    let (fallback_meta, file_size) =
-        match load_file_metadata(path, EntryKind::File, kind_label, home_dir, now, None) {
-            Ok(res) => res,
-            Err(err) => return PreviewOutcome::error(path, kind_label, None, err),
-        };
+    let (fallback_meta, file_size) = match load_file_metadata(
+        path,
+        EntryKind::File,
+        kind_label,
+        home_dir,
+        now,
+        None,
+        false,
+    ) {
+        Ok(res) => res,
+        Err(err) => return PreviewOutcome::error(path, kind_label, None, err),
+    };
 
     match probe_media(path) {
         Ok(info) => {
@@ -129,11 +144,18 @@ pub(super) fn load_pdf_preview_with_limit(
     now: SystemTime,
     max_bytes: usize,
 ) -> PreviewOutcome {
-    let (fallback_meta, file_size) =
-        match load_file_metadata(path, EntryKind::File, kind_label, home_dir, now, None) {
-            Ok(res) => res,
-            Err(err) => return PreviewOutcome::error(path, kind_label, None, err),
-        };
+    let (fallback_meta, file_size) = match load_file_metadata(
+        path,
+        EntryKind::File,
+        kind_label,
+        home_dir,
+        now,
+        None,
+        false,
+    ) {
+        Ok(res) => res,
+        Err(err) => return PreviewOutcome::error(path, kind_label, None, err),
+    };
 
     if file_size.is_some_and(|len| len > max_bytes as u64) {
         return PreviewOutcome::metadata_fallback(

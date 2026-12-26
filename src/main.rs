@@ -7,6 +7,7 @@ mod dir_size;
 mod finder;
 mod fs;
 mod macos_clone;
+mod macos_ql_thumb;
 mod menu;
 mod ops;
 mod pane;

@@ -9,7 +9,7 @@ mod zip;
 #[cfg(test)]
 mod tests;
 
-pub use classify::classify_path;
+pub use classify::{classify_path, is_thumbnail_skipped};
 pub use media::{rasterize_pdf_page, synth_pcm_wav_bytes};
 pub use rich::{count_diff_lines, highlight_text_source};
 
@@ -229,8 +229,15 @@ impl DirSizeDisplay {
     }
 }
 
+/// Active macOS Quick Look content thumbnail attached progressively to a `MetadataPreview`.
+#[derive(Clone, Debug)]
+pub struct ThumbnailPreview {
+    pub image: Image,
+    pub status: ImageStatus,
+}
+
 /// Structured metadata view used for directories, `.app` bundles, binaries, and unsupported files.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct MetadataPreview {
     pub kind_label: String,
     pub size_label: String,
@@ -240,6 +247,10 @@ pub struct MetadataPreview {
     pub item_count_label: Option<String>,
     pub display_path: String,
     pub note: Option<String>,
+    /// `true` when this metadata preview is eligible for an async macOS Quick Look thumbnail.
+    pub thumbnail_eligible: bool,
+    /// Optional content thumbnail attached progressively once macOS returns a thumbnail image.
+    pub thumbnail: Option<ThumbnailPreview>,
 }
 
 /// One entry inside a read-only archive preview listing.
@@ -856,6 +867,8 @@ impl PreviewOutcome {
         note: String,
     ) -> Self {
         meta.note = Some(note);
+        meta.thumbnail_eligible = false;
+        meta.thumbnail = None;
         Self::new(path, kind_label, file_size, PreviewPayload::Metadata(meta))
     }
 }
@@ -923,7 +936,16 @@ pub fn load_preview(
                 }
                 EntryKind::Directory | EntryKind::Parent => None,
             };
-            load_metadata_outcome(path, entry_kind, kind_label, home_dir, now, note)
+            let thumbnail_eligible = entry_kind == EntryKind::File && !is_thumbnail_skipped(path);
+            load_metadata_outcome(
+                path,
+                entry_kind,
+                kind_label,
+                home_dir,
+                now,
+                note,
+                thumbnail_eligible,
+            )
         }
     }
 }
@@ -1006,6 +1028,7 @@ fn load_file_metadata(
     home_dir: Option<&Path>,
     now: SystemTime,
     note: Option<String>,
+    thumbnail_eligible: bool,
 ) -> Result<(MetadataPreview, Option<u64>), String> {
     let metadata = fs::metadata(path)
         .or_else(|_| fs::symlink_metadata(path))
@@ -1039,6 +1062,8 @@ fn load_file_metadata(
             item_count_label,
             display_path: zfs::abbreviate_home(path, home_dir),
             note,
+            thumbnail_eligible,
+            thumbnail: None,
         },
         file_size,
     ))
@@ -1053,8 +1078,17 @@ fn load_metadata_outcome(
     home_dir: Option<&Path>,
     now: SystemTime,
     note: Option<String>,
+    thumbnail_eligible: bool,
 ) -> PreviewOutcome {
-    match load_file_metadata(path, entry_kind, kind_label, home_dir, now, note) {
+    match load_file_metadata(
+        path,
+        entry_kind,
+        kind_label,
+        home_dir,
+        now,
+        note,
+        thumbnail_eligible,
+    ) {
         Ok((meta, file_size)) => {
             PreviewOutcome::new(path, kind_label, file_size, PreviewPayload::Metadata(meta))
         }

@@ -116,6 +116,9 @@ impl AppState {
             ext.hovered_target = None;
         }
         let _ = self.cancel_pane_size_job(side);
+        if side == self.active && self.preview.is_some() {
+            self.teardown_preview_resources();
+        }
         if record_history {
             self.pane_mut(side).record_history(&target_dir);
         }
@@ -349,6 +352,9 @@ impl AppState {
             ext.hovered_target = None;
         }
         let _ = self.cancel_pane_size_job(side);
+        if force_preview_refresh && side == self.active && self.preview.is_some() {
+            self.teardown_preview_resources();
+        }
         let target_dir = self.pane(side).cwd.clone();
         let fallback_index = self.pane(side).selected;
         let generation = self

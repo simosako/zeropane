@@ -52,6 +52,7 @@ pub(super) fn load_zip_preview(
             home_dir,
             now,
             Some(format!("Unable to inspect ZIP archive: {reason}.")),
+            false,
         ),
         Err(ZipReadError::Io(err)) => {
             PreviewOutcome::error(path, kind_label, file_size, format_read_error(path, &err))

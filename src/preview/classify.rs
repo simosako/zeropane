@@ -40,20 +40,8 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {
         return kind;
     }
 
-    let Some(raw_ext) = path.extension().and_then(|e| e.to_str()) else {
-        return PreviewKind::PlainText {
-            kind_label: "Plain text",
-        };
-    };
-
-    // Lowercase ASCII extensions onto the stack (zero heap allocations for all known extensions).
     let mut ext_buf = [0u8; 16];
-    let ext: &str = if raw_ext.len() <= ext_buf.len() && raw_ext.is_ascii() {
-        for (dst, &byte) in ext_buf.iter_mut().zip(raw_ext.as_bytes()) {
-            *dst = byte.to_ascii_lowercase();
-        }
-        std::str::from_utf8(&ext_buf[..raw_ext.len()]).unwrap_or_default()
-    } else {
+    let Some(ext) = lowercase_ascii_ext(path, &mut ext_buf) else {
         return PreviewKind::PlainText {
             kind_label: "Plain text",
         };
@@ -81,7 +69,7 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {
         return PreviewKind::Archive { kind_label };
     }
 
-    if let Some(kind_label) = classify_unsupported_binary_extension(ext) {
+    if let Some(kind_label) = classify_metadata_extension(ext) {
         return PreviewKind::Metadata { kind_label };
     }
 
@@ -223,8 +211,64 @@ fn classify_archive_extension(ext: &str) -> Option<&'static str> {
     }
 }
 
-fn classify_unsupported_binary_extension(ext: &str) -> Option<&'static str> {
+/// Returns `true` when `path` is a known non-thumbnailable binary, system, or archive file that
+/// should never trigger an out-of-process `QLThumbnailGenerator` request.
+#[must_use]
+pub fn is_thumbnail_skipped(path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && name.eq_ignore_ascii_case(".DS_Store")
+    {
+        return true;
+    }
+
+    let mut ext_buf = [0u8; 16];
+    let Some(ext) = lowercase_ascii_ext(path, &mut ext_buf) else {
+        return false;
+    };
+
+    matches!(
+        ext,
+        "wasm"
+            | "o"
+            | "a"
+            | "dylib"
+            | "so"
+            | "exe"
+            | "dll"
+            | "bin"
+            | "class"
+            | "jar"
+            | "dmg"
+            | "pkg"
+            | "sqlite"
+            | "sqlite3"
+            | "db"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "7z"
+            | "rar"
+    )
+}
+
+/// Lowercases an ASCII extension onto a stack buffer (zero heap allocations for known extensions).
+fn lowercase_ascii_ext<'a>(path: &Path, buf: &'a mut [u8; 16]) -> Option<&'a str> {
+    let raw_ext = path.extension().and_then(|e| e.to_str())?;
+    if raw_ext.len() > buf.len() || !raw_ext.is_ascii() {
+        return None;
+    }
+    for (dst, &byte) in buf.iter_mut().zip(raw_ext.as_bytes()) {
+        *dst = byte.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..raw_ext.len()]).ok()
+}
+
+fn classify_metadata_extension(ext: &str) -> Option<&'static str> {
     match ext {
+        // Non-thumbnailable disk images, packages, archives, databases, and native binaries
         "dmg" => Some("macOS Disk Image"),
         "pkg" => Some("macOS Installer Package"),
         "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => Some("Archive file"),
@@ -235,7 +279,28 @@ fn classify_unsupported_binary_extension(ext: &str) -> Option<&'static str> {
         "wasm" | "o" | "a" | "dylib" | "so" | "exe" | "dll" | "bin" | "class" | "jar" => {
             Some("Binary file")
         }
-        "heic" | "heif" | "avif" | "psd" => Some("Image file"),
+        // Microsoft Office
+        "doc" | "docx" => Some("Word document"),
+        "xls" | "xlsx" => Some("Excel spreadsheet"),
+        "ppt" | "pptx" => Some("PowerPoint presentation"),
+        // Apple iWork, OpenDocument, Rich Text, and e-books
+        "pages" => Some("Pages document"),
+        "numbers" => Some("Numbers spreadsheet"),
+        "key" => Some("Keynote presentation"),
+        "odt" | "ods" | "odp" => Some("OpenDocument file"),
+        "rtf" => Some("Rich Text document"),
+        "epub" => Some("EPUB e-book"),
+        // Modern / pro image and design formats
+        "heic" | "heif" => Some("HEIF image"),
+        "avif" => Some("AVIF image"),
+        "tif" | "tiff" => Some("TIFF image"),
+        "psd" => Some("Photoshop document"),
+        "ai" => Some("Illustrator document"),
+        "eps" => Some("EPS document"),
+        "dng" | "cr2" | "cr3" | "nef" | "arw" | "raf" | "orf" | "rw2" => Some("RAW image"),
+        // 3D models
+        "usdz" => Some("USDZ 3D model"),
+        "obj" => Some("3D model"),
         _ => None,
     }
 }

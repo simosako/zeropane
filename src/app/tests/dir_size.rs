@@ -458,6 +458,8 @@ fn quick_look_auto_calculates_dir_and_app_size_propagates_reuses_cache_skips_par
             item_count_label: Some("3 items".to_owned()),
             display_path: "~/Projects/zeropane/src".to_owned(),
             note: None,
+            thumbnail_eligible: false,
+            thumbnail: None,
         }),
     };
     rt_fake.update(|s, tx| {

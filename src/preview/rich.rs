@@ -16,7 +16,7 @@ use rune_kit_core::markdown::{self, Block};
 use crate::fs::EntryKind;
 use crate::theme;
 
-use super::classify::classify_image_extension;
+use super::classify::{classify_image_extension, is_thumbnail_skipped};
 use super::{
     AnsiLogLoaded, BINARY_SNIFF_BYTES, DiffLoaded, HighlightedLine, MARKDOWN_MAX_LOCAL_IMAGES,
     MAX_LINE_BYTES, MarkdownImageRef, MarkdownLoaded, MermaidLoaded, PreviewOutcome,
@@ -76,6 +76,7 @@ fn read_bounded_utf8_text(
     kind_label: &'static str,
     home_dir: Option<&Path>,
     now: SystemTime,
+    allow_thumbnail_fallback: bool,
 ) -> BoundedUtf8Outcome {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -128,6 +129,7 @@ fn read_bounded_utf8_text(
                 "Binary content cannot be displayed as text — press Return to open with the default macOS app."
                     .to_owned(),
             ),
+            allow_thumbnail_fallback,
         )));
     }
 
@@ -142,6 +144,7 @@ fn read_bounded_utf8_text(
                 "Non-UTF-8 content cannot be displayed as text — press Return to open with the default macOS app."
                     .to_owned(),
             ),
+            allow_thumbnail_fallback,
         )))
     };
 
@@ -176,7 +179,7 @@ pub(super) fn load_markdown_preview(
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
-    match read_bounded_utf8_text(path, kind_label, home_dir, now) {
+    match read_bounded_utf8_text(path, kind_label, home_dir, now, false) {
         BoundedUtf8Outcome::Fallback(outcome) => *outcome,
         BoundedUtf8Outcome::Text {
             source,
@@ -359,7 +362,7 @@ pub(super) fn load_mermaid_preview(
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
-    match read_bounded_utf8_text(path, kind_label, home_dir, now) {
+    match read_bounded_utf8_text(path, kind_label, home_dir, now, false) {
         BoundedUtf8Outcome::Fallback(outcome) => *outcome,
         BoundedUtf8Outcome::Text {
             source,
@@ -392,7 +395,7 @@ pub(super) fn load_diff_preview(
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
-    match read_bounded_utf8_text(path, kind_label, home_dir, now) {
+    match read_bounded_utf8_text(path, kind_label, home_dir, now, false) {
         BoundedUtf8Outcome::Fallback(outcome) => *outcome,
         BoundedUtf8Outcome::Text {
             source,
@@ -459,7 +462,7 @@ pub(super) fn load_ansi_log_preview(
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
-    match read_bounded_utf8_text(path, kind_label, home_dir, now) {
+    match read_bounded_utf8_text(path, kind_label, home_dir, now, false) {
         BoundedUtf8Outcome::Fallback(outcome) => *outcome,
         BoundedUtf8Outcome::Text {
             source,
@@ -478,7 +481,8 @@ pub(super) fn load_text_or_binary_preview(
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
-    match read_bounded_utf8_text(path, kind_label, home_dir, now) {
+    let allow_thumbnail_fallback = lang == Lang::PLAIN && !is_thumbnail_skipped(path);
+    match read_bounded_utf8_text(path, kind_label, home_dir, now, allow_thumbnail_fallback) {
         BoundedUtf8Outcome::Fallback(outcome) => *outcome,
         BoundedUtf8Outcome::Text {
             source,

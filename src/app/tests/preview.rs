@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use rune::{Key, Mods, PlayerState};
+use rune::{Key, Mods, PlayerState, Runtime};
 use rune_highlights::Lang;
 use rune_kit_core::diff::DiffMode;
 
@@ -726,4 +726,335 @@ fn media_preview_lifecycle_controls_polling_and_keyboard_guards() {
         !cloned_player.is_playing(),
         "closing Quick Look must immediately pause the active Player"
     );
+}
+
+#[test]
+fn ql_thumbnail_progressive_upgrade_stale_discard_and_none_retention() {
+    use crate::macos_ql_thumb::ThumbnailPixels;
+    use crate::preview::{DirSizeDisplay, ImageStatus, MetadataPreview};
+
+    let base = PathBuf::from("/Users/demo/Documents");
+    let docx_path = base.join("report.docx");
+    let dmg_path = base.join("installer.dmg");
+    let mut state = fixture_state();
+    state.left = PaneState::with_entries(
+        base.clone(),
+        vec![
+            DirEntry::from_parts(
+                "report.docx".to_owned(),
+                docx_path.clone(),
+                EntryKind::File,
+                Some(24_000),
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "installer.dmg".to_owned(),
+                dmg_path.clone(),
+                EntryKind::File,
+                Some(4_800_000),
+                "2d ago".to_owned(),
+            ),
+        ],
+        0,
+    );
+    let mut rt = runtime_with_keys(state);
+
+    let make_docx_outcome = || {
+        PreviewOutcome {
+        path: docx_path.clone(),
+        kind_label: "Word document".to_owned(),
+        file_size: Some(24_000),
+        payload: PreviewPayload::Metadata(MetadataPreview {
+            kind_label: "Word document".to_owned(),
+            size_label: "24.0 KB (24000 bytes)".to_owned(),
+            dir_size: DirSizeDisplay::None,
+            modified_label: "1m ago".to_owned(),
+            permissions_label: "rw-r--r-- (0644)".to_owned(),
+            item_count_label: None,
+            display_path: "~/Documents/report.docx".to_owned(),
+            note: Some(
+                "Preview for this file type is not yet supported — press Return to open with the default macOS app."
+                    .to_owned(),
+            ),
+            thumbnail_eligible: true,
+            thumbnail: None,
+        }),
+    }
+    };
+
+    // 1. Open Quick Look and apply eligible metadata outcome -> metadata renders immediately + job starts.
+    send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+    rt.update(|s, tx| {
+        assert!(s.apply_preview_outcome(make_docx_outcome(), tx));
+    });
+    assert!(matches!(
+        rt.state.preview.as_ref().map(|p| &p.content),
+        Some(PreviewContent::Metadata(meta)) if meta.thumbnail.is_none()
+    ));
+    let job_gen = rt
+        .state
+        .preview_thumbnail_job
+        .as_ref()
+        .expect("thumbnail job started")
+        .generation;
+
+    // 2. Stale generation or wrong path outcomes are discarded without clearing the active job.
+    let synthetic_pixels = ThumbnailPixels {
+        width: 4,
+        height: 4,
+        rgba: vec![200u8; 4 * 4 * 4],
+    };
+    let stale_gen = ThumbnailOutcome {
+        path: docx_path.clone(),
+        generation: job_gen + 99,
+        pixels: Some(synthetic_pixels.clone()),
+    };
+    let stale_path = ThumbnailOutcome {
+        path: base.join("other.docx"),
+        generation: job_gen,
+        pixels: Some(synthetic_pixels.clone()),
+    };
+    rt.update(|s, tx| {
+        assert!(!s.apply_thumbnail_outcome(stale_gen, tx));
+        assert!(!s.apply_thumbnail_outcome(stale_path, tx));
+    });
+    assert!(rt.state.preview_thumbnail_job.is_some());
+    assert!(matches!(
+        rt.state.preview.as_ref().map(|p| &p.content),
+        Some(PreviewContent::Metadata(meta)) if meta.thumbnail.is_none()
+    ));
+
+    // 3. Matching outcome upgrades metadata preview progressively and settles with zero idle redraws.
+    let fresh = ThumbnailOutcome {
+        path: docx_path.clone(),
+        generation: job_gen,
+        pixels: Some(synthetic_pixels),
+    };
+    rt.update(|s, tx| {
+        assert!(s.apply_thumbnail_outcome(fresh, tx));
+    });
+    assert!(rt.state.preview_thumbnail_job.is_none());
+    match &rt.state.preview.as_ref().expect("preview").content {
+        PreviewContent::Metadata(meta) => {
+            let thumb = meta.thumbnail.as_ref().expect("thumbnail attached");
+            wait_for_image_ready(&thumb.image);
+        }
+        other => panic!("expected Metadata with thumbnail, got {other:?}"),
+    }
+    let _ = rt.state.poll_image_readiness();
+    assert!(matches!(
+        &rt.state.preview.as_ref().expect("preview").content,
+        PreviewContent::Metadata(meta)
+            if matches!(meta.thumbnail.as_ref().map(|t| &t.status), Some(ImageStatus::Ready([4, 4])))
+    ));
+    assert!(
+        !rt.state.poll_image_readiness(),
+        "settled thumbnail must produce zero idle redraws"
+    );
+
+    // 4. `pixels: None` retains clean metadata card without bumping revision or flickering.
+    rt.update(|s, tx| {
+        assert!(s.apply_preview_outcome(make_docx_outcome(), tx));
+    });
+    let rev_before = rt.state.preview.as_ref().expect("preview").revision;
+    let none_gen = rt
+        .state
+        .preview_thumbnail_job
+        .as_ref()
+        .expect("thumbnail job")
+        .generation;
+    rt.update(|s, tx| {
+        assert!(!s.apply_thumbnail_outcome(
+            ThumbnailOutcome {
+                path: docx_path.clone(),
+                generation: none_gen,
+                pixels: None,
+            },
+            tx,
+        ));
+    });
+    assert!(rt.state.preview_thumbnail_job.is_none());
+    assert_eq!(
+        rt.state.preview.as_ref().expect("preview").revision,
+        rev_before
+    );
+    assert!(matches!(
+        &rt.state.preview.as_ref().expect("preview").content,
+        PreviewContent::Metadata(meta) if meta.thumbnail.is_none()
+    ));
+
+    // 5. Ineligible (skip-listed) metadata files never spawn a thumbnail job.
+    send_key(&mut rt, Key::Down, Mods::default()); // select installer.dmg
+    let dmg_outcome = PreviewOutcome {
+        path: dmg_path,
+        kind_label: "macOS Disk Image".to_owned(),
+        file_size: Some(4_800_000),
+        payload: PreviewPayload::Metadata(MetadataPreview {
+            kind_label: "macOS Disk Image".to_owned(),
+            size_label: "4.8 MB (4800000 bytes)".to_owned(),
+            dir_size: DirSizeDisplay::None,
+            modified_label: "2d ago".to_owned(),
+            permissions_label: "rw-r--r-- (0644)".to_owned(),
+            item_count_label: None,
+            display_path: "~/Documents/installer.dmg".to_owned(),
+            note: None,
+            thumbnail_eligible: false,
+            thumbnail: None,
+        }),
+    };
+    rt.update(|s, tx| {
+        assert!(s.apply_preview_outcome(dmg_outcome, tx));
+    });
+    assert!(
+        rt.state.preview_thumbnail_job.is_none(),
+        "skip-listed files must not start a thumbnail job"
+    );
+}
+
+#[test]
+fn ql_thumbnail_cancellation_across_cursor_pane_nav_refresh_close_and_standby() {
+    use crate::macos_ql_thumb::ThumbnailPixels;
+    use crate::preview::{DirSizeDisplay, MetadataPreview};
+
+    let base = PathBuf::from("/Users/demo/Documents");
+    let docx_path = base.join("report.docx");
+    let other_path = base.join("notes.txt");
+    let sub_dir = base.join("Archive");
+
+    let build_state = || {
+        let mut state = fixture_state();
+        state.left = PaneState::with_entries(
+            base.clone(),
+            vec![
+                DirEntry::from_parts(
+                    "report.docx".to_owned(),
+                    docx_path.clone(),
+                    EntryKind::File,
+                    Some(12_000),
+                    "1m ago".to_owned(),
+                ),
+                DirEntry::from_parts(
+                    "notes.txt".to_owned(),
+                    other_path.clone(),
+                    EntryKind::File,
+                    Some(128),
+                    "1m ago".to_owned(),
+                ),
+                DirEntry::from_parts(
+                    "Archive".to_owned(),
+                    sub_dir.clone(),
+                    EntryKind::Directory,
+                    None,
+                    "2m ago".to_owned(),
+                ),
+            ],
+            0,
+        );
+        state
+    };
+
+    let start_eligible_preview = |rt: &mut Runtime<AppState>| {
+        rt.state.left.select_index(0);
+        if rt.state.preview.is_none() {
+            send_key(rt, Key::Text(" ".to_owned()), Mods::default());
+        } else {
+            rt.update(|s, tx| s.refresh_preview_for_active(tx));
+        }
+        let outcome = PreviewOutcome {
+            path: docx_path.clone(),
+            kind_label: "Word document".to_owned(),
+            file_size: Some(12_000),
+            payload: PreviewPayload::Metadata(MetadataPreview {
+                kind_label: "Word document".to_owned(),
+                size_label: "12.0 KB (12000 bytes)".to_owned(),
+                dir_size: DirSizeDisplay::None,
+                modified_label: "1m ago".to_owned(),
+                permissions_label: "rw-r--r-- (0644)".to_owned(),
+                item_count_label: None,
+                display_path: "~/Documents/report.docx".to_owned(),
+                note: None,
+                thumbnail_eligible: true,
+                thumbnail: None,
+            }),
+        };
+        rt.update(|s, tx| {
+            assert!(s.apply_preview_outcome(outcome, tx));
+        });
+        let job = rt
+            .state
+            .preview_thumbnail_job
+            .as_ref()
+            .expect("thumbnail job active");
+        (job.generation, job.cancel.clone())
+    };
+
+    let mut rt = runtime_with_keys(build_state());
+
+    // 1. Moving cursor cancels active thumbnail job and rejects late results.
+    let (gen1, cancel1) = start_eligible_preview(&mut rt);
+    send_key(&mut rt, Key::Down, Mods::default());
+    assert!(cancel1.is_cancelled());
+    assert!(rt.state.preview_thumbnail_job.is_none());
+    rt.update(|s, tx| {
+        assert!(!s.apply_thumbnail_outcome(
+            ThumbnailOutcome {
+                path: docx_path.clone(),
+                generation: gen1,
+                pixels: Some(ThumbnailPixels {
+                    width: 2,
+                    height: 2,
+                    rgba: vec![255u8; 16],
+                }),
+            },
+            tx,
+        ));
+    });
+
+    // 2. Refresh cancels active thumbnail job.
+    let (_gen2, cancel2) = start_eligible_preview(&mut rt);
+    rt.update(|s, tx| s.refresh_preview_for_active(tx));
+    assert!(cancel2.is_cancelled());
+    assert!(rt.state.preview_thumbnail_job.is_none());
+
+    // 3. Navigating directory cancels active thumbnail job.
+    let (_gen3, cancel3) = start_eligible_preview(&mut rt);
+    rt.state
+        .navigate_pane(PaneSide::Left, sub_dir.clone(), None);
+    assert!(cancel3.is_cancelled());
+    assert!(rt.state.preview_thumbnail_job.is_none());
+
+    // 4. Switching panes (`Tab`) cancels active thumbnail job and closes preview.
+    let mut rt = runtime_with_keys(build_state());
+    let (_gen4, cancel4) = start_eligible_preview(&mut rt);
+    send_key(&mut rt, Key::Tab, Mods::default());
+    assert!(cancel4.is_cancelled());
+    assert!(rt.state.preview_thumbnail_job.is_none());
+    assert!(rt.state.preview.is_none());
+
+    // 5. Closing Quick Look (`Escape`) cancels active thumbnail job and leaves zero idle redraws.
+    let mut rt = runtime_with_keys(build_state());
+    let (_gen5, cancel5) = start_eligible_preview(&mut rt);
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(cancel5.is_cancelled());
+    assert!(rt.state.preview_thumbnail_job.is_none());
+    assert!(rt.state.preview.is_none());
+    let mut idle_changed = true;
+    rt.update(|s, tx| {
+        idle_changed = s.poll(0.0, tx);
+    });
+    assert!(!idle_changed);
+
+    // 6. Entering `⌘W` standby (`handle_window_close`) cancels active job and drops preview/thumbnail.
+    let mut rt = runtime_with_keys(build_state());
+    let (_gen6, cancel6) = start_eligible_preview(&mut rt);
+    rt.state.handle_window_close();
+    assert!(rt.state.window_closed);
+    assert!(cancel6.is_cancelled());
+    assert!(rt.state.preview_thumbnail_job.is_none());
+    assert!(rt.state.preview.is_none());
+    let mut standby_changed = true;
+    rt.update(|s, tx| {
+        standby_changed = s.poll(0.0, tx);
+    });
+    assert!(!standby_changed);
 }

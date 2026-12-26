@@ -132,6 +132,8 @@ fn sample_metadata(kind_label: &str, note: Option<&str>) -> MetadataPreview {
         item_count_label: None,
         display_path: "~/Projects/zeropane/sample".to_owned(),
         note: note.map(ToOwned::to_owned),
+        thumbnail_eligible: false,
+        thumbnail: None,
     }
 }
 
@@ -3361,6 +3363,8 @@ fn status_bar_and_quick_look_render_dir_size_totals_delayed_cancel_and_metadata_
         item_count_label: Some("12 items".to_owned()),
         display_path: "~/Projects/zeropane/src".to_owned(),
         note: None,
+        thumbnail_eligible: false,
+        thumbnail: None,
     };
     rt.update(|s, _| {
         s.preview = Some(PreviewState::ready(
@@ -3385,6 +3389,8 @@ fn status_bar_and_quick_look_render_dir_size_totals_delayed_cancel_and_metadata_
         item_count_label: Some("8 items".to_owned()),
         display_path: "~/Projects".to_owned(),
         note: None,
+        thumbnail_eligible: false,
+        thumbnail: None,
     };
     rt.update(|s, _| {
         s.preview = Some(PreviewState::ready(
@@ -3396,6 +3402,100 @@ fn status_bar_and_quick_look_render_dir_size_totals_delayed_cancel_and_metadata_
     });
     rt.frame(0.0);
     assert!(rt.find("quick-look-metadata-size").is_none());
+}
+
+#[test]
+fn quick_look_thumbnail_hybrid_layout_and_teardown() {
+    use crate::preview::{ImageStatus, ThumbnailPreview};
+
+    let mut rt = runtime(sample_state());
+    let entry = DirEntry::from_parts(
+        "Q4-Roadmap.docx".to_owned(),
+        PathBuf::from("/Users/demo/Documents/Q4-Roadmap.docx"),
+        EntryKind::File,
+        Some(428_400),
+        "12m ago".to_owned(),
+    );
+
+    // 1. Metadata-only state renders centered metadata card without thumbnail stage.
+    let mut meta_only = sample_metadata(
+        "Word document",
+        Some(
+            "Preview for this file type is not yet supported — press Return to open with the default macOS app.",
+        ),
+    );
+    meta_only.thumbnail_eligible = true;
+    rt.update(|s, _| {
+        s.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &entry,
+            "Word document",
+            PreviewContent::Metadata(meta_only.clone()),
+        ));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("quick-look-metadata-body").is_some());
+    assert!(rt.find("quick-look-metadata-card").is_some());
+    assert!(rt.find("quick-look-thumbnail-body").is_none());
+    assert!(rt.find("quick-look-thumbnail-canvas").is_none());
+
+    // 2. Pending thumbnail upload keeps metadata card cleanly (no flash/placeholder).
+    let pending_img = sample_image(320, 420);
+    let mut meta_pending = meta_only.clone();
+    meta_pending.thumbnail = Some(ThumbnailPreview {
+        image: pending_img.clone(),
+        status: ImageStatus::Pending,
+    });
+    rt.update(|s, _| {
+        s.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &entry,
+            "Word document",
+            PreviewContent::Metadata(meta_pending),
+        ));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("quick-look-metadata-card").is_some());
+    assert!(rt.find("quick-look-thumbnail-body").is_none());
+
+    // 3. Ready thumbnail upgrades smoothly to hybrid thumbnail stage + compact metadata strip.
+    let mut meta_ready = meta_only;
+    meta_ready.thumbnail = Some(ThumbnailPreview {
+        image: pending_img,
+        status: ImageStatus::Ready([320, 420]),
+    });
+    rt.update(|s, _| {
+        s.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &entry,
+            "Word document",
+            PreviewContent::Metadata(meta_ready),
+        ));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("quick-look-metadata-card").is_none());
+    assert!(rt.find("quick-look-thumbnail-body").is_some());
+    assert!(rt.find("quick-look-thumbnail-stage").is_some());
+    assert!(rt.find("quick-look-thumbnail-canvas").is_some());
+    assert!(rt.find("quick-look-thumbnail-meta").is_some());
+    assert!(rt.find("quick-look-metadata-size").is_some());
+    assert!(rt.find("quick-look-thumbnail-hint").is_some());
+
+    let [_, stage_y, stage_w, stage_h] = rect_of(&rt, "quick-look-thumbnail-stage");
+    let [_, meta_y, meta_w, meta_h] = rect_of(&rt, "quick-look-thumbnail-meta");
+    assert!(stage_w > 100.0 && stage_h >= 160.0);
+    assert!(meta_w > 100.0 && meta_h > 60.0);
+    assert!(
+        stage_y + stage_h <= meta_y + 1.0,
+        "thumbnail stage must sit above the compact metadata strip"
+    );
+
+    // 4. Closing Quick Look tears down the hybrid view and restores the opposite pane.
+    rt.update(|s, tx| s.close_preview(tx));
+    rt.frame(0.0);
+    assert!(rt.find("quick-look-thumbnail-body").is_none());
+    assert!(rt.find("quick-look-header").is_none());
+    assert!(rt.find("pane-right").is_some());
 }
 
 #[test]

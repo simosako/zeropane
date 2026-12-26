@@ -15,14 +15,13 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
   - Opposite-pane Quick Look toggle: `Space` (with `⌥Z` line wrap toggle, `←`/`→` PDF paging & media seek, `⇧Space` media play/pause)
   - Cross-pane operations: `F5` (Copy to opposite pane), `F6` (Move to opposite pane), `F8` / `⌘⌫` (Move to macOS Trash), standard macOS clipboard workflow (`⌘C` / `⌘V` / `⌥⌘V`), plus native in-app and external macOS drag-and-drop.
 - **Lightweight First**:
-  - Enforce `#![deny(unsafe_code)]` across the crate (confining required Darwin syscalls such as `clonefile(2)` to small, well-tested FFI boundary modules) and keep dependencies minimal.
+  - Enforce `#![deny(unsafe_code)]` across the crate (confining required macOS FFI such as Darwin `clonefile(2)` / `renamex_np(2)` syscalls and `QLThumbnailGenerator` to small, well-tested FFI boundary modules) and keep dependencies minimal.
   - Use `El::virtual_rows` for directory lists and large previews so large folders and files remain fast and low-memory.
   - Perform filesystem reads, preview loading, and file operations off the UI thread (`rune::Latest<T>`, `rune::task::spawn`).
   - Keep idle CPU/GPU usage near zero (event-driven commits only, `GpuMemoryPolicy`, `rune::prewarm_gpu()`, and window-closed Dock standby via `App::keep_running` + `App::release_gpu_when_closed`).
 - **Quick Look Scope**:
-  - Bounded, off-UI-thread opposite-pane previews covering: **text/code** (with syntax highlighting and toggleable line wrapping), **images & `.icns`**, **rich Markdown** (with `Source`/`Rendered` toggle, GFM tables, bounded local images, and embedded Mermaid), **standalone Mermaid diagrams**, **Diff/Patch** (`Split`/`Unified`), **ANSI-colored logs**, **read-only `.zip` archive listings**, **on-demand PDF page rasterization**, and **native AVFoundation video (poster-first) & audio (paused-by-default) playback**.
-  - All other file types (and directories) display concise **metadata** (size, kind, modified date, permissions/item count).
-  - macOS `QLThumbnailGenerator` integration for arbitrary third-party document thumbnails remains scheduled later in the roadmap.
+  - Bounded, off-UI-thread opposite-pane previews covering: **text/code** (with syntax highlighting and toggleable line wrapping), **images & `.icns`**, **rich Markdown** (with `Source`/`Rendered` toggle, GFM tables, bounded local images, and embedded Mermaid), **standalone Mermaid diagrams**, **Diff/Patch** (`Split`/`Unified`), **ANSI-colored logs**, **read-only `.zip` archive listings**, **on-demand PDF page rasterization**, **native AVFoundation video (poster-first) & audio (paused-by-default) playback**, and **progressive macOS `QLThumbnailGenerator` content thumbnails** for eligible unsupported regular files (Office, iWork, HEIF/AVIF/TIFF/PSD/RAW, fonts, 3D models, third-party Quick Look extensions).
+  - Directories, `.app` bundles, skip-listed binary/system files, and native-preview error fallbacks display concise **metadata** (size, kind, modified date, permissions/item count).
 
 ---
 
@@ -260,6 +259,13 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 - Hardened core filesystem operations (`src/ops.rs`, `src/macos_clone.rs`, `src/archive.rs`, `src/state_store.rs`, `src/fs.rs`, `src/watcher.rs`): added atomic macOS `renamex_np(RENAME_EXCL)` support for non-overwrite moves/renames and archive staging, hardened rollback cleanup and special-file/FIFO guards, preserved fallback copy mtimes, extracted shared `src/zip_index.rs` for ZIP/ZIP64 Central Directory parsing, and reduced allocations in `src/dir_size.rs` and `src/fs.rs`.
 - Hardened app lifecycle and UI (`src/app/`, `src/ui/`, `src/preview/`, `src/scenes.rs`): tore down preview/media/timers cleanly on `⌘W` standby, guarded menu/drag actions during modals and standby, fixed non-Latin `⌘C`/`⌘V` shortcuts and ZIP64 archive summary overflow, switched `Palette` to `&'static Palette`, extracted devtools scenes into `src/scenes.rs`, and eliminated flaky timing waits and leaked preview threads in the test suite.
 
+### Change 35: `ql-thumbnail-preview` *(Completed & Archived)*
+**Goal**: Progressive, cancellable macOS `QLThumbnailGenerator` content-thumbnail previews for unsupported regular files (Office, iWork, HEIF/AVIF/TIFF/PSD/RAW, fonts, 3D models, and third-party Quick Look extensions) while preserving instant metadata rendering, low memory usage, and strict FFI isolation.
+- Added minimal-feature typed `objc2` dependencies (`default-features = false`, zero `objc2-app-kit` / `objc2-ui-kit` crates, zero version duplicates) and isolated all Objective-C / CoreGraphics FFI in `src/macos_ql_thumb.rs` (`Thumbnail`-only representation, `iconMode = false`, max 960 pt @ 2x / 1920 px cap, 3 s bounded timeout, cooperative `cancelRequest:`, and sRGB straight-alpha RGBA8 conversion).
+- Expanded `src/preview/classify.rs` with descriptive `kind_label` mappings and an explicit skip-list for non-thumbnailable binary/system/archive files (`.DS_Store`, `.o`, `.a`, `.dylib`, `.so`, `.wasm`, `.dmg`, `.pkg`, `.sqlite`, `.tar`/`.gz`/`.7z`/`.rar`, etc.), while strictly excluding directories, `..`, `.app` bundles, and native-preview error fallbacks.
+- Wired a generational cancellable `ActivePreviewThumbnailJob` slot into `AppState` and `teardown_preview_resources()` so metadata cards appear instantly, upgrade smoothly to a hybrid framed thumbnail + compact metadata strip when macOS returns a content thumbnail, cancel immediately on cursor move / navigation / refresh / close / `⌘W` standby, and maintain zero idle redraws.
+- Added a deterministic `quick-look-thumbnail` devtools scene (`src/scenes.rs`) plus headless UI, lifecycle, classification, and FFI unit tests.
+
 ---
 
 ## Planned Roadmap (In Priority Order)
@@ -267,5 +273,3 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 1. **Read-Only Virtual `.zip` Browsing & Selective Extraction**
    - Allow entering a `.zip` archive in a pane as a read-only virtual folder (Midnight Commander style) to browse subdirectories, Quick Look individual files inside the archive in the opposite pane, and copy selected files or subfolders directly to the opposite pane (`F5` / drag-and-drop) with conflict handling and cancellation.
    - Build on the existing pure-Rust ZIP/ZIP64 Central Directory parser with bounded on-demand single-entry decompression and strict read-only guards for mutating operations.
-2. **macOS `QLThumbnailGenerator` Integration in Quick Look**
-   - Generate on-demand macOS Quick Look thumbnails for third-party documents and unsupported container formats (e.g., Office, iWork, PSD) while preserving low memory usage and strict FFI isolation.

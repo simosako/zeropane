@@ -32,6 +32,9 @@ pub use operations::PROGRESS_SHOW_DELAY;
 pub use operations::{
     ActiveOp, BatchProgress, ConflictPrompt, LiveOpProgress, OpProgressKind, QueuedTransfer,
 };
+pub use preview::ActivePreviewThumbnailJob;
+#[cfg(test)]
+pub use preview::ThumbnailOutcome;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -155,6 +158,9 @@ pub struct AppState {
     next_dir_size_job_id: u64,
     /// Active Quick Look directory size calculation job (if any).
     pub preview_size_job: Option<ActivePreviewSizeJob>,
+    /// Active Quick Look macOS thumbnail generation job (if any).
+    pub preview_thumbnail_job: Option<ActivePreviewThumbnailJob>,
+    preview_thumbnail_gen: u64,
     /// Currently running background file operation (if any).
     pub active_op: Option<ActiveOp>,
     next_op_id: u64,
@@ -282,6 +288,8 @@ impl AppState {
             pane_size_jobs: [None, None],
             next_dir_size_job_id: 1,
             preview_size_job: None,
+            preview_thumbnail_job: None,
+            preview_thumbnail_gen: 0,
             active_op: None,
             next_op_id: 1,
             pending_conflict: None,
@@ -405,6 +413,10 @@ impl AppState {
         if let Some(page_outcome) = self.pdf_page_loader.take()
             && self.apply_pdf_page_outcome(page_outcome, tx)
         {
+            changed = true;
+        }
+
+        if self.poll_preview_thumbnail(tx) {
             changed = true;
         }
 

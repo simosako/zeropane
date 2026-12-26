@@ -973,6 +973,8 @@ fn formats_media_duration_and_subtitles() {
         item_count_label: None,
         display_path: "~/Movies/demo.mp4".to_owned(),
         note: None,
+        thumbnail_eligible: false,
+        thumbnail: None,
     };
     let video_entry = DirEntry::from_parts(
         "demo.mp4".to_owned(),
@@ -1136,6 +1138,8 @@ fn dir_size_display_formats_calculating_ready_partial_and_subtitle() {
         item_count_label: Some("12 items".to_owned()),
         display_path: "~/src".to_owned(),
         note: None,
+        thumbnail_eligible: false,
+        thumbnail: None,
     };
     let preview = PreviewState::ready(
         PaneSide::Right,
@@ -1144,4 +1148,204 @@ fn dir_size_display_formats_calculating_ready_partial_and_subtitle() {
         PreviewContent::Metadata(meta),
     );
     assert_eq!(preview.subtitle(), "~1.2 GB • Folder");
+}
+
+#[test]
+fn classify_path_recognizes_office_iwork_design_raw_3d_and_thumbnail_skip_list() {
+    for (path, expected_label) in [
+        ("/docs/spec.doc", "Word document"),
+        ("/docs/Spec.DOCX", "Word document"),
+        ("/docs/budget.xls", "Excel spreadsheet"),
+        ("/docs/budget.xlsx", "Excel spreadsheet"),
+        ("/docs/deck.ppt", "PowerPoint presentation"),
+        ("/docs/deck.pptx", "PowerPoint presentation"),
+        ("/docs/letter.pages", "Pages document"),
+        ("/docs/sheet.numbers", "Numbers spreadsheet"),
+        ("/docs/talk.key", "Keynote presentation"),
+        ("/docs/report.odt", "OpenDocument file"),
+        ("/docs/calc.ods", "OpenDocument file"),
+        ("/docs/slides.odp", "OpenDocument file"),
+        ("/docs/notes.rtf", "Rich Text document"),
+        ("/docs/book.epub", "EPUB e-book"),
+        ("/photos/shot.HEIC", "HEIF image"),
+        ("/photos/shot.heif", "HEIF image"),
+        ("/photos/banner.avif", "AVIF image"),
+        ("/photos/scan.tif", "TIFF image"),
+        ("/photos/scan.TIFF", "TIFF image"),
+        ("/design/mockup.psd", "Photoshop document"),
+        ("/design/logo.ai", "Illustrator document"),
+        ("/design/print.eps", "EPS document"),
+        ("/photos/raw.dng", "RAW image"),
+        ("/photos/raw.cr2", "RAW image"),
+        ("/photos/raw.cr3", "RAW image"),
+        ("/photos/raw.nef", "RAW image"),
+        ("/photos/raw.arw", "RAW image"),
+        ("/photos/raw.raf", "RAW image"),
+        ("/photos/raw.orf", "RAW image"),
+        ("/photos/raw.rw2", "RAW image"),
+        ("/models/chair.usdz", "USDZ 3D model"),
+        ("/models/mesh.obj", "3D model"),
+        ("/fonts/Inter.otf", "Font file"),
+    ] {
+        assert_eq!(
+            classify_path(Path::new(path), EntryKind::File),
+            PreviewKind::Metadata {
+                kind_label: expected_label,
+            },
+            "unexpected classification for {path}"
+        );
+        assert!(
+            !is_thumbnail_skipped(Path::new(path)),
+            "{path} should be eligible for Quick Look thumbnails"
+        );
+    }
+
+    for skipped in [
+        "/work/.DS_Store",
+        "/work/.ds_store",
+        "/build/app.o",
+        "/build/libfoo.a",
+        "/build/libfoo.dylib",
+        "/build/libfoo.so",
+        "/build/mod.wasm",
+        "/build/tool.exe",
+        "/build/tool.dll",
+        "/build/blob.bin",
+        "/build/Main.class",
+        "/build/app.jar",
+        "/downloads/zeropane.dmg",
+        "/downloads/installer.PKG",
+        "/data/cache.sqlite",
+        "/data/cache.sqlite3",
+        "/data/cache.db",
+        "/archives/src.tar",
+        "/archives/src.tar.gz",
+        "/archives/src.tgz",
+        "/archives/src.bz2",
+        "/archives/src.xz",
+        "/archives/src.zst",
+        "/archives/src.7z",
+        "/archives/src.rar",
+    ] {
+        assert!(
+            is_thumbnail_skipped(Path::new(skipped)),
+            "{skipped} should be in the thumbnail skip-list"
+        );
+    }
+}
+
+#[test]
+fn load_preview_sets_thumbnail_eligibility_and_preserves_exclusions_and_fallbacks() {
+    let dir = TestDir::new("preview-thumb-eligibility");
+    let now = SystemTime::now();
+
+    // 1. Eligible unsupported regular files -> thumbnail_eligible = true, thumbnail = None
+    let docx = dir.join("spec.docx");
+    fs::write(&docx, b"PK\x03\x04fake-docx").expect("write docx");
+    match load_preview(&docx, EntryKind::File, None, now).payload {
+        PreviewPayload::Metadata(meta) => {
+            assert_eq!(meta.kind_label, "Word document");
+            assert!(meta.thumbnail_eligible);
+            assert!(meta.thumbnail.is_none());
+        }
+        other => panic!("expected Metadata for .docx, got {other:?}"),
+    }
+
+    // 2. Unknown extension containing binary bytes -> binary fallback with thumbnail_eligible = true
+    let custom_bin = dir.join("drawing.sketch");
+    fs::write(&custom_bin, b"\x00\x01\x02\x03sketch-binary").expect("write unknown binary");
+    match load_preview(&custom_bin, EntryKind::File, None, now).payload {
+        PreviewPayload::Metadata(meta) => {
+            assert_eq!(meta.kind_label, "Binary file");
+            assert!(meta.thumbnail_eligible);
+            assert!(meta.thumbnail.is_none());
+        }
+        other => panic!("expected Metadata fallback for unknown binary, got {other:?}"),
+    }
+
+    // 3. Skip-listed regular files -> thumbnail_eligible = false
+    for name in [".DS_Store", "installer.dmg", "lib.o", "archive.tar.gz"] {
+        let p = dir.join(name);
+        fs::write(&p, b"\x00\x01skip").expect("write skipped file");
+        match load_preview(&p, EntryKind::File, None, now).payload {
+            PreviewPayload::Metadata(meta) => {
+                assert!(
+                    !meta.thumbnail_eligible,
+                    "{name} must not be thumbnail_eligible"
+                );
+            }
+            other => panic!("expected Metadata for {name}, got {other:?}"),
+        }
+    }
+
+    // 4. Directories, `..` parent, and `.app` bundles -> thumbnail_eligible = false
+    let app = dir.join("Tool.app");
+    fs::create_dir(&app).expect("create app dir");
+    for (path, kind) in [
+        (dir.path(), EntryKind::Directory),
+        (dir.path(), EntryKind::Parent),
+        (app.as_path(), EntryKind::AppBundle),
+    ] {
+        match load_preview(path, kind, None, now).payload {
+            PreviewPayload::Metadata(meta) => {
+                assert!(
+                    !meta.thumbnail_eligible,
+                    "{kind:?} must never be thumbnail_eligible"
+                );
+            }
+            other => panic!("expected Metadata for {kind:?}, got {other:?}"),
+        }
+    }
+
+    // 5. Native-preview error fallbacks -> thumbnail_eligible = false and failure notice retained
+    let corrupt_zip = dir.join("broken.zip");
+    fs::write(&corrupt_zip, b"not a zip file").expect("write broken zip");
+    match load_preview(&corrupt_zip, EntryKind::File, None, now).payload {
+        PreviewPayload::Metadata(meta) => {
+            assert!(!meta.thumbnail_eligible);
+            assert!(
+                meta.note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Unable to inspect ZIP"))
+            );
+        }
+        other => panic!("expected Metadata fallback for broken zip, got {other:?}"),
+    }
+
+    let corrupt_pdf = dir.join("broken.pdf");
+    fs::write(&corrupt_pdf, b"not a pdf").expect("write broken pdf");
+    match load_preview(&corrupt_pdf, EntryKind::File, None, now).payload {
+        PreviewPayload::Metadata(meta) => {
+            assert!(!meta.thumbnail_eligible);
+            assert!(meta.note.is_some());
+        }
+        other => panic!("expected Metadata fallback for broken pdf, got {other:?}"),
+    }
+
+    let corrupt_wav = dir.join("broken.wav");
+    fs::write(&corrupt_wav, b"not a wav").expect("write broken wav");
+    match load_preview(&corrupt_wav, EntryKind::File, None, now).payload {
+        PreviewPayload::Metadata(meta) => {
+            assert!(!meta.thumbnail_eligible);
+            assert!(
+                meta.note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Unable to preview media"))
+            );
+        }
+        other => panic!("expected Metadata fallback for broken wav, got {other:?}"),
+    }
+
+    // Binary content inside a known code/markdown extension stays a native fallback (ineligible)
+    let corrupt_rs = dir.join("corrupt.rs");
+    fs::write(&corrupt_rs, b"\x00\x01\x02not-rust").expect("write corrupt rs");
+    match load_preview(&corrupt_rs, EntryKind::File, None, now).payload {
+        PreviewPayload::Metadata(meta) => {
+            assert!(
+                !meta.thumbnail_eligible,
+                "binary fallback for native code file must not trigger QL thumbnail"
+            );
+        }
+        other => panic!("expected Metadata fallback for corrupt .rs, got {other:?}"),
+    }
 }

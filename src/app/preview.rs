@@ -1,21 +1,39 @@
 //! Opposite-pane Quick Look preview lifecycle, media/PDF controls, and image cache polling.
 
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
 
 use rune::{ImageCache, ImageLimits, Player, PlayerState, Tx};
 use rune_kit_core::diff::DiffMode;
 
 use crate::fs::EntryKind;
+use crate::macos_ql_thumb::{self, ThumbnailCancelHandle, ThumbnailPixels};
 use crate::pane::PaneSide;
 use crate::preview::{
     self, AnsiLogPreviewMeta, DiffPreviewMeta, DirSizeDisplay, IMAGE_PREVIEW_MAX_PT, ImagePreview,
     ImageStatus, MarkdownPreview, MarkdownViewMode, MediaKind, MediaPreview, MermaidPreview,
     MermaidViewMode, PdfDocumentPreview, PdfPageOutcome, PdfPageStatus, PreviewContent,
-    PreviewOutcome, PreviewPayload, PreviewState,
+    PreviewOutcome, PreviewPayload, PreviewState, ThumbnailPreview,
 };
 
 use super::{AppState, IMAGE_DECODE_SCALE, MEDIA_PROGRESS_POLL_INTERVAL};
+
+/// Off-thread macOS Quick Look thumbnail completion payload delivered to the UI thread.
+#[derive(Clone, Debug)]
+pub struct ThumbnailOutcome {
+    pub path: PathBuf,
+    pub generation: u64,
+    pub pixels: Option<ThumbnailPixels>,
+}
+
+/// Active cancellable background Quick Look thumbnail generation job owned by `AppState`.
+pub struct ActivePreviewThumbnailJob {
+    pub generation: u64,
+    pub path: PathBuf,
+    pub cancel: ThumbnailCancelHandle,
+    rx: Option<mpsc::Receiver<ThumbnailOutcome>>,
+}
 
 impl AppState {
     /// Returns the active Quick Look preview if it currently shadows `side`.
@@ -28,8 +46,126 @@ impl AppState {
         self.preview_loader.cancel();
         self.pdf_page_loader.cancel();
         let _ = self.cancel_preview_size_job();
+        let _ = self.cancel_preview_thumbnail_job();
         self.stop_active_media();
         self.clear_aux_preview_states();
+    }
+
+    /// Cooperatively cancels any running Quick Look thumbnail generation job (`cancelRequest:`).
+    pub fn cancel_preview_thumbnail_job(&mut self) -> bool {
+        self.preview_thumbnail_gen = self.preview_thumbnail_gen.wrapping_add(1).max(1);
+        if let Some(job) = self.preview_thumbnail_job.take() {
+            job.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn start_preview_thumbnail(&mut self, path: PathBuf) {
+        let _ = self.cancel_preview_thumbnail_job();
+        let generation = self.preview_thumbnail_gen;
+        let cancel = ThumbnailCancelHandle::new();
+
+        let rx = if let Some(waker) = self.waker.clone() {
+            let (tx, rx) = mpsc::sync_channel::<ThumbnailOutcome>(1);
+            let worker_path = path.clone();
+            let worker_cancel = cancel.clone();
+            let _ = rune::task::spawn("zeropane-ql-thumbnail", move || {
+                let pixels = macos_ql_thumb::generate_thumbnail(
+                    &worker_path,
+                    macos_ql_thumb::THUMBNAIL_MAX_PT,
+                    macos_ql_thumb::THUMBNAIL_SCALE,
+                    macos_ql_thumb::THUMBNAIL_TIMEOUT,
+                    &worker_cancel,
+                );
+                if !worker_cancel.is_cancelled() {
+                    let _ = tx.send(ThumbnailOutcome {
+                        path: worker_path,
+                        generation,
+                        pixels,
+                    });
+                    waker();
+                }
+            });
+            Some(rx)
+        } else {
+            None
+        };
+
+        self.preview_thumbnail_job = Some(ActivePreviewThumbnailJob {
+            generation,
+            path,
+            cancel,
+            rx,
+        });
+    }
+
+    pub(super) fn poll_preview_thumbnail(&mut self, tx: &mut Tx) -> bool {
+        let outcome = match self
+            .preview_thumbnail_job
+            .as_ref()
+            .and_then(|job| job.rx.as_ref())
+        {
+            Some(rx) => match rx.try_recv() {
+                Ok(outcome) => outcome,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.preview_thumbnail_job = None;
+                    return false;
+                }
+            },
+            None => return false,
+        };
+        self.apply_thumbnail_outcome(outcome, tx)
+    }
+
+    /// Applies an off-thread macOS Quick Look thumbnail result if generation and path still match.
+    pub fn apply_thumbnail_outcome(&mut self, outcome: ThumbnailOutcome, tx: &mut Tx) -> bool {
+        let matches_job = self.preview_thumbnail_job.as_ref().is_some_and(|job| {
+            job.generation == outcome.generation
+                && job.path == outcome.path
+                && !job.cancel.is_cancelled()
+        });
+        if !matches_job {
+            return false;
+        }
+        self.preview_thumbnail_job = None;
+
+        let matches_preview = self.preview.as_ref().is_some_and(|preview| {
+            preview.source_path == outcome.path
+                && matches!(preview.content, PreviewContent::Metadata(_))
+        });
+        if !matches_preview {
+            return false;
+        }
+
+        let Some(pixels) = outcome.pixels else {
+            return false;
+        };
+
+        let dims = [pixels.width, pixels.height];
+        let image = self
+            .ensure_image_cache()
+            .rgba(pixels.width, pixels.height, pixels.rgba);
+        let status = if image.error().is_some() {
+            return false;
+        } else if image.is_ready() {
+            ImageStatus::Ready(dims)
+        } else {
+            ImageStatus::Pending
+        };
+
+        let rev = self.next_preview_rev();
+        if let Some(preview) = self.preview.as_mut()
+            && let PreviewContent::Metadata(meta) = &mut preview.content
+        {
+            meta.thumbnail = Some(ThumbnailPreview { image, status });
+            preview.revision = rev;
+            tx.instant();
+            return true;
+        }
+        false
     }
 
     fn ensure_image_cache(&mut self) -> &mut ImageCache {
@@ -558,11 +694,13 @@ impl AppState {
             None
         };
         let mut start_dir_size_calc = false;
+        let mut start_thumbnail_job = false;
         let mut resolved_file_size = outcome.file_size;
 
         self.stop_active_media();
         self.clear_aux_preview_states();
         let _ = self.cancel_preview_size_job();
+        let _ = self.cancel_preview_thumbnail_job();
         let content =
             match outcome.payload {
                 PreviewPayload::Text(text) => PreviewContent::Text(text),
@@ -658,6 +796,8 @@ impl AppState {
                             };
                             start_dir_size_calc = true;
                         }
+                    } else if entry_kind == EntryKind::File && meta.thumbnail_eligible {
+                        start_thumbnail_job = true;
                     }
                     PreviewContent::Metadata(meta)
                 }
@@ -700,6 +840,8 @@ impl AppState {
             let active_side = self.active;
             let active_load_gen = self.pane(active_side).load_gen;
             self.start_preview_dir_size(active_side, active_load_gen, outcome_path, tx);
+        } else if start_thumbnail_job {
+            self.start_preview_thumbnail(outcome_path);
         }
         true
     }
@@ -791,6 +933,26 @@ impl AppState {
                     .count();
                 if still_pending < md.pending_images {
                     md.pending_images = still_pending;
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                false
+            }
+            PreviewContent::Metadata(meta) => {
+                let Some(thumb) = meta.thumbnail.as_mut() else {
+                    return false;
+                };
+                if thumb.status != ImageStatus::Pending {
+                    return false;
+                }
+                if thumb.image.error().is_some() {
+                    meta.thumbnail = None;
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                if thumb.image.is_ready() {
+                    let dims = thumb.image.size().unwrap_or([0, 0]);
+                    thumb.status = ImageStatus::Ready(dims);
                     preview.revision = preview.revision.wrapping_add(1);
                     return true;
                 }

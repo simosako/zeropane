@@ -21,7 +21,7 @@ use crate::pane::{PaneSide, PaneState};
 use crate::preview::{
     self, AnsiLogPreviewMeta, ArchiveEntry, ArchivePreview, DiffPreviewMeta, ImagePreview,
     ImageStatus, MarkdownPreview, MediaKind, MediaPreview, MermaidPreview, MetadataPreview,
-    PdfDocumentPreview, PreviewContent, PreviewState,
+    PdfDocumentPreview, PreviewContent, PreviewState, ThumbnailPreview,
 };
 use crate::terminal::{KnownTerminal, TerminalOption, TerminalPreference};
 
@@ -44,6 +44,7 @@ pub const SCENES: &[(&str, SceneFn)] = &[
     ("preview-audio", scene_preview_audio),
     ("preview-archive", scene_preview_archive),
     ("preview-metadata", scene_preview_metadata),
+    ("quick-look-thumbnail", scene_quick_look_thumbnail),
     ("conflict-banner", scene_conflict_banner),
     ("conflict-same-dir", scene_conflict_same_dir),
     ("path-jump", scene_path_jump),
@@ -285,6 +286,8 @@ fn demo_file_meta(
         item_count_label: None,
         display_path: display_path.to_owned(),
         note: None,
+        thumbnail_eligible: false,
+        thumbnail: None,
     }
 }
 
@@ -733,6 +736,8 @@ fn scene_preview_metadata(state: &mut AppState) {
                 "Preview for this file type is not yet supported — press Return to open with the default macOS app."
                     .to_owned(),
             ),
+            thumbnail_eligible: false,
+            thumbnail: None,
         };
         state.preview = Some(PreviewState::ready(
             PaneSide::Left,
@@ -741,6 +746,68 @@ fn scene_preview_metadata(state: &mut AppState) {
             PreviewContent::Metadata(meta),
         ));
     }
+}
+
+fn scene_quick_look_thumbnail(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let entry = DirEntry::from_parts(
+        "Q4-Roadmap.docx".to_owned(),
+        PathBuf::from("/Users/demo/Documents/Q4-Roadmap.docx"),
+        EntryKind::File,
+        Some(428_400),
+        "12m ago".to_owned(),
+    );
+
+    // Deterministic portrait document mockup uploaded via ImageCache::rgba.
+    let (width, height) = (340u32, 440u32);
+    let image = make_scene_image(width, height, |x, y| {
+        if (0..56).contains(&y) {
+            [36, 86, 168]
+        } else if (80..96).contains(&y) && (32..240).contains(&x) {
+            [42, 54, 74]
+        } else if (114..118).contains(&y) && (32..308).contains(&x) {
+            [208, 216, 228]
+        } else if (136..244).contains(&y) && (32..308).contains(&x) {
+            // Subtle chart/card block inside the document page
+            if (154..228).contains(&y) && (56..96).contains(&x) {
+                [68, 132, 224]
+            } else if (174..228).contains(&y) && (116..156).contains(&x) {
+                [84, 178, 152]
+            } else if (146..228).contains(&y) && (176..216).contains(&x) {
+                [236, 156, 74]
+            } else if (164..228).contains(&y) && (236..276).contains(&x) {
+                [148, 118, 228]
+            } else {
+                [238, 242, 248]
+            }
+        } else if (264..392).contains(&y)
+            && (y - 264) % 20 < 8
+            && (32..if (y / 20) % 3 == 0 { 236 } else { 300 }).contains(&x)
+        {
+            [82, 92, 108]
+        } else {
+            [252, 252, 254]
+        }
+    });
+
+    let mut meta = demo_file_meta(
+        "Word document",
+        "428.4 KB (428400 bytes)",
+        "12m ago",
+        "~/Documents/Q4-Roadmap.docx",
+    );
+    meta.thumbnail_eligible = true;
+    meta.thumbnail = Some(ThumbnailPreview {
+        image,
+        status: ImageStatus::Ready([width, height]),
+    });
+
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &entry,
+        "Word document",
+        PreviewContent::Metadata(meta),
+    ));
 }
 
 fn scene_conflict_banner(state: &mut AppState) {
@@ -1091,6 +1158,8 @@ fn scene_dir_size(state: &mut AppState) {
             item_count_label: Some("24 items".to_owned()),
             display_path: "~/Projects/zeropane/src".to_owned(),
             note: None,
+            thumbnail_eligible: false,
+            thumbnail: None,
         };
         state.preview = Some(PreviewState::ready(
             PaneSide::Right,
