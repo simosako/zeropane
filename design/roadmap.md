@@ -259,7 +259,13 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 - Hardened core filesystem operations (`src/ops.rs`, `src/macos_clone.rs`, `src/archive.rs`, `src/state_store.rs`, `src/fs.rs`, `src/watcher.rs`): added atomic macOS `renamex_np(RENAME_EXCL)` support for non-overwrite moves/renames and archive staging, hardened rollback cleanup and special-file/FIFO guards, preserved fallback copy mtimes, extracted shared `src/zip_index.rs` for ZIP/ZIP64 Central Directory parsing, and reduced allocations in `src/dir_size.rs` and `src/fs.rs`.
 - Hardened app lifecycle and UI (`src/app/`, `src/ui/`, `src/preview/`, `src/scenes.rs`): tore down preview/media/timers cleanly on `⌘W` standby, guarded menu/drag actions during modals and standby, fixed non-Latin `⌘C`/`⌘V` shortcuts and ZIP64 archive summary overflow, switched `Palette` to `&'static Palette`, extracted devtools scenes into `src/scenes.rs`, and eliminated flaky timing waits and leaked preview threads in the test suite.
 
-### Change 35: `ql-thumbnail-preview` *(Completed & Archived)*
+---
+
+## Completed Changes (v0.4.2)
+
+*(Note: `v0.4.2` also includes a Quick Look line-wrap fix preserving vertical scroll position when enabling line wrap, `#5`.)*
+
+### Change 35: `ql-thumbnail-preview` *(v0.4.2 — Completed & Archived)*
 **Goal**: Progressive, cancellable macOS `QLThumbnailGenerator` content-thumbnail previews for unsupported regular files (Office, iWork, HEIF/AVIF/TIFF/PSD/RAW, fonts, 3D models, and third-party Quick Look extensions) while preserving instant metadata rendering, low memory usage, and strict FFI isolation.
 - Added minimal-feature typed `objc2` dependencies (`default-features = false`, zero `objc2-app-kit` / `objc2-ui-kit` crates, zero version duplicates) and isolated all Objective-C / CoreGraphics FFI in `src/macos_ql_thumb.rs` (`Thumbnail`-only representation, `iconMode = false`, max 960 pt @ 2x / 1920 px cap, 3 s bounded timeout, cooperative `cancelRequest:`, and sRGB straight-alpha RGBA8 conversion).
 - Expanded `src/preview/classify.rs` with descriptive `kind_label` mappings and an explicit skip-list for non-thumbnailable binary/system/archive files (`.DS_Store`, `.o`, `.a`, `.dylib`, `.so`, `.wasm`, `.dmg`, `.pkg`, `.sqlite`, `.tar`/`.gz`/`.7z`/`.rar`, etc.), while strictly excluding directories, `..`, `.app` bundles, and native-preview error fallbacks.
