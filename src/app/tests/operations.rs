@@ -1,8 +1,11 @@
+use std::time::{Duration, Instant};
+
 use rune::{Key, KeyEvent, Mods, StandardUndoItem, StandardUndoState};
 
 use crate::fs::EntryKind;
 use crate::ops::{
-    self, ConflictInfo, ConflictResolution, MoveRecord, OpOutcome, TransferKind, UndoEntry,
+    self, ConflictInfo, ConflictResolution, MoveRecord, OpOutcome, TransferControl, TransferItem,
+    TransferKind, TransferProgress, UndoEntry,
 };
 use crate::pane::PaneSide;
 
@@ -469,10 +472,25 @@ fn batch_conflict_resolution_supports_skip_apply_to_all_cancel_and_same_dir_guar
     rt.update(|s, tx| {
         let mut progress = BatchProgress::batch(TransferKind::Copy, 2, None);
         progress.apply_all = Some(BatchConflictAction::Overwrite);
-        s.active_op = Some(ActiveOp {
-            remaining: VecDeque::new(),
-            progress: Some(progress),
-        });
+        s.active_op = Some(ActiveOp::for_transfer(
+            1,
+            VecDeque::new(),
+            progress,
+            TransferItem {
+                src: left.join("a.txt"),
+                dst_dir: left.clone(),
+            },
+            TransferControl::new(),
+            LiveOpProgress {
+                kind: TransferKind::Copy,
+                entry_name: "a.txt".to_owned(),
+                current_item: 1,
+                total_items: 2,
+                bytes_done: 0,
+                bytes_total: None,
+                files_done: 0,
+            },
+        ));
         s.finish_op_outcome(
             OpOutcome::Conflict(ConflictInfo {
                 kind: TransferKind::Copy,
@@ -995,5 +1013,236 @@ fn standard_undo_state_tracks_history_titles_and_disables_when_empty_busy_or_mod
             undo: StandardUndoItem::enabled_with_title("Undo Move \"notes.md\""),
             redo: StandardUndoItem::disabled(),
         }
+    );
+}
+
+#[test]
+fn active_op_delayed_reveal_stale_op_id_and_live_progress_updates() {
+    let (_root, left, right) = temp_workspace("op-progress-state");
+    let mut state = real_dir_state(&left, &right);
+
+    let control = TransferControl::new();
+    let batch = BatchProgress::single(TransferKind::Copy);
+    let live = LiveOpProgress {
+        kind: TransferKind::Copy,
+        entry_name: "archive.iso".to_owned(),
+        current_item: 1,
+        total_items: 1,
+        bytes_done: 0,
+        bytes_total: None,
+        files_done: 0,
+    };
+    state.active_op = Some(ActiveOp::for_transfer(
+        7,
+        VecDeque::new(),
+        batch,
+        TransferItem {
+            src: left.join("archive.iso"),
+            dst_dir: right.clone(),
+        },
+        control,
+        live,
+    ));
+
+    // Before 200ms delay: poll_op_progress returns false and progress bar stays hidden.
+    assert!(!state.poll_op_progress());
+    assert!(
+        state
+            .active_op
+            .as_ref()
+            .is_some_and(|op| !op.shows_progress_bar())
+    );
+
+    // Once delay elapses: poll_op_progress reveals once and returns false on repeat polls.
+    state.active_op.as_mut().expect("active op").started_at =
+        Instant::now() - PROGRESS_SHOW_DELAY - Duration::from_millis(10);
+    assert!(state.poll_op_progress());
+    assert!(
+        state
+            .active_op
+            .as_ref()
+            .is_some_and(ActiveOp::shows_progress_bar)
+    );
+    assert!(!state.poll_op_progress());
+
+    // Stale op_id updates are ignored with zero redraw.
+    assert!(!state.apply_op_progress(
+        99,
+        TransferProgress {
+            bytes_done: 123,
+            bytes_total: Some(1_000),
+            files_done: 0,
+            current_entry_name: None,
+        },
+    ));
+
+    // Matching op_id updates live progress deterministically.
+    assert!(state.apply_op_progress(
+        7,
+        TransferProgress {
+            bytes_done: 912_000_000,
+            bytes_total: Some(2_000_000_000),
+            files_done: 0,
+            current_entry_name: Some("archive.iso".to_owned()),
+        },
+    ));
+    let live = state
+        .active_op
+        .as_ref()
+        .and_then(|op| op.live_progress.as_ref())
+        .expect("live progress");
+    assert_eq!(live.item_percent(), Some(46));
+    assert_eq!(
+        live.format_summary(),
+        "Copying \"archive.iso\" — 46% (912.0 MB / 2.0 GB)"
+    );
+
+    // Once cancelling, further progress snapshots are ignored so "Cancelling…" stays intact.
+    assert!(state.cancel_active_op());
+    assert!(!state.apply_op_progress(
+        7,
+        TransferProgress {
+            bytes_done: 1_500_000_000,
+            bytes_total: Some(2_000_000_000),
+            files_done: 0,
+            current_entry_name: None,
+        },
+    ));
+    assert_eq!(state.status_notice.as_deref(), Some("Cancelling…"));
+
+    // After op settles, stale progress updates return false.
+    state.active_op = None;
+    assert!(!state.apply_op_progress(7, TransferProgress::default()));
+}
+
+#[test]
+fn cancel_active_op_and_cancelled_outcome_discard_remaining_refresh_panes_and_preserve_undo() {
+    let (_root, left, right) = temp_workspace("op-cancel-batch");
+    std::fs::write(left.join("b.txt"), b"b").expect("write b");
+    std::fs::write(left.join("c.txt"), b"c").expect("write c");
+    // Simulate a.txt already moved to right pane during item 1 of a 3-item batch.
+    std::fs::write(right.join("a.txt"), b"a").expect("write moved a");
+
+    let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+
+    // Non-cancellable ActiveOp::single() returns false from cancel_active_op.
+    rt.state.active_op = Some(ActiveOp::single());
+    assert!(!rt.state.cancel_active_op());
+    rt.state.active_op = None;
+
+    let control = TransferControl::new();
+    let mut batch = BatchProgress::batch(TransferKind::Move, 3, Some(PaneSide::Left));
+    batch.completed = 1;
+    batch.recorded_moves.push(MoveRecord {
+        src: left.join("a.txt"),
+        dst: right.join("a.txt"),
+    });
+    let mut remaining = VecDeque::new();
+    remaining.push_back(QueuedTransfer {
+        kind: TransferKind::Move,
+        item: TransferItem {
+            src: left.join("c.txt"),
+            dst_dir: right.clone(),
+        },
+    });
+    rt.state.active_op = Some(ActiveOp::for_transfer(
+        11,
+        remaining,
+        batch,
+        TransferItem {
+            src: left.join("b.txt"),
+            dst_dir: right.clone(),
+        },
+        control.clone(),
+        LiveOpProgress {
+            kind: TransferKind::Move,
+            entry_name: "b.txt".to_owned(),
+            current_item: 2,
+            total_items: 3,
+            bytes_done: 0,
+            bytes_total: Some(1),
+            files_done: 0,
+        },
+    ));
+
+    // Cancel twice -> idempotent, sets atomic token and "Cancelling…".
+    assert!(rt.state.cancel_active_op());
+    assert!(control.is_cancelled());
+    assert!(rt.state.cancel_active_op());
+    assert_eq!(rt.state.status_notice.as_deref(), Some("Cancelling…"));
+
+    // Worker finishes cleanup with OpOutcome::Cancelled -> remaining c.txt discarded, undo preserved.
+    rt.update(|s, tx| s.finish_op_outcome(OpOutcome::Cancelled, tx));
+    assert!(rt.state.active_op.is_none());
+    assert!(left.join("c.txt").exists() && !right.join("c.txt").exists());
+    assert_eq!(
+        rt.state.undo_stack.back(),
+        Some(&UndoEntry::Move(vec![MoveRecord {
+            src: left.join("a.txt"),
+            dst: right.join("a.txt"),
+        }]))
+    );
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Operation cancelled (1 item moved before cancelling)")
+    );
+
+    // Race case: user clicks Cancel right as item 1 completes with OpOutcome::Transferred.
+    // Remaining queued item 2 must NOT start.
+    rt.state.undo_stack.clear();
+    let race_control = TransferControl::new();
+    let race_batch = BatchProgress::batch(TransferKind::Move, 2, Some(PaneSide::Left));
+    let mut race_remaining = VecDeque::new();
+    race_remaining.push_back(QueuedTransfer {
+        kind: TransferKind::Move,
+        item: TransferItem {
+            src: left.join("c.txt"),
+            dst_dir: right.clone(),
+        },
+    });
+    rt.state.active_op = Some(ActiveOp::for_transfer(
+        12,
+        race_remaining,
+        race_batch,
+        TransferItem {
+            src: left.join("b.txt"),
+            dst_dir: right.clone(),
+        },
+        race_control,
+        LiveOpProgress {
+            kind: TransferKind::Move,
+            entry_name: "b.txt".to_owned(),
+            current_item: 1,
+            total_items: 2,
+            bytes_done: 1,
+            bytes_total: Some(1),
+            files_done: 1,
+        },
+    ));
+    assert!(rt.state.cancel_active_op());
+    std::fs::rename(left.join("b.txt"), right.join("b.txt")).expect("simulate finished move");
+    rt.update(|s, tx| {
+        s.finish_op_outcome(
+            OpOutcome::Transferred {
+                kind: TransferKind::Move,
+                src: left.join("b.txt"),
+                dst: right.join("b.txt"),
+                overwritten: false,
+            },
+            tx,
+        );
+    });
+    assert!(rt.state.active_op.is_none());
+    assert!(left.join("c.txt").exists() && !right.join("c.txt").exists());
+    assert_eq!(
+        rt.state.undo_stack.back(),
+        Some(&UndoEntry::Move(vec![MoveRecord {
+            src: left.join("b.txt"),
+            dst: right.join("b.txt"),
+        }]))
+    );
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Operation cancelled (1 item moved before cancelling)")
     );
 }

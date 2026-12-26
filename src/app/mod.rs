@@ -25,7 +25,9 @@ pub use drag_drop::{
 #[cfg(test)]
 pub use external::FinderLaunchRequest;
 pub use external::TerminalPickerState;
-pub use operations::{ActiveOp, BatchProgress, ConflictPrompt, QueuedTransfer};
+#[cfg(test)]
+pub use operations::PROGRESS_SHOW_DELAY;
+pub use operations::{ActiveOp, BatchProgress, ConflictPrompt, LiveOpProgress, QueuedTransfer};
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -146,6 +148,7 @@ pub struct AppState {
     pub preview: Option<PreviewState>,
     /// Currently running background file operation (if any).
     pub active_op: Option<ActiveOp>,
+    next_op_id: u64,
     /// Pending destination name conflict awaiting user resolution (if any).
     pub pending_conflict: Option<ConflictPrompt>,
     /// Bounded in-memory undo stack for recent reversible file operations (`MAX_UNDO_HISTORY`).
@@ -268,6 +271,7 @@ impl AppState {
             last_saved_state,
             preview: None,
             active_op: None,
+            next_op_id: 1,
             pending_conflict: None,
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
@@ -351,6 +355,10 @@ impl AppState {
         }
 
         if self.poll_media_playback(tx) {
+            changed = true;
+        }
+
+        if self.poll_op_progress() {
             changed = true;
         }
 

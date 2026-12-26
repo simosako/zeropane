@@ -9,7 +9,7 @@ mod tests;
 
 use rune::{Color, Cx, El, col, el, row, text};
 
-use crate::app::AppState;
+use crate::app::{ActiveOp, AppState, LiveOpProgress};
 use crate::fs::{self, EntryKind};
 use crate::ops::TransferKind;
 use crate::pane::{PaneLoadState, PaneSide};
@@ -33,6 +33,15 @@ pub const DRAG_STATUS_HINTS: &str = "[⌥] Copy   [⌘] Move   [Esc] Cancel";
 
 /// Bottom status bar shortcut hint text while an external macOS file drag hovers over zeropane.
 pub const EXTERNAL_DROP_STATUS_HINTS: &str = "[Esc] Cancel";
+
+/// Compact status-bar progress track width in logical pixels.
+const OP_PROGRESS_TRACK_WIDTH: f32 = 110.0;
+
+/// Compact status-bar progress track height in logical pixels.
+const OP_PROGRESS_TRACK_HEIGHT: f32 = 6.0;
+
+/// Static indicator width in logical pixels when total transfer bytes are indeterminate.
+const OP_PROGRESS_INDETERMINATE_WIDTH: f32 = 36.0;
 
 /// Root view for the zeropane window.
 #[must_use]
@@ -356,6 +365,20 @@ fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
         p.text_secondary
     };
 
+    let trailing = if let Some(op) = state
+        .active_op
+        .as_ref()
+        .filter(|op| op.shows_progress_bar())
+        && let Some(live) = op.live_progress.as_ref()
+    {
+        op_progress_controls(p, op, live, hair)
+    } else {
+        text(status_shortcut_hints(state))
+            .key("status-shortcuts")
+            .font(theme::FONT_META)
+            .color(p.text_muted)
+    };
+
     row()
         .key("status-bar")
         .w_full()
@@ -376,12 +399,85 @@ fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
                 .color(summary_color)
                 .truncate(),
         )
+        .child(trailing)
+}
+
+fn op_progress_controls(p: Palette, op: &ActiveOp, live: &LiveOpProgress, hair: f32) -> El {
+    let track = if let Some(frac) = live.fraction() {
+        let fill_w =
+            (OP_PROGRESS_TRACK_WIDTH * frac.clamp(0.0, 1.0)).clamp(0.0, OP_PROGRESS_TRACK_WIDTH);
+        row()
+            .key("op-progress-track")
+            .w(OP_PROGRESS_TRACK_WIDTH)
+            .h(OP_PROGRESS_TRACK_HEIGHT)
+            .radius(3.0)
+            .fill(p.border_subtle)
+            .clip_x()
+            .child(
+                el().key("op-progress-fill")
+                    .w(fill_w)
+                    .h_full()
+                    .radius(3.0)
+                    .fill(p.active_accent)
+                    .a11y_hidden(),
+            )
+    } else {
+        row()
+            .key("op-progress-track")
+            .w(OP_PROGRESS_TRACK_WIDTH)
+            .h(OP_PROGRESS_TRACK_HEIGHT)
+            .radius(3.0)
+            .fill(p.border_subtle)
+            .center()
+            .clip_x()
+            .child(
+                el().key("op-progress-fill")
+                    .w(OP_PROGRESS_INDETERMINATE_WIDTH)
+                    .h_full()
+                    .radius(3.0)
+                    .fill(p.active_accent)
+                    .a11y_hidden(),
+            )
+    };
+
+    let enabled = !op.cancelling;
+    let mut cancel_btn = el()
+        .key("op-cancel-btn")
+        .role("button")
+        .label("Cancel transfer (Escape)")
+        .focusable(enabled)
+        .h(20.0)
+        .px(8.0)
+        .center()
+        .radius(4.0)
+        .fill(p.preview_badge_bg)
+        .border_sides([hair, hair, hair, hair], p.border)
         .child(
-            text(status_shortcut_hints(state))
-                .key("status-shortcuts")
+            text("Cancel (Esc)")
+                .key("op-cancel-btn-text")
                 .font(theme::FONT_META)
-                .color(p.text_muted),
-        )
+                .color(if enabled {
+                    p.text_primary
+                } else {
+                    p.text_muted
+                })
+                .a11y_hidden(),
+        );
+    if enabled {
+        cancel_btn = cancel_btn
+            .hover(p.preview_badge_hover)
+            .press(p.preview_badge_press)
+            .on_press(|s: &mut AppState, _tx: &mut rune::Tx| {
+                let _ = s.cancel_active_op();
+            });
+    }
+
+    row()
+        .key("op-progress-controls")
+        .center_y()
+        .gap(8.0)
+        .child(track)
+        .child(cancel_btn)
 }
 
 fn format_status_summary(state: &AppState) -> String {
@@ -426,6 +522,16 @@ fn format_status_summary(state: &AppState) -> String {
     }
     if let Some(error) = state.path_jump.as_ref().and_then(|j| j.error.as_deref()) {
         return error.to_owned();
+    }
+    if let Some(op) = &state.active_op {
+        if op.cancelling {
+            return "Cancelling…".to_owned();
+        }
+        if op.shows_progress_bar()
+            && let Some(live) = &op.live_progress
+        {
+            return live.format_summary();
+        }
     }
     if let Some(notice) = &state.status_notice {
         return notice.clone();

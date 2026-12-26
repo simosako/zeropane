@@ -2634,3 +2634,151 @@ fn release_hidden_recommit_after_file_ops_does_not_panic() {
     rt.frame(0.016);
     assert_eq!(rt.state.left.cwd, dir_b.path());
 }
+
+#[test]
+fn status_bar_progress_indicator_handles_delay_determinate_indeterminate_cancel_and_settle() {
+    let mut rt = runtime(sample_state());
+
+    let control = crate::ops::TransferControl::new();
+    let batch = crate::app::BatchProgress::single(TransferKind::Copy);
+    rt.state.status_notice = Some("Copying \"archive.iso\"…".to_owned());
+    rt.state.active_op = Some(crate::app::ActiveOp::for_transfer(
+        1,
+        std::collections::VecDeque::new(),
+        batch,
+        crate::ops::TransferItem {
+            src: PathBuf::from("/Users/demo/Projects/zeropane/archive.iso"),
+            dst_dir: PathBuf::from("/Users/demo/Applications"),
+        },
+        control.clone(),
+        crate::app::LiveOpProgress {
+            kind: TransferKind::Copy,
+            entry_name: "archive.iso".to_owned(),
+            current_item: 1,
+            total_items: 1,
+            bytes_done: 0,
+            bytes_total: Some(2_000_000_000),
+            files_done: 0,
+        },
+    ));
+    rt.frame(0.0);
+
+    // 1. Before 200ms reveal delay: progress track & Cancel button remain hidden, normal hints stay.
+    assert!(rt.find("op-progress-track").is_none());
+    assert!(rt.find("op-cancel-btn").is_none());
+    assert!(rt.find("status-shortcuts").is_some());
+    assert_eq!(format_status_summary(&rt.state), "Copying \"archive.iso\"…");
+
+    // 2. Determinate progress after reveal delay renders proportional fill & Cancel button inline.
+    rt.update(|s, _| {
+        let changed = s.apply_op_progress(
+            1,
+            crate::ops::TransferProgress {
+                bytes_done: 900_000_000,
+                bytes_total: Some(2_000_000_000),
+                files_done: 0,
+                current_entry_name: Some("archive.iso".to_owned()),
+            },
+        );
+        assert!(changed);
+    });
+    rt.frame(0.0);
+
+    assert!(rt.find("op-progress-track").is_some());
+    assert!(rt.find("op-progress-fill").is_some());
+    assert!(rt.find("op-cancel-btn").is_some());
+    assert!(rt.find("status-shortcuts").is_none());
+    assert_eq!(
+        format_status_summary(&rt.state),
+        "Copying \"archive.iso\" — 45% (900.0 MB / 2.0 GB)"
+    );
+
+    let bar_rect = rect_of(&rt, "status-bar");
+    let track_rect = rect_of(&rt, "op-progress-track");
+    let fill_rect = rect_of(&rt, "op-progress-fill");
+    let btn_rect = rect_of(&rt, "op-cancel-btn");
+    assert!((bar_rect[3] - theme::STATUSBAR_HEIGHT).abs() < 0.5);
+    assert!((track_rect[2] - OP_PROGRESS_TRACK_WIDTH).abs() < 0.5);
+    assert!((fill_rect[2] - (OP_PROGRESS_TRACK_WIDTH * 0.45)).abs() < 1.0);
+    assert!(btn_rect[1] >= bar_rect[1] && btn_rect[1] + btn_rect[3] <= bar_rect[1] + bar_rect[3]);
+
+    // 3. Indeterminate progress renders static accent segment and bytes + file count.
+    rt.update(|s, _| {
+        let changed = s.apply_op_progress(
+            1,
+            crate::ops::TransferProgress {
+                bytes_done: 128_000_000,
+                bytes_total: None,
+                files_done: 42,
+                current_entry_name: Some("MyApp.app".to_owned()),
+            },
+        );
+        assert!(changed);
+    });
+    rt.frame(0.0);
+
+    let indet_fill = rect_of(&rt, "op-progress-fill");
+    assert!((indet_fill[2] - OP_PROGRESS_INDETERMINATE_WIDTH).abs() < 0.5);
+    assert_eq!(
+        format_status_summary(&rt.state),
+        "Copying \"archive.iso\" — 128.0 MB (42 files)"
+    );
+
+    // 4. Clicking Cancel transitions to cancelling state idempotently.
+    rt.click("op-cancel-btn");
+    rt.frame(0.0);
+    assert!(control.is_cancelled());
+    assert!(rt.state.active_op.as_ref().is_some_and(|op| op.cancelling));
+    assert_eq!(format_status_summary(&rt.state), "Cancelling…");
+
+    // Second click while disabled/cancelling is a safe no-op.
+    rt.click("op-cancel-btn");
+    rt.frame(0.0);
+    assert_eq!(format_status_summary(&rt.state), "Cancelling…");
+
+    // 5. Escape also cancels a fresh visible transfer.
+    let esc_control = crate::ops::TransferControl::new();
+    let mut esc_batch = crate::app::BatchProgress::single(TransferKind::Move);
+    esc_batch.progress_visible = true;
+    rt.state.active_op = Some(crate::app::ActiveOp::for_transfer(
+        2,
+        std::collections::VecDeque::new(),
+        esc_batch,
+        crate::ops::TransferItem {
+            src: PathBuf::from("/Users/demo/Projects/zeropane/movie.mov"),
+            dst_dir: PathBuf::from("/Users/demo/Applications"),
+        },
+        esc_control.clone(),
+        crate::app::LiveOpProgress {
+            kind: TransferKind::Move,
+            entry_name: "movie.mov".to_owned(),
+            current_item: 1,
+            total_items: 1,
+            bytes_done: 100_000_000,
+            bytes_total: Some(500_000_000),
+            files_done: 0,
+        },
+    ));
+    rt.frame(0.0);
+    press_key(&mut rt, Key::Escape, Mods::default());
+    assert!(esc_control.is_cancelled());
+    assert_eq!(format_status_summary(&rt.state), "Cancelling…");
+
+    // 6. Settling with OpOutcome::Cancelled restores normal shortcuts and produces zero idle redraws.
+    rt.update(|s, tx| s.finish_op_outcome(crate::ops::OpOutcome::Cancelled, tx));
+    rt.frame(0.0);
+    assert!(rt.state.active_op.is_none());
+    assert!(rt.find("op-progress-track").is_none());
+    assert!(rt.find("op-cancel-btn").is_none());
+    assert!(rt.find("status-shortcuts").is_some());
+    assert_eq!(format_status_summary(&rt.state), "Operation cancelled");
+
+    let mut polled_changed = true;
+    rt.update(|s, tx| {
+        polled_changed = s.poll(1.0, tx);
+    });
+    assert!(
+        !polled_changed,
+        "settled window after operation completion must produce zero idle poll redraws"
+    );
+}

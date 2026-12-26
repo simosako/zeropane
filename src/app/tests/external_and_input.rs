@@ -5,7 +5,7 @@ use rune::{ClipboardContent, Key, KeyEvent, Mods, PointerPress};
 
 use crate::finder::{FinderLaunchError, MAX_REVEAL_BATCH};
 use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
-use crate::ops::{ConflictInfo, TransferKind};
+use crate::ops::{ConflictInfo, TransferControl, TransferItem, TransferKind};
 use crate::pane::{PaneLoadState, PaneSide, PaneState};
 use crate::state_store::PersistedState;
 use crate::terminal::{TerminalLaunchError, TerminalOption, TerminalPreference};
@@ -1329,4 +1329,80 @@ fn external_context_menus_expose_copy_path_and_finder_actions_and_dispatch() {
         rt.state.last_finder_launch,
         Some(FinderLaunchRequest::OpenDir(left))
     );
+}
+
+#[test]
+fn escape_precedence_cancels_active_transfer_after_modals_and_before_preview_and_selection() {
+    let (_root, left, right) = temp_workspace("esc-cancel-precedence");
+    std::fs::write(left.join("alpha.txt"), b"alpha").expect("write alpha");
+    std::fs::write(left.join("beta.txt"), b"beta").expect("write beta");
+
+    let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+    let control = TransferControl::new();
+    rt.state.active_op = Some(ActiveOp::for_transfer(
+        1,
+        VecDeque::new(),
+        BatchProgress::single(TransferKind::Copy),
+        TransferItem {
+            src: left.join("alpha.txt"),
+            dst_dir: right.clone(),
+        },
+        control.clone(),
+        LiveOpProgress {
+            kind: TransferKind::Copy,
+            entry_name: "alpha.txt".to_owned(),
+            current_item: 1,
+            total_items: 1,
+            bytes_done: 0,
+            bytes_total: Some(1_000),
+            files_done: 0,
+        },
+    ));
+
+    // 1. Conflict banner takes precedence over active transfer on Escape.
+    rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
+        kind: TransferKind::Copy,
+        src: left.join("alpha.txt"),
+        dst_dir: right.clone(),
+        target_name: "alpha.txt".to_owned(),
+        allow_overwrite: true,
+    }));
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.pending_conflict.is_none());
+    assert!(!control.is_cancelled());
+
+    // 2. Bookmarks popover takes precedence over active transfer on Escape.
+    rt.state.open_bookmarks_popover_with_items(Vec::new());
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.bookmarks_popover.is_none());
+    assert!(!control.is_cancelled());
+
+    // 3. Terminal picker takes precedence over active transfer on Escape.
+    rt.state.open_terminal_picker_with_items(Vec::new());
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.terminal_picker.is_none());
+    assert!(!control.is_cancelled());
+
+    // 4. With Quick Look and multi-selection open, Escape cancels active transfer FIRST
+    // without closing Quick Look or clearing selection.
+    rt.state.left.select_all();
+    send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+    assert!(rt.state.preview.is_some());
+    assert!(rt.state.left.has_multi_selection());
+
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(control.is_cancelled());
+    assert!(rt.state.active_op.as_ref().is_some_and(|op| op.cancelling));
+    assert_eq!(rt.state.status_notice.as_deref(), Some("Cancelling…"));
+    assert!(rt.state.preview.is_some());
+    assert!(rt.state.left.has_multi_selection());
+
+    // Repeated Escape while cancelling stays idempotent and keeps preview intact.
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.preview.is_some());
+
+    // Once the transfer clears, Escape closes Quick Look as normal.
+    rt.state.active_op = None;
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.preview.is_none());
 }

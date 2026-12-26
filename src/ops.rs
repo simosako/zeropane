@@ -3,16 +3,84 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::fs::{self as zp_fs, EntryKind};
 use crate::macos_clone::{self, CloneAttempt};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Chunk size for cross-volume / non-APFS fallback byte copies (`256 KiB`).
+const COPY_CHUNK_SIZE: usize = 256 * 1024;
+
+/// Maximum filesystem entries inspected during a directory pre-scan before falling back to
+/// indeterminate progress.
+const MAX_PRESCAN_ENTRIES: usize = 50_000;
+
+/// Maximum wall-clock time spent pre-scanning a directory before falling back to indeterminate
+/// progress.
+const MAX_PRESCAN_DURATION: Duration = Duration::from_millis(400);
+
+/// Cooperative cancellation token shared between the UI thread and background transfer workers.
+#[derive(Clone, Debug, Default)]
+pub struct TransferControl {
+    cancel: Arc<AtomicBool>,
+}
+
+impl TransferControl {
+    /// Creates a fresh, non-cancelled transfer control token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Requests cooperative cancellation at the next safe boundary.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+}
+
+/// Live byte and item progress reported by a running background transfer worker.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub files_done: u64,
+    pub current_entry_name: Option<String>,
+}
+
+/// Internal transfer failure distinguishing cooperative user cancellation from OS I/O errors
+/// (including `ErrorKind::Interrupted` / `EINTR`).
+#[derive(Debug)]
+enum TransferError {
+    Cancelled,
+    Io(io::Error),
+}
+
+impl From<io::Error> for TransferError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl TransferError {
+    fn is_already_exists(&self) -> bool {
+        matches!(self, Self::Io(err) if err.kind() == io::ErrorKind::AlreadyExists)
+    }
+}
 
 /// Whether a transfer copies or moves the source entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,6 +331,8 @@ pub enum OpOutcome {
     NoOp(String),
     /// Destination conflict detected (or appeared concurrently before write).
     Conflict(ConflictInfo),
+    /// Operation was cooperatively cancelled by the user and cleaned up safely.
+    Cancelled,
     /// Operation failed with a concise user-facing error message.
     Error(String),
 }
@@ -522,6 +592,7 @@ pub fn execute_rename(src: &Path, new_name: &str) -> OpOutcome {
 }
 
 /// Executes a copy or move transfer off the UI thread, honoring optional conflict resolution.
+#[cfg(test)]
 #[must_use]
 pub fn execute_transfer(
     kind: TransferKind,
@@ -529,16 +600,40 @@ pub fn execute_transfer(
     dst_dir: &Path,
     resolution: Option<ConflictResolution>,
 ) -> OpOutcome {
+    let control = TransferControl::new();
+    execute_transfer_with_progress(kind, src, dst_dir, resolution, &control, |_| {})
+}
+
+/// Executes a copy or move transfer off the UI thread with cooperative cancellation and live
+/// byte/item progress callbacks, honoring optional conflict resolution.
+#[must_use]
+pub fn execute_transfer_with_progress<F>(
+    kind: TransferKind,
+    src: &Path,
+    dst_dir: &Path,
+    resolution: Option<ConflictResolution>,
+    control: &TransferControl,
+    mut on_progress: F,
+) -> OpOutcome
+where
+    F: FnMut(&TransferProgress),
+{
+    if control.is_cancelled() {
+        return OpOutcome::Cancelled;
+    }
+
     match plan_transfer(kind, src, dst_dir) {
         TransferPlan::Invalid(msg) => OpOutcome::Error(msg),
         TransferPlan::NoOp(msg) => OpOutcome::NoOp(msg),
-        TransferPlan::Ready { dst } => perform_fresh_transfer(kind, src, &dst),
+        TransferPlan::Ready { dst } => {
+            perform_fresh_transfer_with(kind, src, &dst, control, &mut on_progress)
+        }
         TransferPlan::Conflict(info) => match resolution {
             None => OpOutcome::Conflict(info),
             Some(ConflictResolution::KeepBoth) => {
                 let is_dir = fs::symlink_metadata(src).is_ok_and(|meta| meta.is_dir());
                 let unique_dst = unique_sibling_path(dst_dir, &info.target_name, is_dir);
-                perform_fresh_transfer(kind, src, &unique_dst)
+                perform_fresh_transfer_with(kind, src, &unique_dst, control, &mut on_progress)
             }
             Some(ConflictResolution::Overwrite) => {
                 if !info.allow_overwrite {
@@ -548,7 +643,14 @@ pub fn execute_transfer(
                     ));
                 }
                 let target = dst_dir.join(&info.target_name);
-                perform_overwrite_transfer(kind, src, dst_dir, &target)
+                perform_overwrite_transfer_with(
+                    kind,
+                    src,
+                    dst_dir,
+                    &target,
+                    control,
+                    &mut on_progress,
+                )
             }
         },
     }
@@ -915,15 +1017,38 @@ fn build_trash_context() -> trash::TrashContext {
     ctx
 }
 
+#[cfg(test)]
 fn perform_fresh_transfer(kind: TransferKind, src: &Path, dst: &Path) -> OpOutcome {
+    let control = TransferControl::new();
+    perform_fresh_transfer_with(kind, src, dst, &control, &mut |_| {})
+}
+
+fn perform_fresh_transfer_with(
+    kind: TransferKind,
+    src: &Path,
+    dst: &Path,
+    control: &TransferControl,
+    on_progress: &mut dyn FnMut(&TransferProgress),
+) -> OpOutcome {
+    if control.is_cancelled() {
+        return OpOutcome::Cancelled;
+    }
+
     let result = match kind {
-        TransferKind::Copy => copy_entry_recursive(src, dst).inspect_err(|err| {
+        TransferKind::Copy => copy_entry_with_prescan(
+            src,
+            dst,
+            control,
+            on_progress,
+            &mut macos_clone::try_clone_file,
+        )
+        .inspect_err(|err| {
             // Never remove a pre-existing destination if a concurrent writer created `dst` first.
-            if err.kind() != io::ErrorKind::AlreadyExists {
-                let _ = remove_entry(dst);
+            if !err.is_already_exists() {
+                let _ = remove_partial_entry(dst);
             }
         }),
-        TransferKind::Move => move_entry(src, dst),
+        TransferKind::Move => move_entry_with(src, dst, control, on_progress),
     };
 
     match result {
@@ -933,7 +1058,8 @@ fn perform_fresh_transfer(kind: TransferKind, src: &Path, dst: &Path) -> OpOutco
             dst: dst.to_path_buf(),
             overwritten: false,
         },
-        Err(err) => OpOutcome::Error(format!(
+        Err(TransferError::Cancelled) => OpOutcome::Cancelled,
+        Err(TransferError::Io(err)) => OpOutcome::Error(format!(
             "Could not {} {}: {}",
             kind.infinitive(),
             entry_display_name(src),
@@ -943,30 +1069,56 @@ fn perform_fresh_transfer(kind: TransferKind, src: &Path, dst: &Path) -> OpOutco
 }
 
 /// Replaces an existing `target` in `dst_dir` using staged copy + backup swap so a mid-transfer
-/// failure never destroys the prior destination.
-fn perform_overwrite_transfer(
+/// failure or cancellation never destroys the prior destination or source.
+fn perform_overwrite_transfer_with(
     kind: TransferKind,
     src: &Path,
     dst_dir: &Path,
     target: &Path,
+    control: &TransferControl,
+    on_progress: &mut dyn FnMut(&TransferProgress),
 ) -> OpOutcome {
-    let backup = unique_temp_path(dst_dir, ".zeropane-backup");
+    if control.is_cancelled() {
+        return OpOutcome::Cancelled;
+    }
 
     let result = match kind {
-        TransferKind::Copy => {
-            let stage = unique_temp_path(dst_dir, ".zeropane-stage");
-            if let Err(err) = copy_entry_recursive(src, &stage) {
-                let _ = remove_entry(&stage);
-                Err(err)
+        TransferKind::Copy => perform_staged_copy_overwrite_with(
+            src,
+            dst_dir,
+            target,
+            control,
+            on_progress,
+            &mut macos_clone::try_clone_file,
+        ),
+        TransferKind::Move => {
+            if same_device(src, dst_dir) {
+                let backup = unique_temp_path(dst_dir, ".zeropane-backup");
+                match replace_with_backup(target, &backup, || fs::rename(src, target)) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                        perform_staged_move_overwrite_with(
+                            src,
+                            dst_dir,
+                            target,
+                            control,
+                            on_progress,
+                            &mut macos_clone::try_clone_file,
+                        )
+                    }
+                    Err(err) => Err(TransferError::Io(err)),
+                }
             } else {
-                replace_with_backup(target, &backup, || fs::rename(&stage, target)).inspect_err(
-                    |_| {
-                        let _ = remove_entry(&stage);
-                    },
+                perform_staged_move_overwrite_with(
+                    src,
+                    dst_dir,
+                    target,
+                    control,
+                    on_progress,
+                    &mut macos_clone::try_clone_file,
                 )
             }
         }
-        TransferKind::Move => replace_with_backup(target, &backup, || move_entry(src, target)),
     };
 
     match result {
@@ -976,12 +1128,80 @@ fn perform_overwrite_transfer(
             dst: target.to_path_buf(),
             overwritten: true,
         },
-        Err(err) => OpOutcome::Error(format!(
+        Err(TransferError::Cancelled) => OpOutcome::Cancelled,
+        Err(TransferError::Io(err)) => OpOutcome::Error(format!(
             "Could not overwrite {}: {}",
             entry_display_name(target),
             concise_io_error(&err)
         )),
     }
+}
+
+fn perform_staged_copy_overwrite_with<F>(
+    src: &Path,
+    dst_dir: &Path,
+    target: &Path,
+    control: &TransferControl,
+    on_progress: &mut dyn FnMut(&TransferProgress),
+    cloner: &mut F,
+) -> Result<(), TransferError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
+{
+    let stage = unique_temp_path(dst_dir, ".zeropane-stage");
+    let backup = unique_temp_path(dst_dir, ".zeropane-backup");
+    if let Err(err) = copy_entry_with_prescan(src, &stage, control, on_progress, cloner) {
+        let _ = remove_partial_entry(&stage);
+        return Err(err);
+    }
+    if control.is_cancelled() {
+        let _ = remove_partial_entry(&stage);
+        return Err(TransferError::Cancelled);
+    }
+    replace_with_backup(target, &backup, || fs::rename(&stage, target))
+        .inspect_err(|_| {
+            let _ = remove_partial_entry(&stage);
+        })
+        .map_err(TransferError::Io)
+}
+
+fn perform_staged_move_overwrite_with<F>(
+    src: &Path,
+    dst_dir: &Path,
+    target: &Path,
+    control: &TransferControl,
+    on_progress: &mut dyn FnMut(&TransferProgress),
+    cloner: &mut F,
+) -> Result<(), TransferError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
+{
+    let stage = unique_temp_path(dst_dir, ".zeropane-stage");
+    let backup = unique_temp_path(dst_dir, ".zeropane-backup");
+    if let Err(err) = copy_entry_with_prescan(src, &stage, control, on_progress, cloner) {
+        let _ = remove_partial_entry(&stage);
+        return Err(err);
+    }
+    if control.is_cancelled() {
+        let _ = remove_partial_entry(&stage);
+        return Err(TransferError::Cancelled);
+    }
+    replace_with_backup(target, &backup, || fs::rename(&stage, target))
+        .inspect_err(|_| {
+            let _ = remove_partial_entry(&stage);
+        })
+        .map_err(TransferError::Io)?;
+    remove_entry(src).map_err(TransferError::Io)
+}
+
+fn same_device(src: &Path, dst_dir: &Path) -> bool {
+    let Ok(src_meta) = fs::symlink_metadata(src) else {
+        return false;
+    };
+    let Ok(dst_meta) = fs::metadata(dst_dir) else {
+        return false;
+    };
+    src_meta.dev() == dst_meta.dev()
 }
 
 fn replace_with_backup(
@@ -1006,29 +1226,150 @@ fn replace_with_backup(
 /// Moves `src` to `dst` using fast atomic `rename` first, falling back to recursive copy + remove
 /// when moving across volumes (`EXDEV`).
 fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
-    match fs::rename(src, dst) {
+    let control = TransferControl::new();
+    match move_entry_with(src, dst, &control, &mut |_| {}) {
         Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-            copy_entry_recursive(src, dst).inspect_err(|copy_err| {
-                if copy_err.kind() != io::ErrorKind::AlreadyExists {
-                    let _ = remove_entry(dst);
-                }
-            })?;
-            remove_entry(src)
+        Err(TransferError::Io(err)) => Err(err),
+        Err(TransferError::Cancelled) => {
+            Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
         }
-        Err(err) => Err(err),
     }
 }
 
-/// Per-operation state threaded through recursive copies to avoid repeated failing `clonefile(2)`
-/// syscalls on cross-volume or non-APFS destinations.
-struct CopyContext {
-    dst_dev: Option<u64>,
-    clone_supported: bool,
+fn move_entry_with(
+    src: &Path,
+    dst: &Path,
+    control: &TransferControl,
+    on_progress: &mut dyn FnMut(&TransferProgress),
+) -> Result<(), TransferError> {
+    if control.is_cancelled() {
+        return Err(TransferError::Cancelled);
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => move_entry_cross_device_with(
+            src,
+            dst,
+            control,
+            on_progress,
+            &mut macos_clone::try_clone_file,
+        ),
+        Err(err) => Err(TransferError::Io(err)),
+    }
 }
 
-impl CopyContext {
-    fn for_destination(dst: &Path) -> Self {
+fn move_entry_cross_device_with<F>(
+    src: &Path,
+    dst: &Path,
+    control: &TransferControl,
+    on_progress: &mut dyn FnMut(&TransferProgress),
+    cloner: &mut F,
+) -> Result<(), TransferError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
+{
+    copy_entry_with_prescan(src, dst, control, on_progress, cloner).inspect_err(|copy_err| {
+        if !copy_err.is_already_exists() {
+            let _ = remove_partial_entry(dst);
+        }
+    })?;
+    if control.is_cancelled() {
+        let _ = remove_partial_entry(dst);
+        return Err(TransferError::Cancelled);
+    }
+    remove_entry(src).map_err(TransferError::Io)
+}
+
+/// Estimates total regular-file bytes to copy under `src` using a bounded, cancellable iterative
+/// walk, returning `Ok(None)` when the tree exceeds entry or duration caps.
+fn prescan_total_bytes(
+    src: &Path,
+    control: &TransferControl,
+) -> Result<Option<u64>, TransferError> {
+    prescan_total_bytes_with_limits(src, control, MAX_PRESCAN_ENTRIES, MAX_PRESCAN_DURATION)
+}
+
+fn prescan_total_bytes_with_limits(
+    src: &Path,
+    control: &TransferControl,
+    max_entries: usize,
+    max_duration: Duration,
+) -> Result<Option<u64>, TransferError> {
+    if control.is_cancelled() {
+        return Err(TransferError::Cancelled);
+    }
+    let meta = fs::symlink_metadata(src)?;
+    let file_type = meta.file_type();
+    if file_type.is_file() {
+        return Ok(Some(meta.len()));
+    }
+    if !file_type.is_dir() {
+        return Ok(Some(0));
+    }
+
+    let started = Instant::now();
+    let mut stack = vec![src.to_path_buf()];
+    let mut entries_seen = 0usize;
+    let mut total_bytes = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        if control.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        if started.elapsed() >= max_duration {
+            return Ok(None);
+        }
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            return Ok(None);
+        };
+        for entry_res in read_dir {
+            if control.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            entries_seen += 1;
+            if entries_seen > max_entries {
+                return Ok(None);
+            }
+            if entries_seen.is_multiple_of(256) && started.elapsed() >= max_duration {
+                return Ok(None);
+            }
+            let Ok(entry) = entry_res else {
+                return Ok(None);
+            };
+            let path = entry.path();
+            let Ok(child_meta) = fs::symlink_metadata(&path) else {
+                return Ok(None);
+            };
+            let child_type = child_meta.file_type();
+            if child_type.is_dir() {
+                stack.push(path);
+            } else if child_type.is_file() {
+                total_bytes = total_bytes.saturating_add(child_meta.len());
+            }
+        }
+    }
+
+    Ok(Some(total_bytes))
+}
+
+/// Per-operation state threaded through recursive copies to avoid repeated failing `clonefile(2)`
+/// syscalls, reuse a single chunk buffer, check cooperative cancellation, and report progress.
+struct CopyContext<'a> {
+    dst_dev: Option<u64>,
+    clone_supported: bool,
+    control: &'a TransferControl,
+    progress: TransferProgress,
+    chunk_buf: Option<Vec<u8>>,
+    on_progress: &'a mut dyn FnMut(&TransferProgress),
+}
+
+impl<'a> CopyContext<'a> {
+    fn for_destination(
+        dst: &Path,
+        bytes_total: Option<u64>,
+        control: &'a TransferControl,
+        on_progress: &'a mut dyn FnMut(&TransferProgress),
+    ) -> Self {
         let parent = dst
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1037,43 +1378,87 @@ impl CopyContext {
         Self {
             dst_dev,
             clone_supported: true,
+            control,
+            progress: TransferProgress {
+                bytes_done: 0,
+                bytes_total,
+                files_done: 0,
+                current_entry_name: None,
+            },
+            chunk_buf: None,
+            on_progress,
         }
     }
 
     fn should_try_clone(&self, src_dev: u64) -> bool {
         self.clone_supported && self.dst_dev == Some(src_dev)
     }
+
+    fn check_cancelled(&self) -> Result<(), TransferError> {
+        if self.control.is_cancelled() {
+            Err(TransferError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn emit_progress(&mut self) {
+        (self.on_progress)(&self.progress);
+    }
+
+    fn chunk_buf_mut(&mut self) -> &mut [u8] {
+        self.chunk_buf
+            .get_or_insert_with(|| vec![0u8; COPY_CHUNK_SIZE])
+            .as_mut_slice()
+    }
 }
 
-/// Copies a file, symlink, directory, or `.app` bundle recursively, using macOS APFS
-/// Copy-on-Write `clonefile(2)` for same-volume regular files and falling back transparently to
-/// standard copying across volumes or on non-APFS filesystems.
-fn copy_entry_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    let mut ctx = CopyContext::for_destination(dst);
-    copy_entry_recursive_with(src, dst, &mut ctx, &mut macos_clone::try_clone_file)
+fn copy_entry_with_prescan<F>(
+    src: &Path,
+    dst: &Path,
+    control: &TransferControl,
+    on_progress: &mut dyn FnMut(&TransferProgress),
+    cloner: &mut F,
+) -> Result<(), TransferError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
+{
+    if control.is_cancelled() {
+        return Err(TransferError::Cancelled);
+    }
+    let bytes_total = prescan_total_bytes(src, control)?;
+    let mut ctx = CopyContext::for_destination(dst, bytes_total, control, on_progress);
+    ctx.progress.current_entry_name = Some(entry_display_name(src));
+    ctx.emit_progress();
+    copy_entry_recursive_with(src, dst, &mut ctx, cloner)
 }
 
 fn copy_entry_recursive_with<F>(
     src: &Path,
     dst: &Path,
-    ctx: &mut CopyContext,
+    ctx: &mut CopyContext<'_>,
     cloner: &mut F,
-) -> io::Result<()>
+) -> Result<(), TransferError>
 where
     F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
 {
+    ctx.check_cancelled()?;
     let meta = fs::symlink_metadata(src)?;
     let file_type = meta.file_type();
 
     if file_type.is_symlink() {
         let link_target = fs::read_link(src)?;
         std::os::unix::fs::symlink(link_target, dst)?;
+        ctx.progress.current_entry_name = Some(entry_display_name(src));
+        ctx.progress.files_done = ctx.progress.files_done.saturating_add(1);
+        ctx.emit_progress();
         return Ok(());
     }
 
     if file_type.is_dir() {
         fs::create_dir(dst)?;
         for entry_res in fs::read_dir(src)? {
+            ctx.check_cancelled()?;
             let entry = entry_res?;
             let child_src = entry.path();
             let child_dst = dst.join(entry.file_name());
@@ -1091,15 +1476,23 @@ fn copy_regular_file_with<F>(
     src: &Path,
     dst: &Path,
     src_meta: &fs::Metadata,
-    ctx: &mut CopyContext,
+    ctx: &mut CopyContext<'_>,
     cloner: &mut F,
-) -> io::Result<()>
+) -> Result<(), TransferError>
 where
     F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
 {
+    ctx.check_cancelled()?;
+    ctx.progress.current_entry_name = Some(entry_display_name(src));
+
     if src_meta.is_file() && ctx.should_try_clone(src_meta.dev()) {
         match cloner(src, dst)? {
-            CloneAttempt::Cloned => return Ok(()),
+            CloneAttempt::Cloned => {
+                ctx.progress.bytes_done = ctx.progress.bytes_done.saturating_add(src_meta.len());
+                ctx.progress.files_done = ctx.progress.files_done.saturating_add(1);
+                ctx.emit_progress();
+                return Ok(());
+            }
             CloneAttempt::Unsupported => {
                 // Remember non-support for remaining entries in this recursive copy operation.
                 ctx.clone_supported = false;
@@ -1110,9 +1503,71 @@ where
         }
     }
 
-    fs::copy(src, dst)?;
+    let mut reader = fs::File::open(src)?;
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+
+    loop {
+        ctx.check_cancelled()?;
+        let read_len = {
+            let buf = ctx.chunk_buf_mut();
+            match reader.read(buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(TransferError::Io(err)),
+            }
+        };
+        ctx.check_cancelled()?;
+        {
+            let buf = ctx.chunk_buf_mut();
+            writer.write_all(&buf[..read_len])?;
+        }
+        ctx.progress.bytes_done = ctx.progress.bytes_done.saturating_add(read_len as u64);
+        ctx.emit_progress();
+    }
+
+    drop(writer);
     let _ = fs::set_permissions(dst, src_meta.permissions());
+    ctx.progress.files_done = ctx.progress.files_done.saturating_add(1);
+    ctx.emit_progress();
     Ok(())
+}
+
+/// Removes a partial destination artifact created by an aborted transfer, relaxing read-only
+/// directory permissions if needed so nested `0o555` subdirectories never leak on cancel.
+fn remove_partial_entry(path: &Path) -> io::Result<()> {
+    match remove_entry(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            make_tree_writable_for_cleanup(path);
+            remove_entry(path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn make_tree_writable_for_cleanup(path: &Path) {
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            let mode = meta.permissions().mode();
+            let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(mode | 0o700));
+            if let Ok(read_dir) = fs::read_dir(&cur) {
+                for entry in read_dir.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
 }
 
 /// Removes a file, symlink, or directory without following top-level symlinks.
@@ -1164,7 +1619,6 @@ fn concise_io_error(err: &io::Error) -> String {
 mod tests {
     use super::*;
     use crate::test_support::{TestDir, TestWorkspace};
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn split_name_preserves_extensions_dotfiles_and_app_bundles() {
@@ -1592,7 +2046,9 @@ mod tests {
         fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o555)).expect("chmod ro dir");
 
         let dst_dir = root.join("dst");
-        let mut ctx = CopyContext::for_destination(&dst_dir);
+        let control = TransferControl::new();
+        let mut noop = |_: &TransferProgress| {};
+        let mut ctx = CopyContext::for_destination(&dst_dir, None, &control, &mut noop);
         let mut clone_calls = 0usize;
         copy_entry_recursive_with(&src_dir, &dst_dir, &mut ctx, &mut |src, dst| {
             clone_calls += 1;
@@ -1635,7 +2091,9 @@ mod tests {
         fs::write(src_dir.join("three.txt"), b"333").expect("write three");
 
         let dst_dir = root.join("dst");
-        let mut ctx = CopyContext::for_destination(&dst_dir);
+        let control = TransferControl::new();
+        let mut noop = |_: &TransferProgress| {};
+        let mut ctx = CopyContext::for_destination(&dst_dir, None, &control, &mut noop);
         let mut clone_calls = 0usize;
         copy_entry_recursive_with(&src_dir, &dst_dir, &mut ctx, &mut |_src, _dst| {
             clone_calls += 1;
@@ -1666,7 +2124,9 @@ mod tests {
 
         // 1. CrossDevice falls back for that file without permanently disabling clone_supported.
         let dst_xdev = root.join("dst-xdev");
-        let mut ctx_xdev = CopyContext::for_destination(&dst_xdev);
+        let control = TransferControl::new();
+        let mut noop = |_: &TransferProgress| {};
+        let mut ctx_xdev = CopyContext::for_destination(&dst_xdev, None, &control, &mut noop);
         let mut xdev_calls = 0usize;
         copy_entry_recursive_with(&src_dir, &dst_xdev, &mut ctx_xdev, &mut |_src, _dst| {
             xdev_calls += 1;
@@ -1689,9 +2149,14 @@ mod tests {
         let src_dev = fs::symlink_metadata(src_dir.join("one.txt"))
             .expect("stat src")
             .dev();
+        let mut noop_other = |_: &TransferProgress| {};
         let mut ctx_other = CopyContext {
             dst_dev: Some(src_dev.wrapping_add(1)),
             clone_supported: true,
+            control: &control,
+            progress: TransferProgress::default(),
+            chunk_buf: None,
+            on_progress: &mut noop_other,
         };
         let mut skipped_calls = 0usize;
         copy_entry_recursive_with(
@@ -1723,7 +2188,9 @@ mod tests {
         fs::write(&src, b"incoming").expect("write src");
         fs::write(&dst, b"existing").expect("write dst");
 
-        let mut ctx = CopyContext::for_destination(&dst);
+        let control = TransferControl::new();
+        let mut noop = |_: &TransferProgress| {};
+        let mut ctx = CopyContext::for_destination(&dst, None, &control, &mut noop);
         let err = copy_entry_recursive_with(&src, &dst, &mut ctx, &mut |_src, _dst| {
             Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -1732,7 +2199,7 @@ mod tests {
         })
         .expect_err("hard AlreadyExists error must propagate");
 
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(err.is_already_exists());
         assert_eq!(
             fs::read(&dst).expect("existing dst preserved"),
             b"existing",
@@ -2095,5 +2562,297 @@ mod tests {
             .and_then(|s| s.strip_suffix('"'))
             .expect("quoted inner name");
         assert_eq!(inner.chars().count(), MAX_MENU_ENTRY_NAME_CHARS);
+    }
+
+    #[test]
+    fn chunked_fallback_copy_reports_monotonic_byte_progress_and_preserves_permissions() {
+        let root = TestDir::new("ops-chunked-progress");
+        let src = root.join("big.bin");
+        let dst = root.join("big-copy.bin");
+        let payload: Vec<u8> = (0..(COPY_CHUNK_SIZE * 2 + 1234))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(&src, &payload).expect("write payload");
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).expect("chmod 750");
+
+        let control = TransferControl::new();
+        let mut snapshots = Vec::new();
+        let mut on_progress = |p: &TransferProgress| snapshots.push(p.clone());
+        copy_entry_with_prescan(&src, &dst, &control, &mut on_progress, &mut |_, _| {
+            Ok(CloneAttempt::Unsupported)
+        })
+        .expect("chunked fallback copy should succeed");
+
+        assert!(
+            snapshots.len() >= 4,
+            "expected initial + multi-chunk + completion progress snapshots, got {}",
+            snapshots.len()
+        );
+        let expected_total = payload.len() as u64;
+        assert!(
+            snapshots
+                .iter()
+                .all(|p| p.bytes_total == Some(expected_total))
+        );
+        for pair in snapshots.windows(2) {
+            assert!(pair[0].bytes_done <= pair[1].bytes_done);
+        }
+        let last = snapshots.last().expect("final progress snapshot");
+        assert_eq!(last.bytes_done, expected_total);
+        assert_eq!(last.files_done, 1);
+        assert_eq!(fs::read(&dst).expect("read copied"), payload);
+        assert_eq!(
+            fs::metadata(&dst)
+                .expect("copied meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+    }
+
+    #[test]
+    fn apfs_clone_directory_copy_accounts_bytes_and_files_progress() {
+        let root = TestDir::new("ops-apfs-clone-progress");
+        let src_dir = root.join("src");
+        let sub = src_dir.join("nested");
+        fs::create_dir_all(&sub).expect("create src tree");
+        fs::write(src_dir.join("a.bin"), vec![1u8; 1024]).expect("write a");
+        fs::write(sub.join("b.bin"), vec![2u8; 2048]).expect("write b");
+
+        let dst_dir = root.join("dst");
+        let control = TransferControl::new();
+        let mut snapshots = Vec::new();
+        let mut on_progress = |p: &TransferProgress| snapshots.push(p.clone());
+        let mut clone_calls = 0usize;
+        copy_entry_with_prescan(
+            &src_dir,
+            &dst_dir,
+            &control,
+            &mut on_progress,
+            &mut |src, dst| {
+                clone_calls += 1;
+                macos_clone::try_clone_file(src, dst)
+            },
+        )
+        .expect("APFS clone copy should succeed");
+
+        assert_eq!(clone_calls, 2);
+        let last = snapshots.last().expect("final snapshot");
+        assert_eq!(last.bytes_total, Some(3072));
+        assert_eq!(last.bytes_done, 3072);
+        assert_eq!(last.files_done, 2);
+    }
+
+    #[test]
+    fn prescan_total_bytes_respects_entry_count_duration_and_cancellation_limits() {
+        let root = TestDir::new("ops-prescan-limits");
+        let dir = root.join("tree");
+        let nested = dir.join("nested");
+        fs::create_dir_all(&nested).expect("create tree");
+        fs::write(dir.join("a.bin"), vec![0u8; 100]).expect("write a");
+        fs::write(dir.join("b.bin"), vec![0u8; 250]).expect("write b");
+        fs::write(nested.join("c.bin"), vec![0u8; 400]).expect("write c");
+
+        let control = TransferControl::new();
+        assert_eq!(
+            prescan_total_bytes_with_limits(&dir, &control, 100, Duration::from_secs(5))
+                .expect("normal prescan"),
+            Some(750)
+        );
+        assert_eq!(
+            prescan_total_bytes_with_limits(&dir, &control, 2, Duration::from_secs(5))
+                .expect("entry-capped prescan"),
+            None
+        );
+        assert_eq!(
+            prescan_total_bytes_with_limits(&dir, &control, 100, Duration::ZERO)
+                .expect("duration-capped prescan"),
+            None
+        );
+
+        control.cancel();
+        assert!(matches!(
+            prescan_total_bytes_with_limits(&dir, &control, 100, Duration::from_secs(5)),
+            Err(TransferError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn cancel_fresh_copy_removes_partial_file_and_partial_directory_preserving_source() {
+        let root = TestDir::new("ops-cancel-fresh-copy");
+
+        // 1. Mid-chunk cancel on a single regular file cleans up partial dst and keeps src.
+        let src_file = root.join("movie.bin");
+        let dst_file = root.join("movie-copy.bin");
+        let payload = vec![7u8; COPY_CHUNK_SIZE * 2 + 512];
+        fs::write(&src_file, &payload).expect("write movie");
+
+        let file_control = TransferControl::new();
+        let file_cancel_ref = file_control.clone();
+        let mut on_file_progress = move |p: &TransferProgress| {
+            if p.bytes_done > 0 {
+                file_cancel_ref.cancel();
+            }
+        };
+        let file_err = copy_entry_with_prescan(
+            &src_file,
+            &dst_file,
+            &file_control,
+            &mut on_file_progress,
+            &mut |_, _| Ok(CloneAttempt::Unsupported),
+        )
+        .inspect_err(|err| {
+            if !err.is_already_exists() {
+                let _ = remove_partial_entry(&dst_file);
+            }
+        });
+        assert!(matches!(file_err, Err(TransferError::Cancelled)));
+        assert!(!dst_file.exists(), "partial copied file must be cleaned up");
+        assert_eq!(fs::read(&src_file).expect("src intact"), payload);
+
+        // 2. Mid-tree cancel on a directory (including a read-only nested dir) cleans up cleanly.
+        let src_dir = root.join("bundle");
+        let ro_sub = src_dir.join("ro_sub");
+        fs::create_dir_all(&ro_sub).expect("create ro_sub");
+        fs::write(ro_sub.join("one.bin"), b"one").expect("write one");
+        fs::write(src_dir.join("two.bin"), b"two").expect("write two");
+        fs::write(src_dir.join("three.bin"), b"three").expect("write three");
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o555)).expect("chmod 555");
+
+        let dst_dir = root.join("bundle-copy");
+        let dir_control = TransferControl::new();
+        let dir_cancel_ref = dir_control.clone();
+        let outcome = perform_fresh_transfer_with(
+            TransferKind::Copy,
+            &src_dir,
+            &dst_dir,
+            &dir_control,
+            &mut move |p| {
+                if p.files_done >= 1 {
+                    dir_cancel_ref.cancel();
+                }
+            },
+        );
+        assert_eq!(outcome, OpOutcome::Cancelled);
+        assert!(
+            !dst_dir.exists(),
+            "partial destination tree (including read-only subdir) must be removed on cancel"
+        );
+        assert!(src_dir.join("ro_sub/one.bin").exists());
+        assert!(src_dir.join("two.bin").exists());
+    }
+
+    #[test]
+    fn cancel_cross_volume_move_preserves_source_and_cleans_destination() {
+        let root = TestDir::new("ops-cancel-xdev-move");
+        let payload = vec![9u8; COPY_CHUNK_SIZE * 2 + 256];
+
+        // 1. Cancel mid-copy: destination is removed, source stays untouched.
+        let src_a = root.join("a.bin");
+        let dst_a = root.join("a-dst.bin");
+        fs::write(&src_a, &payload).expect("write a");
+        let control_a = TransferControl::new();
+        let cancel_a = control_a.clone();
+        let mut on_a = move |p: &TransferProgress| {
+            if p.bytes_done > 0 {
+                cancel_a.cancel();
+            }
+        };
+        let err_a =
+            move_entry_cross_device_with(&src_a, &dst_a, &control_a, &mut on_a, &mut |_, _| {
+                Ok(CloneAttempt::Unsupported)
+            });
+        assert!(matches!(err_a, Err(TransferError::Cancelled)));
+        assert!(!dst_a.exists());
+        assert_eq!(fs::read(&src_a).expect("src_a intact"), payload);
+
+        // 2. Cancel right as copy finishes (before remove_entry(src)): dst removed, src untouched.
+        let src_b = root.join("b.bin");
+        let dst_b = root.join("b-dst.bin");
+        fs::write(&src_b, b"precious").expect("write b");
+        let control_b = TransferControl::new();
+        let cancel_b = control_b.clone();
+        let mut on_b = move |p: &TransferProgress| {
+            if p.files_done >= 1 {
+                cancel_b.cancel();
+            }
+        };
+        let err_b =
+            move_entry_cross_device_with(&src_b, &dst_b, &control_b, &mut on_b, &mut |_, _| {
+                Ok(CloneAttempt::Unsupported)
+            });
+        assert!(matches!(err_b, Err(TransferError::Cancelled)));
+        assert!(!dst_b.exists());
+        assert_eq!(fs::read(&src_b).expect("src_b intact"), b"precious");
+    }
+
+    #[test]
+    fn cancel_staged_overwrite_preserves_existing_target_and_source_without_temp_leaks() {
+        let root = TestDir::new("ops-cancel-overwrite");
+        let dst_dir = root.join("dst");
+        fs::create_dir(&dst_dir).expect("create dst dir");
+        let target = dst_dir.join("archive.bin");
+        fs::write(&target, b"existing target data").expect("write existing target");
+
+        let src = root.join("archive.bin");
+        let payload = vec![5u8; COPY_CHUNK_SIZE * 2 + 100];
+        fs::write(&src, &payload).expect("write src");
+
+        // 1. Staged Copy Overwrite cancelled mid-copy leaves target and src intact with no temp files.
+        let copy_control = TransferControl::new();
+        let copy_cancel = copy_control.clone();
+        let mut on_copy = move |p: &TransferProgress| {
+            if p.bytes_done > 0 {
+                copy_cancel.cancel();
+            }
+        };
+        let copy_res = perform_staged_copy_overwrite_with(
+            &src,
+            &dst_dir,
+            &target,
+            &copy_control,
+            &mut on_copy,
+            &mut |_, _| Ok(CloneAttempt::Unsupported),
+        );
+        assert!(matches!(copy_res, Err(TransferError::Cancelled)));
+        assert_eq!(
+            fs::read(&target).expect("target intact after copy cancel"),
+            b"existing target data"
+        );
+        assert_eq!(fs::read(&src).expect("src intact"), payload);
+
+        // 2. Staged Move Overwrite cancelled after copy completes (before swap) leaves both intact.
+        let move_control = TransferControl::new();
+        let move_cancel = move_control.clone();
+        let mut on_move = move |p: &TransferProgress| {
+            if p.files_done >= 1 {
+                move_cancel.cancel();
+            }
+        };
+        let move_res = perform_staged_move_overwrite_with(
+            &src,
+            &dst_dir,
+            &target,
+            &move_control,
+            &mut on_move,
+            &mut |_, _| Ok(CloneAttempt::Unsupported),
+        );
+        assert!(matches!(move_res, Err(TransferError::Cancelled)));
+        assert_eq!(
+            fs::read(&target).expect("target intact after move cancel"),
+            b"existing target data"
+        );
+        assert_eq!(fs::read(&src).expect("src intact"), payload);
+
+        let leftover_temps: Vec<String> = fs::read_dir(&dst_dir)
+            .expect("read dst_dir")
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|name| name.starts_with(".zeropane-"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "staged cancel must not leave temp artifacts: {leftover_temps:?}"
+        );
     }
 }

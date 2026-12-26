@@ -2,19 +2,28 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rune::{ClipboardContent, StandardUndoItem, StandardUndoState, Tx};
 
-use crate::fs::EntryKind;
+use crate::fs::{self, EntryKind};
 use crate::ops::{
     self, ConflictInfo, ConflictResolution, HistoryFailure, HistoryFailureKind, HistoryOutcome,
-    MoveRecord, OpOutcome, TransferItem, TransferKind, UndoDirection, UndoEntry,
+    MoveRecord, OpOutcome, TransferControl, TransferItem, TransferKind, TransferProgress,
+    UndoDirection, UndoEntry,
 };
 use crate::pane::PaneSide;
 
 use super::{
     AppState, MAX_UNDO_HISTORY, path_is_same_or_descendant, rewrite_path_prefix, same_directory,
 };
+
+/// Delay before revealing the status-bar progress bar and `Cancel` button so fast APFS clones
+/// and atomic renames complete without visual flicker.
+pub const PROGRESS_SHOW_DELAY: Duration = Duration::from_millis(200);
+
+/// Minimum interval between worker-emitted UI progress updates (at most ~10 updates/sec).
+pub const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A single queued file transfer step (used for single cross-pane transfers and multi-file pastes).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,12 +52,16 @@ pub struct BatchProgress {
     pub source_pane: Option<PaneSide>,
     /// Non-overwritten moves completed so far in this batch, committed as one `UndoEntry::Move`.
     pub recorded_moves: Vec<MoveRecord>,
+    /// Start timestamp for the current uninterrupted transfer run (used for delayed progress reveal).
+    pub started_at: Instant,
+    /// `true` once the batch has crossed `PROGRESS_SHOW_DELAY` and revealed the progress bar.
+    pub progress_visible: bool,
 }
 
 impl BatchProgress {
     /// Creates progress tracking for a single transfer item.
     #[must_use]
-    pub const fn single(kind: TransferKind) -> Self {
+    pub fn single(kind: TransferKind) -> Self {
         Self {
             kind,
             total: 1,
@@ -58,6 +71,8 @@ impl BatchProgress {
             apply_all: None,
             source_pane: None,
             recorded_moves: Vec::new(),
+            started_at: Instant::now(),
+            progress_visible: false,
         }
     }
 
@@ -73,6 +88,8 @@ impl BatchProgress {
             apply_all: None,
             source_pane,
             recorded_moves: Vec::new(),
+            started_at: Instant::now(),
+            progress_visible: false,
         }
     }
 
@@ -81,21 +98,163 @@ impl BatchProgress {
     pub const fn is_batch(&self) -> bool {
         self.total > 1
     }
+
+    /// Returns the 1-based index of the currently executing item in this batch.
+    #[must_use]
+    pub fn current_item_index(&self) -> usize {
+        (self.completed + self.skipped + self.errors.len() + 1).min(self.total)
+    }
 }
 
-/// Tracks an in-flight background file operation so concurrent conflicting mutations are guarded.
+/// Live progress snapshot displayed in the bottom status bar for long-running transfers.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveOpProgress {
+    pub kind: TransferKind,
+    pub entry_name: String,
+    pub current_item: usize,
+    pub total_items: usize,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub files_done: u64,
+}
+
+impl LiveOpProgress {
+    /// Returns the rounded 0..=100 percentage of the active item when its byte total is known.
+    #[must_use]
+    pub fn item_percent(&self) -> Option<u8> {
+        let total = self.bytes_total.filter(|&t| t > 0)?;
+        let done = self.bytes_done.min(total);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(
+            ((done as f64 / total as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8,
+        )
+    }
+
+    /// Returns the normalized `0.0..=1.0` fill fraction for the status bar progress track,
+    /// or `None` when total progress is indeterminate.
+    #[must_use]
+    pub fn fraction(&self) -> Option<f32> {
+        if self.total_items <= 1 {
+            let total = self.bytes_total.filter(|&t| t > 0)?;
+            let done = self.bytes_done.min(total);
+            #[allow(clippy::cast_possible_truncation)]
+            return Some((done as f64 / total as f64).clamp(0.0, 1.0) as f32);
+        }
+
+        let done_items = self.current_item.saturating_sub(1);
+        if let Some(total) = self.bytes_total.filter(|&t| t > 0) {
+            let item_frac = (self.bytes_done.min(total) as f64 / total as f64).clamp(0.0, 1.0);
+            #[allow(clippy::cast_possible_truncation)]
+            Some(((done_items as f64 + item_frac) / self.total_items as f64).clamp(0.0, 1.0) as f32)
+        } else if done_items > 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            Some((done_items as f64 / self.total_items as f64).clamp(0.0, 1.0) as f32)
+        } else {
+            None
+        }
+    }
+
+    /// Formats a concise status-bar transfer summary (determinate or indeterminate).
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        let prefix = if self.total_items > 1 {
+            format!(
+                "{} {}/{} \"{}\"",
+                self.kind.progressive(),
+                self.current_item,
+                self.total_items,
+                self.entry_name
+            )
+        } else {
+            format!("{} \"{}\"", self.kind.progressive(), self.entry_name)
+        };
+
+        if let Some(total) = self.bytes_total.filter(|&t| t > 0) {
+            let pct = self.item_percent().unwrap_or(0);
+            let done = fs::format_bytes(self.bytes_done.min(total));
+            let total_label = fs::format_bytes(total);
+            format!("{prefix} — {pct}% ({done} / {total_label})")
+        } else if self.bytes_done > 0 || self.files_done > 0 {
+            let done = fs::format_bytes(self.bytes_done);
+            if self.files_done > 0 {
+                let file_noun = if self.files_done == 1 {
+                    "file"
+                } else {
+                    "files"
+                };
+                format!("{prefix} — {done} ({} {file_noun})", self.files_done)
+            } else {
+                format!("{prefix} — {done}")
+            }
+        } else {
+            format!("{prefix}…")
+        }
+    }
+}
+
+/// Tracks an in-flight background file operation so concurrent conflicting mutations are guarded
+/// and long-running transfers can display delayed progress and cooperative cancellation.
+#[derive(Clone, Debug)]
 pub struct ActiveOp {
+    pub op_id: u64,
     pub remaining: VecDeque<QueuedTransfer>,
     pub progress: Option<BatchProgress>,
+    pub active_step: Option<TransferItem>,
+    pub control: Option<TransferControl>,
+    pub started_at: Instant,
+    pub progress_visible: bool,
+    pub cancelling: bool,
+    pub live_progress: Option<LiveOpProgress>,
 }
 
 impl ActiveOp {
     pub(super) fn single() -> Self {
         Self {
+            op_id: 0,
             remaining: VecDeque::new(),
             progress: None,
+            active_step: None,
+            control: None,
+            started_at: Instant::now(),
+            progress_visible: false,
+            cancelling: false,
+            live_progress: None,
         }
+    }
+
+    /// Constructs a cancellable transfer `ActiveOp` (used by transfer execution, tests, and
+    /// headless devtools scenes).
+    #[must_use]
+    pub fn for_transfer(
+        op_id: u64,
+        remaining: VecDeque<QueuedTransfer>,
+        progress: BatchProgress,
+        active_step: TransferItem,
+        control: TransferControl,
+        live_progress: LiveOpProgress,
+    ) -> Self {
+        let started_at = progress.started_at;
+        let progress_visible = progress.progress_visible;
+        Self {
+            op_id,
+            remaining,
+            progress: Some(progress),
+            active_step: Some(active_step),
+            control: Some(control),
+            started_at,
+            progress_visible,
+            cancelling: false,
+            live_progress: Some(live_progress),
+        }
+    }
+
+    /// Returns `true` when the status bar should display the compact progress track and Cancel
+    /// button for this operation.
+    #[must_use]
+    pub const fn shows_progress_bar(&self) -> bool {
+        self.progress_visible && self.control.is_some() && self.live_progress.is_some()
     }
 }
 
@@ -348,6 +507,9 @@ impl AppState {
             return;
         }
         let mut progress = prompt.progress;
+        // Reset reveal timer after pausing on a conflict banner so fast APFS clones stay flicker-free.
+        progress.started_at = Instant::now();
+        progress.progress_visible = false;
         if prompt.apply_to_all_checked && progress.is_batch() {
             progress.apply_all = Some(match resolution {
                 ConflictResolution::KeepBoth => BatchConflictAction::KeepBoth,
@@ -370,6 +532,8 @@ impl AppState {
             return;
         };
         let mut progress = prompt.progress;
+        progress.started_at = Instant::now();
+        progress.progress_visible = false;
         if prompt.apply_to_all_checked && progress.is_batch() {
             progress.apply_all = Some(BatchConflictAction::Skip);
         }
@@ -615,16 +779,94 @@ impl AppState {
         }
     }
 
+    /// Requests cooperative cancellation of the currently running copy/move transfer.
+    ///
+    /// Returns `true` when a cancellable transfer is active (idempotent if already cancelling).
+    pub fn cancel_active_op(&mut self) -> bool {
+        let Some(op) = self.active_op.as_mut() else {
+            return false;
+        };
+        let Some(control) = op.control.as_ref() else {
+            return false;
+        };
+        control.cancel();
+        op.cancelling = true;
+        self.status_notice = Some("Cancelling…".to_owned());
+        true
+    }
+
+    /// Reveals the status-bar progress indicator once a running transfer crosses `PROGRESS_SHOW_DELAY`.
+    ///
+    /// Returns `true` only on the single transition from hidden to visible so settled windows and
+    /// already-visible transfers never cause spurious redraws.
+    pub(super) fn poll_op_progress(&mut self) -> bool {
+        let Some(op) = self.active_op.as_mut() else {
+            return false;
+        };
+        if op.control.is_none() || op.progress_visible {
+            return false;
+        }
+        if op.started_at.elapsed() >= PROGRESS_SHOW_DELAY {
+            op.progress_visible = true;
+            if let Some(batch) = op.progress.as_mut() {
+                batch.progress_visible = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Applies a throttled worker progress snapshot for `op_id`.
+    ///
+    /// Returns `false` (producing zero redraws) when `op_id` is stale or the operation has
+    /// already finished or entered the cancelling state.
+    pub fn apply_op_progress(&mut self, op_id: u64, progress: TransferProgress) -> bool {
+        let Some(op) = self.active_op.as_mut() else {
+            return false;
+        };
+        if op.op_id != op_id || op.cancelling {
+            return false;
+        }
+        op.progress_visible = true;
+        if let Some(batch) = op.progress.as_mut() {
+            batch.progress_visible = true;
+        }
+        if let Some(live) = op.live_progress.as_mut() {
+            live.bytes_done = progress.bytes_done;
+            live.bytes_total = progress.bytes_total;
+            live.files_done = progress.files_done;
+        }
+        true
+    }
+
+    fn allocate_op_id(&mut self) -> u64 {
+        let id = self.next_op_id;
+        self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
+        id
+    }
+
     /// Applies the outcome of a finished background file operation, refreshes affected panes,
     /// and drains any remaining queued transfers.
     pub fn finish_op_outcome(&mut self, outcome: OpOutcome, tx: &mut Tx) {
-        let (remaining, progress) = match self.active_op.take() {
-            Some(op) => (op.remaining, op.progress),
-            None => (VecDeque::new(), None),
+        let (remaining, progress, active_step, was_cancelling) = match self.active_op.take() {
+            Some(op) => {
+                let cancelling = op.cancelling
+                    || op
+                        .control
+                        .as_ref()
+                        .is_some_and(TransferControl::is_cancelled);
+                (op.remaining, op.progress, op.active_step, cancelling)
+            }
+            None => (VecDeque::new(), None, None, false),
         };
 
         match outcome {
             OpOutcome::Conflict(info) => {
+                if was_cancelling {
+                    self.finish_cancelled_batch(progress, active_step, tx);
+                    self.sync_standard_undo_menu();
+                    return;
+                }
                 let mut progress = progress.unwrap_or_else(|| BatchProgress::single(info.kind));
                 match progress.apply_all {
                     Some(BatchConflictAction::Skip) => {
@@ -696,7 +938,11 @@ impl AppState {
                 if kind == TransferKind::Move && !overwritten {
                     progress.recorded_moves.push(MoveRecord { src, dst });
                 }
-                self.advance_or_finish_batch(remaining, progress, Some(&dst_name), tx);
+                if was_cancelling && !remaining.is_empty() {
+                    self.finish_cancelled_batch(Some(progress), active_step, tx);
+                } else {
+                    self.advance_or_finish_batch(remaining, progress, Some(&dst_name), tx);
+                }
             }
             OpOutcome::Trashed { path } => {
                 self.clear_redo_history();
@@ -732,7 +978,9 @@ impl AppState {
                 }
             }
             OpOutcome::NoOp(msg) => {
-                if let Some(mut progress) = progress
+                if was_cancelling {
+                    self.finish_cancelled_batch(progress, active_step, tx);
+                } else if let Some(mut progress) = progress
                     && progress.is_batch()
                 {
                     progress.skipped += 1;
@@ -741,8 +989,13 @@ impl AppState {
                     self.status_notice = Some(msg);
                 }
             }
+            OpOutcome::Cancelled => {
+                self.finish_cancelled_batch(progress, active_step, tx);
+            }
             OpOutcome::Error(msg) => {
-                if let Some(mut progress) = progress
+                if was_cancelling {
+                    self.finish_cancelled_batch(progress, active_step, tx);
+                } else if let Some(mut progress) = progress
                     && progress.is_batch()
                 {
                     progress.errors.push(msg);
@@ -753,6 +1006,54 @@ impl AppState {
             }
         }
         self.sync_standard_undo_menu();
+    }
+
+    fn finish_cancelled_batch(
+        &mut self,
+        progress: Option<BatchProgress>,
+        active_step: Option<TransferItem>,
+        tx: &mut Tx,
+    ) {
+        let mut refreshed = [false, false];
+        if let Some(step) = active_step.as_ref() {
+            let src_parent = step.src.parent();
+            for (idx, side) in [(0, PaneSide::Left), (1, PaneSide::Right)] {
+                let cwd = self.pane(side).cwd.clone();
+                let in_dst = same_directory(&cwd, &step.dst_dir);
+                let in_src = src_parent.is_some_and(|dir| same_directory(&cwd, dir));
+                if in_dst || in_src {
+                    self.refresh_pane(side, None, tx);
+                    refreshed[idx] = true;
+                }
+            }
+        }
+
+        if let Some(progress) = progress {
+            if progress.completed > 0
+                && let Some(source_side) = progress.source_pane
+            {
+                self.pane_mut(source_side).clear_selection();
+                let idx = usize::from(source_side == PaneSide::Right);
+                if !refreshed[idx] {
+                    self.refresh_pane(source_side, None, tx);
+                }
+            }
+            if !progress.recorded_moves.is_empty() {
+                self.push_undo_entry(UndoEntry::Move(progress.recorded_moves));
+            }
+            if progress.completed > 0 {
+                let verb = progress.kind.past_tense().to_lowercase();
+                let count = progress.completed;
+                let noun = if count == 1 { "item" } else { "items" };
+                self.status_notice = Some(format!(
+                    "Operation cancelled ({count} {noun} {verb} before cancelling)"
+                ));
+            } else {
+                self.status_notice = Some("Operation cancelled".to_owned());
+            }
+        } else {
+            self.status_notice = Some("Operation cancelled".to_owned());
+        }
     }
 
     pub(super) fn ensure_not_busy(&mut self) -> bool {
@@ -803,26 +1104,53 @@ impl AppState {
         step: QueuedTransfer,
         resolution: Option<ConflictResolution>,
         remaining: VecDeque<QueuedTransfer>,
-        progress: BatchProgress,
+        mut progress: BatchProgress,
         tx: &mut Tx,
     ) {
         let name = path_display_name(&step.item.src);
+        let current_item = progress.current_item_index();
         let notice = if progress.is_batch() {
-            let current = (progress.completed + progress.skipped + progress.errors.len() + 1)
-                .min(progress.total);
             format!(
-                "{} {current}/{} \"{name}\"…",
+                "{} {current_item}/{} \"{name}\"…",
                 step.kind.progressive(),
                 progress.total
             )
         } else {
             format!("{} \"{name}\"…", step.kind.progressive())
         };
+
+        if !progress.progress_visible {
+            let remaining_delay = PROGRESS_SHOW_DELAY.saturating_sub(progress.started_at.elapsed());
+            if remaining_delay.is_zero() {
+                progress.progress_visible = true;
+            } else if self.app_handle.is_some() {
+                tx.wake_after(remaining_delay);
+            }
+        }
+
+        let op_id = self.allocate_op_id();
+        let control = TransferControl::new();
+        let worker_control = control.clone();
+        let batch_started_at = progress.started_at;
+        let live_progress = LiveOpProgress {
+            kind: step.kind,
+            entry_name: name,
+            current_item,
+            total_items: progress.total,
+            bytes_done: 0,
+            bytes_total: None,
+            files_done: 0,
+        };
+
         self.status_notice = Some(notice);
-        self.active_op = Some(ActiveOp {
+        self.active_op = Some(ActiveOp::for_transfer(
+            op_id,
             remaining,
-            progress: Some(progress),
-        });
+            progress,
+            step.item.clone(),
+            control,
+            live_progress,
+        ));
         self.sync_standard_undo_menu();
 
         let kind = step.kind;
@@ -830,7 +1158,14 @@ impl AppState {
         let dst_dir = step.item.dst_dir;
 
         let Some(handle) = self.app_handle.clone() else {
-            let outcome = ops::execute_transfer(kind, &src, &dst_dir, resolution);
+            let outcome = ops::execute_transfer_with_progress(
+                kind,
+                &src,
+                &dst_dir,
+                resolution,
+                &worker_control,
+                |_| {},
+            );
             self.finish_op_outcome(outcome, tx);
             return;
         };
@@ -840,7 +1175,28 @@ impl AppState {
             TransferKind::Move => "zeropane move",
         };
         let _ = rune::task::spawn(task_name, move || {
-            let outcome = ops::execute_transfer(kind, &src, &dst_dir, resolution);
+            let mut last_emit: Option<Instant> = None;
+            let outcome = ops::execute_transfer_with_progress(
+                kind,
+                &src,
+                &dst_dir,
+                resolution,
+                &worker_control,
+                |snap| {
+                    if worker_control.is_cancelled() {
+                        return;
+                    }
+                    if batch_started_at.elapsed() < PROGRESS_SHOW_DELAY {
+                        return;
+                    }
+                    if last_emit.is_some_and(|prev| prev.elapsed() < PROGRESS_EMIT_INTERVAL) {
+                        return;
+                    }
+                    last_emit = Some(Instant::now());
+                    let cloned = snap.clone();
+                    handle.update_if(move |state, _tx| state.apply_op_progress(op_id, cloned));
+                },
+            );
             handle.update_if(move |state, tx| {
                 state.finish_op_outcome(outcome, tx);
                 true

@@ -898,6 +898,10 @@ impl AppState {
                 true
             }
             Key::Escape if no_mods => {
+                if self.cancel_active_op() {
+                    self.clear_type_ahead();
+                    return true;
+                }
                 let had_type_ahead = self.type_ahead.take().is_some();
                 if self.preview.is_some() {
                     self.close_preview(tx);

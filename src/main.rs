@@ -30,12 +30,12 @@ use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{self, DiffMode};
 
 use crate::app::{
-    ActiveDragState, AppState, BatchProgress, ConflictPrompt, DragSourceItem, DropTarget,
-    ExternalDropState, FileDragPayload, HoveredDropTarget, NewFolderMeta, PathJumpMeta,
-    QueuedTransfer, QuickAccessItem, QuickAccessKind, RenameMeta,
+    ActiveDragState, ActiveOp, AppState, BatchProgress, ConflictPrompt, DragSourceItem, DropTarget,
+    ExternalDropState, FileDragPayload, HoveredDropTarget, LiveOpProgress, NewFolderMeta,
+    PathJumpMeta, QueuedTransfer, QuickAccessItem, QuickAccessKind, RenameMeta,
 };
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
-use crate::ops::{ConflictInfo, TransferItem, TransferKind};
+use crate::ops::{ConflictInfo, TransferControl, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{
     AnsiLogPreviewMeta, ArchiveEntry, ArchivePreview, DiffPreviewMeta, ImagePreview, ImageStatus,
@@ -982,6 +982,31 @@ fn scene_external_drop(state: &mut AppState) {
     state.right.bump_revision();
 }
 
+fn scene_op_progress(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let mut batch = BatchProgress::single(TransferKind::Copy);
+    batch.progress_visible = true;
+    state.active_op = Some(ActiveOp::for_transfer(
+        1,
+        VecDeque::new(),
+        batch,
+        TransferItem {
+            src: PathBuf::from("/Users/demo/Projects/zeropane/archive.iso"),
+            dst_dir: PathBuf::from("/Users/demo/Applications"),
+        },
+        TransferControl::new(),
+        LiveOpProgress {
+            kind: TransferKind::Copy,
+            entry_name: "archive.iso".to_owned(),
+            current_item: 1,
+            total_items: 1,
+            bytes_done: 900_000_000,
+            bytes_total: Some(2_000_000_000),
+            files_done: 0,
+        },
+    ));
+}
+
 fn scene_terminal_picker(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     state.terminal_app = TerminalPreference::Known(KnownTerminal::Ghostty);
@@ -1093,6 +1118,7 @@ fn main() {
             ("terminal-picker", scene_terminal_picker),
             ("drag-drop", scene_drag_drop),
             ("external-drop", scene_external_drop),
+            ("op-progress", scene_op_progress),
         ],
         ..AppSpec::new("zeropane", initial_window_size, fallback_state, ui::view)
     };
