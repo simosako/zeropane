@@ -120,8 +120,10 @@ impl AppState {
         self.diff_preview_state.set_wrap(self.preview_wrap);
         if let Some(preview) = self.preview.as_mut() {
             preview.revision = preview.revision.wrapping_add(1);
-            if self.preview_wrap {
-                tx.scroll_to_instant(preview.scroll_key(), 0.0, 0.0);
+            if !self.preview_wrap {
+                // Reset any horizontal offset left over from a previous unwrapped session when
+                // re-enabling horizontal scrolling, without disturbing the vertical reading anchor.
+                tx.scroll_to_x(preview.scroll_viewport_key(), 0.0);
             }
         }
         self.status_notice = Some(if self.preview_wrap {

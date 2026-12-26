@@ -1533,6 +1533,295 @@ fn quick_look_text_wrap_expands_rows_toggles_header_button_and_hides_for_metadat
 }
 
 #[test]
+fn quick_look_text_wrap_toggle_preserves_vertical_scroll_and_resets_horizontal_scroll() {
+    let mut rt = runtime(sample_state());
+    let entry = DirEntry::from_parts(
+        "long_source.rs".to_owned(),
+        PathBuf::from("/Users/demo/Projects/zeropane/src/long_source.rs"),
+        EntryKind::File,
+        Some(32_768),
+        "just now".to_owned(),
+    );
+    let mut source = String::new();
+    for i in 0..200 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut source,
+            format_args!(
+                "fn line_{i:03}() -> &'static str {{ \"a deliberately long line of Rust source code that wraps multiple times inside the Quick Look preview pane width for line {i:03}\" }}\n"
+            ),
+        );
+    }
+    let text_preview = crate::preview::highlight_text_source(
+        &source,
+        rune_highlights::Lang::from_name("rust").unwrap_or(rune_highlights::Lang::PLAIN),
+        source.len() as u64,
+        false,
+    );
+    rt.state.preview_wrap = false;
+    rt.state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &entry,
+        "Rust source file",
+        PreviewContent::Text(text_preview),
+    ));
+    rt.frame(0.0);
+
+    let scroll_key = "preview-right-scroll";
+    let viewport_rect = rect_of(&rt, scroll_key);
+
+    // Scroll deep into the file and horizontally right while Wrap is Off.
+    let target_y = 120.0 * f64::from(theme::CODE_LINE_HEIGHT);
+    rt.update(|_, tx| {
+        tx.scroll_to_instant_f64(scroll_key, 220.0, target_y);
+    });
+    rt.frame(0.0);
+    let (x_before, y_before) = rt
+        .scroll_offset_f64(scroll_key)
+        .expect("scroll offset before wrap on");
+    assert!(
+        x_before > 100.0,
+        "expected horizontal scroll > 100, got {x_before}"
+    );
+    assert!(
+        y_before > 1000.0,
+        "expected vertical scroll > 1000, got {y_before}"
+    );
+    let row_before = rect_of(&rt, "ql-120");
+    assert!(
+        row_before[1] >= viewport_rect[1] - 40.0
+            && row_before[1] <= viewport_rect[1] + viewport_rect[3],
+        "expected ql-120 visible before toggling wrap, viewport={viewport_rect:?}, row={row_before:?}"
+    );
+
+    // Toggle Wrap Off -> On: must keep the scrolled reading position instead of jumping to top,
+    // and must render wrapped lines cleanly from the left edge without horizontal clipping.
+    rt.click("quick-look-wrap");
+    rt.frame(0.0);
+    assert!(rt.state.preview_wrap);
+    let (_, y_after_on) = rt
+        .scroll_offset_f64(scroll_key)
+        .expect("scroll offset after wrap on");
+    assert!(
+        y_after_on > 1000.0,
+        "expected vertical scroll to stay near reading position after Wrap Off -> On, got y={y_after_on}"
+    );
+    let row_after_on = rect_of(&rt, "ql-120");
+    assert!(
+        row_after_on[1] >= viewport_rect[1] - 40.0
+            && row_after_on[1] <= viewport_rect[1] + viewport_rect[3],
+        "expected ql-120 to remain visible after Wrap Off -> On, viewport={viewport_rect:?}, row={row_after_on:?}"
+    );
+    assert!(
+        row_after_on[3] > theme::CODE_LINE_HEIGHT * 1.5,
+        "expected ql-120 to wrap onto multiple lines, got height {}",
+        row_after_on[3]
+    );
+    assert!(
+        (row_after_on[0] - (viewport_rect[0] + 16.0)).abs() <= 1.0,
+        "expected wrapped ql-120 aligned to left padding, viewport_x={}, row_x={}",
+        viewport_rect[0],
+        row_after_on[0]
+    );
+
+    // Toggle Wrap On -> Off: horizontal scroll must start cleanly at 0 (no stale x restored),
+    // and vertical reading position must remain preserved.
+    rt.click("quick-look-wrap");
+    rt.frame(0.0);
+    assert!(!rt.state.preview_wrap);
+    let (x_after_off, y_after_off) = rt
+        .scroll_offset_f64(scroll_key)
+        .expect("scroll offset after wrap off");
+    assert!(
+        x_after_off <= 1.0,
+        "expected horizontal scroll to be reset to 0 after Wrap Off -> On -> Off, got x={x_after_off}"
+    );
+    assert!(
+        y_after_off > 1000.0,
+        "expected vertical scroll to remain preserved after Wrap On -> Off, got y={y_after_off}"
+    );
+    let row_after_off = rect_of(&rt, "ql-120");
+    assert!(
+        row_after_off[1] >= viewport_rect[1] - 40.0
+            && row_after_off[1] <= viewport_rect[1] + viewport_rect[3],
+        "expected ql-120 to remain visible after Wrap On -> Off, viewport={viewport_rect:?}, row={row_after_off:?}"
+    );
+
+    // Scroll to the very bottom while Wrap is Off, then toggle Wrap Off -> On:
+    // reading position must stay near the bottom instead of jumping to top.
+    let (_, max_y_bottom) = rt
+        .scroll_max_f64(scroll_key)
+        .expect("max scroll before bottom test");
+    rt.update(|_, tx| {
+        tx.scroll_to_instant_f64(scroll_key, 180.0, max_y_bottom);
+    });
+    rt.frame(0.0);
+    rt.click("quick-look-wrap");
+    rt.frame(0.0);
+    assert!(rt.state.preview_wrap);
+    let (_, y_bottom_after_on) = rt
+        .scroll_offset_f64(scroll_key)
+        .expect("scroll offset after bottom wrap on");
+    assert!(
+        y_bottom_after_on > max_y_bottom * 0.5,
+        "expected bottom scroll position preserved after Wrap Off -> On, got y={y_bottom_after_on} (max_y_before={max_y_bottom})"
+    );
+}
+
+#[test]
+fn quick_look_diff_and_ansi_wrap_toggle_preserve_vertical_scroll_and_reset_horizontal_scroll() {
+    // 1. Diff preview: Wrap Off -> On preserves vertical scroll; On -> Off resets horizontal scroll.
+    let mut rt = runtime(sample_state());
+    let diff_entry = DirEntry::from_parts(
+        "large.diff".to_owned(),
+        PathBuf::from("/Users/demo/Projects/zeropane/large.diff"),
+        EntryKind::File,
+        Some(16_384),
+        "just now".to_owned(),
+    );
+    let mut patch = String::from(
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,120 +1,120 @@\n",
+    );
+    for i in 0..120 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut patch,
+            format_args!(
+                "+let diff_line_{i:03} = \"a deliberately long added line in a unified diff preview that exceeds the preview pane width so horizontal scrolling is active\";\n"
+            ),
+        );
+    }
+    let parsed = rune_kit_core::diff::parse(&patch);
+    rt.update(|s, _| {
+        s.preview_wrap = false;
+        s.diff_preview_state.set_files(parsed);
+        s.diff_preview_state.set_mode(DiffMode::Unified);
+        s.diff_preview_state.set_wrap(false);
+        s.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &diff_entry,
+            "Diff patch",
+            PreviewContent::Diff(DiffPreviewMeta {
+                file_count: 1,
+                additions: 120,
+                deletions: 0,
+                total_bytes: patch.len() as u64,
+                shown_bytes: patch.len(),
+                truncated: false,
+                mode: DiffMode::Unified,
+            }),
+        ));
+    });
+    rt.frame(0.0);
+
+    let diff_scroll_key = "preview-right-scroll/scroll";
+    rt.update(|_, tx| {
+        tx.scroll_to_instant_f64(diff_scroll_key, 200.0, 1400.0);
+    });
+    rt.frame(0.0);
+    let (dx_before, dy_before) = rt
+        .scroll_offset_f64(diff_scroll_key)
+        .expect("diff scroll offset before wrap on");
+    assert!(dx_before > 100.0, "expected diff x > 100, got {dx_before}");
+    assert!(dy_before > 800.0, "expected diff y > 800, got {dy_before}");
+
+    rt.click("quick-look-wrap");
+    rt.frame(0.0);
+    assert!(rt.state.preview_wrap);
+    let (_, dy_after_on) = rt
+        .scroll_offset_f64(diff_scroll_key)
+        .expect("diff scroll offset after wrap on");
+    assert!(
+        dy_after_on > 800.0,
+        "expected diff vertical scroll preserved after Wrap Off -> On, got y={dy_after_on}"
+    );
+
+    rt.click("quick-look-wrap");
+    rt.frame(0.0);
+    assert!(!rt.state.preview_wrap);
+    let (dx_after_off, dy_after_off) = rt
+        .scroll_offset_f64(diff_scroll_key)
+        .expect("diff scroll offset after wrap off");
+    assert!(
+        dx_after_off <= 1.0,
+        "expected diff horizontal scroll reset after Wrap On -> Off, got x={dx_after_off}"
+    );
+    assert!(
+        dy_after_off > 800.0,
+        "expected diff vertical scroll preserved after Wrap On -> Off, got y={dy_after_off}"
+    );
+
+    // 2. ANSI log preview: Wrap Off -> On preserves vertical scroll; On -> Off resets horizontal scroll.
+    let mut rt_ansi = runtime(sample_state());
+    let log_entry = DirEntry::from_parts(
+        "build.ansi".to_owned(),
+        PathBuf::from("/Users/demo/Projects/zeropane/build.ansi"),
+        EntryKind::File,
+        Some(16_384),
+        "just now".to_owned(),
+    );
+    let mut log_text = String::new();
+    for i in 0..120 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut log_text,
+            format_args!(
+                "\x1b[1;32mINFO\x1b[0m [{i:03}] a deliberately long ANSI-colored build log line that exceeds the preview pane width so horizontal scrolling is active\n"
+            ),
+        );
+    }
+    rt_ansi.update(|s, _| {
+        s.preview_wrap = false;
+        s.ansi_log_state = rune_kit_core::ansi_log::AnsiLog::parse(&log_text);
+        s.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &log_entry,
+            "ANSI log",
+            PreviewContent::AnsiLog(AnsiLogPreviewMeta {
+                total_bytes: log_text.len() as u64,
+                shown_bytes: log_text.len(),
+                truncated: false,
+            }),
+        ));
+    });
+    rt_ansi.frame(0.0);
+
+    let ansi_scroll_key = "preview-right-scroll/scroll";
+    rt_ansi.update(|_, tx| {
+        tx.scroll_to_instant_f64(ansi_scroll_key, 200.0, 1400.0);
+    });
+    rt_ansi.frame(0.0);
+    let (ax_before, ay_before) = rt_ansi
+        .scroll_offset_f64(ansi_scroll_key)
+        .expect("ansi scroll offset before wrap on");
+    assert!(ax_before > 100.0, "expected ansi x > 100, got {ax_before}");
+    assert!(ay_before > 800.0, "expected ansi y > 800, got {ay_before}");
+
+    rt_ansi.click("quick-look-wrap");
+    rt_ansi.frame(0.0);
+    assert!(rt_ansi.state.preview_wrap);
+    let (_, ay_after_on) = rt_ansi
+        .scroll_offset_f64(ansi_scroll_key)
+        .expect("ansi scroll offset after wrap on");
+    assert!(
+        ay_after_on > 800.0,
+        "expected ansi vertical scroll preserved after Wrap Off -> On, got y={ay_after_on}"
+    );
+
+    rt_ansi.click("quick-look-wrap");
+    rt_ansi.frame(0.0);
+    assert!(!rt_ansi.state.preview_wrap);
+    let (ax_after_off, ay_after_off) = rt_ansi
+        .scroll_offset_f64(ansi_scroll_key)
+        .expect("ansi scroll offset after wrap off");
+    assert!(
+        ax_after_off <= 1.0,
+        "expected ansi horizontal scroll reset after Wrap On -> Off, got x={ax_after_off}"
+    );
+    assert!(
+        ay_after_off > 800.0,
+        "expected ansi vertical scroll preserved after Wrap On -> Off, got y={ay_after_off}"
+    );
+}
+
+#[test]
 fn quick_look_pdf_body_renders_pagination_buttons_hides_wrap_and_handles_single_page() {
     let mut rt = runtime(sample_state());
     let entry = DirEntry::from_parts(
