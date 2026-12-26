@@ -4,10 +4,10 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rune::{ClipboardContent, StandardUndoItem, StandardUndoState, Tx};
+use rune::{AppHandle, ClipboardContent, StandardUndoItem, StandardUndoState, Tx};
 
 use crate::archive;
-use crate::fs::{self, EntryKind};
+use crate::fs::{self, DirEntry, EntryKind, entry_display_name};
 use crate::ops::{
     self, ConflictInfo, ConflictResolution, HistoryFailure, HistoryFailureKind, HistoryOutcome,
     MoveRecord, OpOutcome, TransferControl, TransferItem, TransferKind, TransferProgress,
@@ -16,7 +16,8 @@ use crate::ops::{
 use crate::pane::{PaneLoadState, PaneSide};
 
 use super::{
-    AppState, MAX_UNDO_HISTORY, path_is_same_or_descendant, rewrite_path_prefix, same_directory,
+    AppState, MAX_UNDO_HISTORY, pane_side_index, path_is_same_or_descendant, rewrite_path_prefix,
+    same_directory,
 };
 
 /// Delay before revealing the status-bar progress bar and `Cancel` button so fast APFS clones
@@ -248,6 +249,7 @@ pub struct ActiveOp {
     pub remaining: VecDeque<QueuedTransfer>,
     pub progress: Option<BatchProgress>,
     pub active_step: Option<TransferItem>,
+    pub source_pane: Option<PaneSide>,
     pub control: Option<TransferControl>,
     pub started_at: Instant,
     pub progress_visible: bool,
@@ -257,11 +259,16 @@ pub struct ActiveOp {
 
 impl ActiveOp {
     pub(super) fn single() -> Self {
+        Self::single_for_pane(None)
+    }
+
+    pub(super) fn single_for_pane(source_pane: Option<PaneSide>) -> Self {
         Self {
             op_id: 0,
             remaining: VecDeque::new(),
             progress: None,
             active_step: None,
+            source_pane,
             control: None,
             started_at: Instant::now(),
             progress_visible: false,
@@ -283,11 +290,13 @@ impl ActiveOp {
     ) -> Self {
         let started_at = progress.started_at;
         let progress_visible = progress.progress_visible;
+        let source_pane = progress.source_pane;
         Self {
             op_id,
             remaining,
             progress: Some(progress),
             active_step: Some(active_step),
+            source_pane,
             control: Some(control),
             started_at,
             progress_visible,
@@ -309,12 +318,18 @@ impl ActiveOp {
             remaining: VecDeque::new(),
             progress: None,
             active_step: None,
+            source_pane: None,
             control: Some(control),
             started_at: Instant::now(),
             progress_visible,
             cancelling: false,
             live_progress: Some(live_progress),
         }
+    }
+
+    fn with_source_pane(mut self, source_pane: PaneSide) -> Self {
+        self.source_pane = Some(source_pane);
+        self
     }
 
     /// Returns `true` when the status bar should display the compact progress track and Cancel
@@ -361,6 +376,7 @@ impl ConflictPrompt {
 }
 
 impl AppState {
+    /// Computes native macOS `Edit -> Undo` / `Edit -> Redo` enablement and Finder-style titles
     /// (used when no editable text field has keyboard focus).
     #[must_use]
     pub fn standard_undo_state(&self) -> StandardUndoState {
@@ -399,13 +415,11 @@ impl AppState {
         }
     }
 
-    /// Initiates a cross-pane copy (`F5`) or move (`F6`) from the active pane to the opposite pane,
-    /// operating on all multi-selected entries (or the focused entry) in display order.
-    pub fn trigger_cross_pane_transfer(&mut self, kind: TransferKind, tx: &mut Tx) {
-        self.clear_type_ahead();
-        if !self.ensure_not_busy() {
-            return;
-        }
+    fn active_action_targets_or_notice(
+        &mut self,
+        parent_verb: &str,
+        empty_notice: &str,
+    ) -> Option<Vec<DirEntry>> {
         let targets = self.active_pane().action_targets();
         if targets.is_empty() {
             if self
@@ -413,15 +427,27 @@ impl AppState {
                 .selected_entry()
                 .is_some_and(|entry| entry.kind == EntryKind::Parent)
             {
-                self.status_notice = Some(format!(
-                    "Cannot {} parent directory (..)",
-                    kind.infinitive()
-                ));
+                self.status_notice = Some(format!("Cannot {parent_verb} parent directory (..)"));
             } else {
-                self.status_notice = Some("No item selected".to_owned());
+                self.status_notice = Some(empty_notice.to_owned());
             }
+            return None;
+        }
+        Some(targets)
+    }
+
+    /// Initiates a cross-pane copy (`F5`) or move (`F6`) from the active pane to the opposite pane,
+    /// operating on all multi-selected entries (or the focused entry) in display order.
+    pub fn trigger_cross_pane_transfer(&mut self, kind: TransferKind, tx: &mut Tx) {
+        self.clear_type_ahead();
+        if !self.ensure_not_busy() {
             return;
         }
+        let Some(targets) =
+            self.active_action_targets_or_notice(kind.infinitive(), "No item selected")
+        else {
+            return;
+        };
         let dst_dir = self.pane(self.active.opposite()).cwd.clone();
         let queue: VecDeque<QueuedTransfer> = targets
             .into_iter()
@@ -439,6 +465,9 @@ impl AppState {
     /// Compresses the active pane's selected entry (or all multi-selected entries) into a
     /// Finder-compatible `.zip` archive in the active pane's current directory off the UI thread.
     pub fn trigger_compress_selected(&mut self, tx: &mut Tx) {
+        if self.window_closed {
+            return;
+        }
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
@@ -447,20 +476,12 @@ impl AppState {
             self.status_notice = Some("Cannot compress in an unreadable folder".to_owned());
             return;
         }
-        let targets = self.active_pane().action_targets();
-        if targets.is_empty() {
-            if self
-                .active_pane()
-                .selected_entry()
-                .is_some_and(|entry| entry.kind == EntryKind::Parent)
-            {
-                self.status_notice = Some("Cannot compress parent directory (..)".to_owned());
-            } else {
-                self.status_notice = Some("No item selected".to_owned());
-            }
+        let Some(targets) = self.active_action_targets_or_notice("compress", "No item selected")
+        else {
             return;
-        }
+        };
 
+        let source_pane = self.active;
         let sources: Vec<PathBuf> = targets.iter().map(|entry| entry.path.clone()).collect();
         let dst_dir = self.active_pane().cwd.clone();
         let total_items = sources.len();
@@ -484,7 +505,10 @@ impl AppState {
         }
 
         self.status_notice = Some(notice);
-        self.active_op = Some(ActiveOp::for_archive(op_id, control, live_progress, false));
+        self.active_op = Some(
+            ActiveOp::for_archive(op_id, control, live_progress, false)
+                .with_source_pane(source_pane),
+        );
         self.sync_standard_undo_menu();
 
         let started_at = Instant::now();
@@ -500,25 +524,12 @@ impl AppState {
         };
 
         let _ = rune::task::spawn("zeropane compress", move || {
-            let mut last_emit: Option<Instant> = None;
+            let mut emit = make_progress_emitter(&handle, op_id, &worker_control, started_at);
             let outcome = archive::compress_entries_with_progress(
                 &sources,
                 &dst_dir,
                 &worker_control,
-                |snap| {
-                    if worker_control.is_cancelled() {
-                        return;
-                    }
-                    if started_at.elapsed() < PROGRESS_SHOW_DELAY {
-                        return;
-                    }
-                    if last_emit.is_some_and(|prev| prev.elapsed() < PROGRESS_EMIT_INTERVAL) {
-                        return;
-                    }
-                    last_emit = Some(Instant::now());
-                    let cloned = snap.clone();
-                    handle.update_if(move |state, _tx| state.apply_op_progress(op_id, cloned));
-                },
+                |snap| emit(snap),
             );
             handle.update_if(move |state, tx| {
                 state.finish_op_outcome(outcome, tx);
@@ -529,6 +540,9 @@ impl AppState {
 
     /// Extracts the active pane's single selected `.zip` archive in place off the UI thread.
     pub fn trigger_extract_selected(&mut self, tx: &mut Tx) {
+        if self.window_closed {
+            return;
+        }
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
@@ -537,19 +551,11 @@ impl AppState {
             self.status_notice = Some("Cannot extract in an unreadable folder".to_owned());
             return;
         }
-        let targets = self.active_pane().action_targets();
-        if targets.is_empty() {
-            if self
-                .active_pane()
-                .selected_entry()
-                .is_some_and(|entry| entry.kind == EntryKind::Parent)
-            {
-                self.status_notice = Some("Cannot extract parent directory (..)".to_owned());
-            } else {
-                self.status_notice = Some("No .zip archive selected".to_owned());
-            }
+        let Some(targets) =
+            self.active_action_targets_or_notice("extract", "No .zip archive selected")
+        else {
             return;
-        }
+        };
         if targets.len() != 1 {
             self.status_notice = Some("Select a single .zip archive to extract".to_owned());
             return;
@@ -561,6 +567,7 @@ impl AppState {
             return;
         }
 
+        let source_pane = self.active;
         let archive_path = entry.path.clone();
         let live_progress = LiveOpProgress {
             kind: OpProgressKind::Extract,
@@ -581,7 +588,10 @@ impl AppState {
         }
 
         self.status_notice = Some(notice);
-        self.active_op = Some(ActiveOp::for_archive(op_id, control, live_progress, false));
+        self.active_op = Some(
+            ActiveOp::for_archive(op_id, control, live_progress, false)
+                .with_source_pane(source_pane),
+        );
         self.sync_standard_undo_menu();
 
         let started_at = Instant::now();
@@ -593,21 +603,10 @@ impl AppState {
         };
 
         let _ = rune::task::spawn("zeropane extract", move || {
-            let mut last_emit: Option<Instant> = None;
+            let mut emit = make_progress_emitter(&handle, op_id, &worker_control, started_at);
             let outcome =
                 archive::extract_archive_with_progress(&archive_path, &worker_control, |snap| {
-                    if worker_control.is_cancelled() {
-                        return;
-                    }
-                    if started_at.elapsed() < PROGRESS_SHOW_DELAY {
-                        return;
-                    }
-                    if last_emit.is_some_and(|prev| prev.elapsed() < PROGRESS_EMIT_INTERVAL) {
-                        return;
-                    }
-                    last_emit = Some(Instant::now());
-                    let cloned = snap.clone();
-                    handle.update_if(move |state, _tx| state.apply_op_progress(op_id, cloned));
+                    emit(snap);
                 });
             handle.update_if(move |state, tx| {
                 state.finish_op_outcome(outcome, tx);
@@ -628,10 +627,11 @@ impl AppState {
             return;
         }
 
+        let source_pane = self.active;
         if targets.len() == 1 {
             let entry = &targets[0];
             self.status_notice = Some(format!("Moving \"{}\" to Trash…", entry.name));
-            self.active_op = Some(ActiveOp::single());
+            self.active_op = Some(ActiveOp::single_for_pane(Some(source_pane)));
             self.sync_standard_undo_menu();
 
             let Some(handle) = self.app_handle.clone() else {
@@ -651,7 +651,7 @@ impl AppState {
 
         let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
         self.status_notice = Some(format!("Moving {} items to Trash…", paths.len()));
-        self.active_op = Some(ActiveOp::single());
+        self.active_op = Some(ActiveOp::single_for_pane(Some(source_pane)));
         self.sync_standard_undo_menu();
 
         let Some(handle) = self.app_handle.clone() else {
@@ -671,19 +671,9 @@ impl AppState {
     /// to the system clipboard (`⌘C`).
     pub fn copy_selected_to_clipboard(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
-        let targets = self.active_pane().action_targets();
-        if targets.is_empty() {
-            if self
-                .active_pane()
-                .selected_entry()
-                .is_some_and(|entry| entry.kind == EntryKind::Parent)
-            {
-                self.status_notice = Some("Cannot copy parent directory (..)".to_owned());
-            } else {
-                self.status_notice = Some("No item selected".to_owned());
-            }
+        let Some(targets) = self.active_action_targets_or_notice("copy", "No item selected") else {
             return;
-        }
+        };
 
         if targets.len() == 1 {
             let entry = &targets[0];
@@ -939,7 +929,7 @@ impl AppState {
                         UndoDirection::Undo => &moved[0].src,
                         UndoDirection::Redo => &moved[0].dst,
                     };
-                    path_display_name(target)
+                    entry_display_name(target)
                 });
                 self.push_opposite_history(direction, UndoEntry::Move(moved));
 
@@ -954,13 +944,13 @@ impl AppState {
                 });
             }
             HistoryOutcome::Renamed { from, to } => {
-                let to_name = path_display_name(&to);
+                let to_name = entry_display_name(&to);
                 self.refresh_panes_after_rename(&from, &to, &to_name, tx);
                 self.push_opposite_history(direction, entry);
                 self.status_notice = Some(format!("{past} rename to \"{to_name}\""));
             }
             HistoryOutcome::RemovedFolder { path } => {
-                let name = path_display_name(&path);
+                let name = entry_display_name(&path);
                 for side in [PaneSide::Left, PaneSide::Right] {
                     let cwd = self.pane(side).cwd.clone();
                     if path.parent().is_some_and(|dir| same_directory(&cwd, dir))
@@ -974,7 +964,7 @@ impl AppState {
                 self.status_notice = Some(format!("{past} new folder \"{name}\""));
             }
             HistoryOutcome::RecreatedFolder { path } => {
-                let name = path_display_name(&path);
+                let name = entry_display_name(&path);
                 self.refresh_panes_after_create(&path, &name, tx);
                 self.push_opposite_history(direction, entry);
                 self.status_notice = Some(format!("{past} new folder \"{name}\""));
@@ -1047,13 +1037,18 @@ impl AppState {
     /// Returns `true` only on the single transition from hidden to visible so settled windows and
     /// already-visible transfers never cause spurious redraws.
     pub(super) fn poll_op_progress(&mut self) -> bool {
+        self.poll_op_progress_at(Instant::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::poll_op_progress`].
+    pub(crate) fn poll_op_progress_at(&mut self, now: Instant) -> bool {
         let Some(op) = self.active_op.as_mut() else {
             return false;
         };
         if op.control.is_none() || op.progress_visible {
             return false;
         }
-        if op.started_at.elapsed() >= PROGRESS_SHOW_DELAY {
+        if now.saturating_duration_since(op.started_at) >= PROGRESS_SHOW_DELAY {
             op.progress_visible = true;
             if let Some(batch) = op.progress.as_mut() {
                 batch.progress_visible = true;
@@ -1067,7 +1062,7 @@ impl AppState {
     ///
     /// Returns `false` (producing zero redraws) when `op_id` is stale or the operation has
     /// already finished or entered the cancelling state.
-    pub fn apply_op_progress(&mut self, op_id: u64, progress: TransferProgress) -> bool {
+    pub fn apply_op_progress(&mut self, op_id: u64, progress: &TransferProgress) -> bool {
         let Some(op) = self.active_op.as_mut() else {
             return false;
         };
@@ -1095,7 +1090,7 @@ impl AppState {
     /// Applies the outcome of a finished background file operation, refreshes affected panes,
     /// and drains any remaining queued transfers.
     pub fn finish_op_outcome(&mut self, outcome: OpOutcome, tx: &mut Tx) {
-        let (remaining, progress, active_step, was_cancelling, live_entry_name) =
+        let (remaining, progress, active_step, source_pane, was_cancelling, live_entry_name) =
             match self.active_op.take() {
                 Some(op) => {
                     let cancelling = op.cancelling
@@ -1108,17 +1103,18 @@ impl AppState {
                         op.remaining,
                         op.progress,
                         op.active_step,
+                        op.source_pane,
                         cancelling,
                         entry_name,
                     )
                 }
-                None => (VecDeque::new(), None, None, false, None),
+                None => (VecDeque::new(), None, None, None, false, None),
             };
 
         match outcome {
             OpOutcome::Conflict(info) => {
                 if was_cancelling {
-                    self.finish_cancelled_batch(progress, active_step, tx);
+                    self.finish_cancelled_batch(progress, active_step.as_ref(), tx);
                     self.sync_standard_undo_menu();
                     return;
                 }
@@ -1170,7 +1166,7 @@ impl AppState {
                     None => {}
                 }
 
-                self.dismiss_inline_editors(tx);
+                self.dismiss_transient_ui(tx);
                 self.pending_conflict = Some(ConflictPrompt {
                     info,
                     remaining,
@@ -1186,28 +1182,30 @@ impl AppState {
                 overwritten,
             } => {
                 self.clear_redo_history();
-                let dst_name = path_display_name(&dst);
-                self.refresh_panes_after_transfer(kind, &src, &dst, tx);
+                let dst_name = entry_display_name(&dst);
+                self.refresh_panes_after_transfer(kind, &src, &dst, overwritten, tx);
                 let mut progress = progress.unwrap_or_else(|| BatchProgress::single(kind));
                 progress.completed += 1;
                 if kind == TransferKind::Move && !overwritten {
                     progress.recorded_moves.push(MoveRecord { src, dst });
                 }
                 if was_cancelling && !remaining.is_empty() {
-                    self.finish_cancelled_batch(Some(progress), active_step, tx);
+                    self.finish_cancelled_batch(Some(progress), active_step.as_ref(), tx);
                 } else {
                     self.advance_or_finish_batch(remaining, progress, Some(&dst_name), tx);
                 }
             }
             OpOutcome::Trashed { path } => {
                 self.clear_redo_history();
-                let name = path_display_name(&path);
-                self.active_pane_mut().clear_selection();
+                let name = entry_display_name(&path);
+                self.pane_mut(source_pane.unwrap_or(self.active))
+                    .clear_selection();
                 self.refresh_panes_after_removal(&path, tx);
                 self.status_notice = Some(format!("Moved \"{name}\" to Trash"));
             }
             OpOutcome::TrashedBatch { trashed, errors } => {
-                self.active_pane_mut().clear_selection();
+                self.pane_mut(source_pane.unwrap_or(self.active))
+                    .clear_selection();
                 if !trashed.is_empty() {
                     self.clear_redo_history();
                     self.refresh_panes_after_batch_removal(&trashed, tx);
@@ -1215,13 +1213,13 @@ impl AppState {
                 self.status_notice = Some(format_trash_batch_summary(&trashed, &errors));
             }
             OpOutcome::Renamed { old_path, new_path } => {
-                let new_name = path_display_name(&new_path);
+                let new_name = entry_display_name(&new_path);
                 self.refresh_panes_after_rename(&old_path, &new_path, &new_name, tx);
                 self.push_undo_entry(UndoEntry::Rename { old_path, new_path });
                 self.status_notice = Some(format!("Renamed to \"{new_name}\""));
             }
             OpOutcome::CreatedFolder { path } => {
-                let folder_name = path_display_name(&path);
+                let folder_name = entry_display_name(&path);
                 self.refresh_panes_after_create(&path, &folder_name, tx);
                 self.push_undo_entry(UndoEntry::CreateFolder { path });
                 if folder_name.starts_with('.') && !self.show_hidden {
@@ -1237,8 +1235,9 @@ impl AppState {
                 item_count,
             } => {
                 self.clear_redo_history();
-                self.active_pane_mut().clear_selection();
-                let out_name = path_display_name(&output_path);
+                self.pane_mut(source_pane.unwrap_or(self.active))
+                    .clear_selection();
+                let out_name = entry_display_name(&output_path);
                 self.refresh_panes_after_create(&output_path, &out_name, tx);
                 self.status_notice = Some(if item_count > 1 {
                     format!("Compressed {item_count} items to \"{out_name}\"")
@@ -1253,14 +1252,14 @@ impl AppState {
                 archive_name,
             } => {
                 self.clear_redo_history();
-                let out_name = path_display_name(&output_path);
+                let out_name = entry_display_name(&output_path);
                 self.refresh_panes_after_create(&output_path, &out_name, tx);
                 self.status_notice =
                     Some(format!("Extracted \"{archive_name}\" to \"{out_name}\""));
             }
             OpOutcome::NoOp(msg) => {
                 if was_cancelling {
-                    self.finish_cancelled_batch(progress, active_step, tx);
+                    self.finish_cancelled_batch(progress, active_step.as_ref(), tx);
                 } else if let Some(mut progress) = progress
                     && progress.is_batch()
                 {
@@ -1271,11 +1270,11 @@ impl AppState {
                 }
             }
             OpOutcome::Cancelled => {
-                self.finish_cancelled_batch(progress, active_step, tx);
+                self.finish_cancelled_batch(progress, active_step.as_ref(), tx);
             }
             OpOutcome::Error(msg) => {
                 if was_cancelling {
-                    self.finish_cancelled_batch(progress, active_step, tx);
+                    self.finish_cancelled_batch(progress, active_step.as_ref(), tx);
                 } else if let Some(mut progress) = progress
                     && progress.is_batch()
                 {
@@ -1287,16 +1286,17 @@ impl AppState {
             }
         }
         self.sync_standard_undo_menu();
+        self.flush_deferred_watch_refresh(tx);
     }
 
     fn finish_cancelled_batch(
         &mut self,
         progress: Option<BatchProgress>,
-        active_step: Option<TransferItem>,
+        active_step: Option<&TransferItem>,
         tx: &mut Tx,
     ) {
         let mut refreshed = [false, false];
-        if let Some(step) = active_step.as_ref() {
+        if let Some(step) = active_step {
             let src_parent = step.src.parent();
             for (idx, side) in [(0, PaneSide::Left), (1, PaneSide::Right)] {
                 let cwd = self.pane(side).cwd.clone();
@@ -1314,7 +1314,7 @@ impl AppState {
                 && let Some(source_side) = progress.source_pane
             {
                 self.pane_mut(source_side).clear_selection();
-                let idx = usize::from(source_side == PaneSide::Right);
+                let idx = pane_side_index(source_side);
                 if !refreshed[idx] {
                     self.refresh_pane(source_side, None, tx);
                 }
@@ -1388,7 +1388,7 @@ impl AppState {
         mut progress: BatchProgress,
         tx: &mut Tx,
     ) {
-        let name = path_display_name(&step.item.src);
+        let name = entry_display_name(&step.item.src);
         let current_item = progress.current_item_index();
         let notice = if progress.is_batch() {
             format!(
@@ -1456,27 +1456,14 @@ impl AppState {
             TransferKind::Move => "zeropane move",
         };
         let _ = rune::task::spawn(task_name, move || {
-            let mut last_emit: Option<Instant> = None;
+            let mut emit = make_progress_emitter(&handle, op_id, &worker_control, batch_started_at);
             let outcome = ops::execute_transfer_with_progress(
                 kind,
                 &src,
                 &dst_dir,
                 resolution,
                 &worker_control,
-                |snap| {
-                    if worker_control.is_cancelled() {
-                        return;
-                    }
-                    if batch_started_at.elapsed() < PROGRESS_SHOW_DELAY {
-                        return;
-                    }
-                    if last_emit.is_some_and(|prev| prev.elapsed() < PROGRESS_EMIT_INTERVAL) {
-                        return;
-                    }
-                    last_emit = Some(Instant::now());
-                    let cloned = snap.clone();
-                    handle.update_if(move |state, _tx| state.apply_op_progress(op_id, cloned));
-                },
+                |snap| emit(snap),
             );
             handle.update_if(move |state, tx| {
                 state.finish_op_outcome(outcome, tx);
@@ -1490,11 +1477,17 @@ impl AppState {
         kind: TransferKind,
         src: &Path,
         dst: &Path,
+        overwritten: bool,
         tx: &mut Tx,
     ) {
         let src_parent = src.parent();
         let dst_parent = dst.parent();
         let dst_name = dst.file_name().map(|n| n.to_string_lossy().into_owned());
+        let force_preview = overwritten
+            || self
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.source_path == dst || p.source_path == src);
 
         for side in [PaneSide::Left, PaneSide::Right] {
             let cwd = self.pane(side).cwd.clone();
@@ -1504,9 +1497,19 @@ impl AppState {
             let inside_moved = kind == TransferKind::Move && path_is_same_or_descendant(&cwd, src);
 
             if in_dst {
-                self.refresh_pane(side, dst_name.clone(), tx);
+                self.refresh_pane_with_options(
+                    side,
+                    dst_name.clone(),
+                    force_preview && side == self.active,
+                    tx,
+                );
             } else if in_src_parent || inside_moved {
-                self.refresh_pane(side, None, tx);
+                self.refresh_pane_with_options(
+                    side,
+                    None,
+                    force_preview && side == self.active,
+                    tx,
+                );
             }
         }
     }
@@ -1542,6 +1545,7 @@ impl AppState {
         tx: &mut Tx,
     ) {
         let parent = new_path.parent();
+        let mut cwd_changed = false;
         for side in [PaneSide::Left, PaneSide::Right] {
             self.pane_mut(side)
                 .rewrite_history_prefix(|dir| rewrite_path_prefix(dir, old_path, new_path));
@@ -1549,9 +1553,16 @@ impl AppState {
             if parent.is_some_and(|dir| same_directory(&cwd, dir)) {
                 self.refresh_pane(side, Some(new_name.to_owned()), tx);
             } else if let Some(updated_cwd) = rewrite_path_prefix(&cwd, old_path, new_path) {
-                self.pane_mut(side).cwd = updated_cwd;
+                let pane = self.pane_mut(side);
+                pane.cwd = updated_cwd;
+                pane.canonical_cwd = None;
+                pane.dev_id = None;
+                cwd_changed = true;
                 self.refresh_pane(side, None, tx);
             }
+        }
+        if cwd_changed {
+            self.sync_directory_watcher();
         }
     }
 
@@ -1571,6 +1582,31 @@ impl AppState {
     }
 }
 
+/// Creates a throttled progress-emitting callback shared by background transfer, compress, and
+/// extract workers.
+fn make_progress_emitter<'a>(
+    handle: &'a AppHandle<AppState>,
+    op_id: u64,
+    control: &'a TransferControl,
+    started_at: Instant,
+) -> impl FnMut(&TransferProgress) + 'a {
+    let mut last_emit: Option<Instant> = None;
+    move |snap: &TransferProgress| {
+        if control.is_cancelled() {
+            return;
+        }
+        if started_at.elapsed() < PROGRESS_SHOW_DELAY {
+            return;
+        }
+        if last_emit.is_some_and(|prev| prev.elapsed() < PROGRESS_EMIT_INTERVAL) {
+            return;
+        }
+        last_emit = Some(Instant::now());
+        let cloned = snap.clone();
+        handle.update_if(move |state, _tx| state.apply_op_progress(op_id, &cloned));
+    }
+}
+
 fn format_history_busy_notice(direction: UndoDirection, entry: &UndoEntry) -> String {
     let verb = direction.progressive();
     match entry {
@@ -1580,7 +1616,7 @@ fn format_history_busy_notice(direction: UndoDirection, entry: &UndoEntry) -> St
                     UndoDirection::Undo => &only.dst,
                     UndoDirection::Redo => &only.src,
                 };
-                format!("{verb} move of \"{}\"…", path_display_name(path))
+                format!("{verb} move of \"{}\"…", entry_display_name(path))
             }
             many => format!("{verb} move of {} items…", many.len()),
         },
@@ -1589,10 +1625,10 @@ fn format_history_busy_notice(direction: UndoDirection, entry: &UndoEntry) -> St
                 UndoDirection::Undo => new_path,
                 UndoDirection::Redo => old_path,
             };
-            format!("{verb} rename of \"{}\"…", path_display_name(path))
+            format!("{verb} rename of \"{}\"…", entry_display_name(path))
         }
         UndoEntry::CreateFolder { path } => {
-            format!("{verb} new folder \"{}\"…", path_display_name(path))
+            format!("{verb} new folder \"{}\"…", entry_display_name(path))
         }
     }
 }
@@ -1691,18 +1727,12 @@ fn format_batch_transfer_summary(progress: &BatchProgress, last_dst_name: Option
     }
 }
 
-fn path_display_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
-}
-
 fn format_trash_batch_summary(trashed: &[PathBuf], errors: &[String]) -> String {
     let noun = |n: usize| if n == 1 { "item" } else { "items" };
     if errors.is_empty() {
         return match trashed.len() {
             0 => "No items moved to Trash".to_owned(),
-            1 => format!("Moved \"{}\" to Trash", path_display_name(&trashed[0])),
+            1 => format!("Moved \"{}\" to Trash", entry_display_name(&trashed[0])),
             n => format!("Moved {n} items to Trash"),
         };
     }

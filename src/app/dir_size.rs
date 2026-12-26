@@ -198,10 +198,9 @@ impl AppState {
 
         let targets: Vec<PathBuf> = self
             .pane(side)
-            .action_targets()
-            .into_iter()
+            .action_target_entries()
             .filter(|entry| matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle))
-            .map(|entry| entry.path)
+            .map(|entry| entry.path.clone())
             .collect();
         if targets.is_empty() {
             return false;
@@ -242,7 +241,7 @@ impl AppState {
                 match result {
                     Some(entries) if !worker_control.is_cancelled() => {
                         handle.update_if(move |s, tx| {
-                            s.finish_selected_dir_sizes(side, load_gen, job_id, entries, tx)
+                            s.finish_selected_dir_sizes(side, load_gen, job_id, &entries, tx)
                         });
                     }
                     _ => {
@@ -253,7 +252,7 @@ impl AppState {
         } else if targets.iter().all(|path| path.exists())
             && let Some(entries) = dir_size::calculate_entries_sizes(&targets, &control, |_| {})
         {
-            let _ = self.finish_selected_dir_sizes(side, load_gen, job_id, entries, tx);
+            let _ = self.finish_selected_dir_sizes(side, load_gen, job_id, &entries, tx);
         }
 
         true
@@ -286,6 +285,25 @@ impl AppState {
         job.reveal_progress && side == self.active
     }
 
+    fn take_valid_pane_size_job(
+        &mut self,
+        side: PaneSide,
+        expected_load_gen: u64,
+        job_id: u64,
+    ) -> bool {
+        let idx = pane_side_index(side);
+        let valid = self.pane(side).load_gen == expected_load_gen
+            && self.pane_size_jobs[idx].as_ref().is_some_and(|job| {
+                job.job_id == job_id
+                    && job.pane_load_gen == expected_load_gen
+                    && !job.control.is_cancelled()
+            });
+        if valid {
+            self.pane_size_jobs[idx] = None;
+        }
+        valid
+    }
+
     /// Applies a completed full-pane directory size result when generation and job ID still match.
     pub fn finish_pane_dir_size(
         &mut self,
@@ -295,17 +313,9 @@ impl AppState {
         result: PaneDirSizeResult,
         tx: &mut Tx,
     ) -> bool {
-        let idx = pane_side_index(side);
-        let valid = self.pane(side).load_gen == expected_load_gen
-            && self.pane_size_jobs[idx].as_ref().is_some_and(|job| {
-                job.job_id == job_id
-                    && job.pane_load_gen == expected_load_gen
-                    && !job.control.is_cancelled()
-            });
-        if !valid {
+        if !self.take_valid_pane_size_job(side, expected_load_gen, job_id) {
             return false;
         }
-        self.pane_size_jobs[idx] = None;
         self.pane_mut(side).apply_pane_dir_size(result);
         if side == self.active {
             self.sync_active_scroll(tx);
@@ -321,21 +331,13 @@ impl AppState {
         side: PaneSide,
         expected_load_gen: u64,
         job_id: u64,
-        results: Vec<(PathBuf, DirSizeResult)>,
+        results: &[(PathBuf, DirSizeResult)],
         tx: &mut Tx,
     ) -> bool {
-        let idx = pane_side_index(side);
-        let valid = self.pane(side).load_gen == expected_load_gen
-            && self.pane_size_jobs[idx].as_ref().is_some_and(|job| {
-                job.job_id == job_id
-                    && job.pane_load_gen == expected_load_gen
-                    && !job.control.is_cancelled()
-            });
-        if !valid {
+        if !self.take_valid_pane_size_job(side, expected_load_gen, job_id) {
             return false;
         }
-        self.pane_size_jobs[idx] = None;
-        let changed = self.pane_mut(side).apply_calculated_entries_sizes(&results);
+        let changed = self.pane_mut(side).apply_calculated_entries_sizes(results);
         if changed && side == self.active {
             self.sync_active_scroll(tx);
             self.sync_preview_dir_size_from_active_pane();
@@ -384,7 +386,7 @@ impl AppState {
                                 job_id,
                                 pane_side,
                                 pane_load_gen,
-                                path,
+                                &path,
                                 res,
                                 tx,
                             )
@@ -398,7 +400,7 @@ impl AppState {
         } else if path.is_dir()
             && let Some(res) = dir_size::calculate_dir_size(&path, &control, |_| {})
         {
-            let _ = self.finish_preview_dir_size(job_id, pane_side, pane_load_gen, path, res, tx);
+            let _ = self.finish_preview_dir_size(job_id, pane_side, pane_load_gen, &path, res, tx);
         }
     }
 
@@ -439,7 +441,7 @@ impl AppState {
         job_id: u64,
         pane_side: PaneSide,
         expected_load_gen: u64,
-        path: PathBuf,
+        path: &Path,
         result: DirSizeResult,
         tx: &mut Tx,
     ) -> bool {
@@ -465,7 +467,7 @@ impl AppState {
         if self.pane(pane_side).load_gen == expected_load_gen
             && self
                 .pane_mut(pane_side)
-                .apply_calculated_entry_size(&path, result)
+                .apply_calculated_entry_size(path, result)
         {
             if pane_side == self.active {
                 self.sync_active_scroll(tx);

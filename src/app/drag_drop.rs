@@ -114,36 +114,53 @@ pub fn is_valid_drop_destination(sources: &[PathBuf], dst_dir: &Path) -> bool {
 /// Pure lexical check detecting whether an external drag carries macOS-staged promises, image
 /// payloads, Rune hover stand-ins, or transient staging paths that MUST remain Copy-only.
 ///
-/// Performs zero disk I/O so it is safe to call on every hover/feedback frame.
+/// Performs zero disk I/O and zero heap allocations so it is safe to call on every hover frame.
 #[must_use]
 pub fn is_ephemeral_external_drop(paths: &[PathBuf]) -> bool {
-    let rune_drops_dir = std::env::temp_dir().join("rune-drops");
+    use std::sync::LazyLock;
+    static RUNE_DROPS_DIR: LazyLock<PathBuf> =
+        LazyLock::new(|| std::env::temp_dir().join("rune-drops"));
+
+    let rune_drops_dir = RUNE_DROPS_DIR.as_path();
     paths.iter().any(|path| {
-        if !path.is_absolute() || path.starts_with(&rune_drops_dir) {
+        if !path.is_absolute() || path.starts_with(rune_drops_dir) {
             return true;
         }
-        let parent_comps: Vec<&str> = path
-            .parent()
-            .into_iter()
-            .flat_map(Path::components)
-            .filter_map(|comp| match comp {
-                Component::Normal(s) => s.to_str(),
-                _ => None,
-            })
-            .collect();
-        if parent_comps.iter().any(|&c| {
-            c == "rune-drops"
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let mut window: [Option<&str>; 4] = [None; 4];
+        for comp in parent.components() {
+            let Component::Normal(os) = comp else {
+                continue;
+            };
+            let Some(c) = os.to_str() else {
+                continue;
+            };
+            if c == "rune-drops"
                 || c == "TemporaryItems"
                 || c == ".TemporaryItems"
                 || c == "Mail Downloads"
                 || c.starts_with("NSIRD_")
                 || c.starts_with("(A Document Being Saved By ")
-        }) {
-            return true;
+            {
+                return true;
+            }
+            window.rotate_left(1);
+            window[3] = Some(c);
+            if matches!(
+                window,
+                [
+                    Some("Containers"),
+                    Some(_),
+                    Some("Data"),
+                    Some("tmp" | "TemporaryItems")
+                ]
+            ) {
+                return true;
+            }
         }
-        parent_comps.windows(4).any(|w| {
-            w[0] == "Containers" && w[2] == "Data" && matches!(w[3], "tmp" | "TemporaryItems")
-        })
+        false
     })
 }
 
@@ -306,6 +323,7 @@ impl AppState {
             && self.new_folder.is_none()
             && self.path_jump.is_none()
             && self.bookmarks_popover.is_none()
+            && self.terminal_picker.is_none()
     }
 
     /// Builds an in-app [`FileDragPayload`] for row `index` in `side` following macOS Finder rules.
@@ -1102,7 +1120,7 @@ impl AppState {
         true
     }
 
-    /// Shared drop-transfer entrypoint reusable by both in-app drops and future external OS drops.
+    /// Shared drop-transfer entrypoint for validated in-app file drops.
     pub fn enqueue_dropped_transfer(
         &mut self,
         sources: Vec<PathBuf>,

@@ -5,7 +5,9 @@ use std::time::SystemTime;
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
-use crate::fs::{self, DirEntry, EntryKind, JumpTarget, SortColumn, SortDirection, SortSpec};
+#[cfg(test)]
+use crate::fs::DirEntry;
+use crate::fs::{self, EntryKind, JumpTarget, SortColumn, SortDirection, SortSpec};
 use crate::ops;
 use crate::pane::{PaneLoadState, PaneSide};
 use crate::preview::PreviewContent;
@@ -73,8 +75,8 @@ impl AppState {
             }
             self.active = side;
             self.status_notice = None;
-            self.left.revision = self.left.revision.wrapping_add(1);
-            self.right.revision = self.right.revision.wrapping_add(1);
+            self.left.bump_revision();
+            self.right.bump_revision();
         }
     }
 
@@ -107,6 +109,12 @@ impl AppState {
         }
         *self.filter_edit_mut(side) = TextEdit::default();
         self.status_notice = None;
+        if let Some(drag) = self.active_drag.as_mut() {
+            drag.hovered_target = None;
+        }
+        if let Some(ext) = self.external_drop.as_mut() {
+            ext.hovered_target = None;
+        }
         let _ = self.cancel_pane_size_job(side);
         if record_history {
             self.pane_mut(side).record_history(&target_dir);
@@ -146,10 +154,10 @@ impl AppState {
 
     /// Navigates `side` back one entry in its directory history (`⌘[`), restoring cursor proximity.
     pub fn go_back(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
-        if self.pending_conflict.is_some() {
+        if self.window_closed || self.pending_conflict.is_some() {
             return false;
         }
-        self.dismiss_inline_editors(tx);
+        self.dismiss_transient_ui(tx);
         self.set_active_pane(side);
         let Some(entry) = self.pane_mut(side).pop_back_push_forward() else {
             return false;
@@ -161,10 +169,10 @@ impl AppState {
 
     /// Navigates `side` forward one entry in its directory history (`⌘]`), restoring cursor proximity.
     pub fn go_forward(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
-        if self.pending_conflict.is_some() {
+        if self.window_closed || self.pending_conflict.is_some() {
             return false;
         }
-        self.dismiss_inline_editors(tx);
+        self.dismiss_transient_ui(tx);
         self.set_active_pane(side);
         let Some(entry) = self.pane_mut(side).pop_forward_push_back() else {
             return false;
@@ -187,7 +195,7 @@ impl AppState {
     }
 
     /// Applies an asynchronous directory load result for `side` if `generation` is still current.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn apply_load_result(
         &mut self,
         side: PaneSide,
@@ -201,7 +209,11 @@ impl AppState {
 
     /// Toggles visibility of dotfiles across both panes in memory without disk I/O (`⇧⌘.`).
     pub fn toggle_show_hidden(&mut self, tx: &mut Tx) {
+        if self.window_closed {
+            return;
+        }
         self.clear_type_ahead();
+        self.cancel_rename(tx);
         let prev_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
 
         self.show_hidden = !self.show_hidden;
@@ -330,6 +342,12 @@ impl AppState {
         force_preview_refresh: bool,
         tx: &mut Tx,
     ) {
+        if let Some(drag) = self.active_drag.as_mut() {
+            drag.hovered_target = None;
+        }
+        if let Some(ext) = self.external_drop.as_mut() {
+            ext.hovered_target = None;
+        }
         let _ = self.cancel_pane_size_job(side);
         let target_dir = self.pane(side).cwd.clone();
         let fallback_index = self.pane(side).selected;
@@ -412,14 +430,11 @@ impl AppState {
     /// Activates `side` (when inactive) and opens the inline direct path editor inside `side`'s
     /// pane header, prefilled and selected with that pane's current directory path.
     pub fn open_path_jump_for(&mut self, side: PaneSide, tx: &mut Tx) {
-        if self.pending_conflict.is_some() {
+        if self.window_closed || self.pending_conflict.is_some() {
             return;
         }
         self.set_active_pane(side);
-        self.clear_type_ahead();
-        self.close_bookmarks_popover();
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_transient_ui(tx);
         self.close_empty_filter_bar(side);
         let initial = self.display_path(side);
         let mut edit = TextEdit::new(initial);
@@ -492,13 +507,14 @@ impl AppState {
     /// Starts inline renaming (`F2`) on the active pane's selected entry with Finder-style base-name
     /// pre-selection. Ignores the synthetic `..` parent row and active busy/conflict states.
     pub fn start_rename(&mut self, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return false;
         }
-        self.close_bookmarks_popover();
-        self.cancel_path_jump(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_transient_ui(tx);
         self.close_empty_filter_bar(self.active);
 
         let side = self.active;
@@ -621,6 +637,9 @@ impl AppState {
     /// Starts inline new-folder creation (`⇧⌘N` / `F7`) inside the active pane with a unique
     /// macOS-style default name pre-selected for immediate replacement.
     pub fn start_new_folder(&mut self, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return false;
@@ -628,9 +647,7 @@ impl AppState {
         if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
             return false;
         }
-        self.close_bookmarks_popover();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
+        self.dismiss_transient_ui(tx);
         self.close_empty_filter_bar(self.active);
 
         let side = self.active;
@@ -653,14 +670,10 @@ impl AppState {
 
     /// Opens and focuses the inline quick-filter bar (`⌘F`) for the active pane with zero disk I/O.
     pub fn open_quick_filter(&mut self, tx: &mut Tx) -> bool {
-        if self.pending_conflict.is_some() {
+        if self.window_closed || self.pending_conflict.is_some() {
             return false;
         }
-        self.clear_type_ahead();
-        self.close_bookmarks_popover();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_transient_ui(tx);
 
         let side = self.active;
         let current_query = self.pane(side).filter_query.clone();

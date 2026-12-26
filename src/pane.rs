@@ -400,6 +400,7 @@ impl PaneState {
     /// partitioning hidden dotfiles and active quick-filter exclusions and sorting by this pane's `sort`.
     ///
     /// Returns `true` when the state changed (stale results are ignored and return `false`).
+    #[cfg(test)]
     pub fn apply_load_result(
         &mut self,
         generation: u64,
@@ -571,19 +572,26 @@ impl PaneState {
         if self.sort == sort {
             return false;
         }
+        self.sort = sort;
+        self.resort_preserving_selection(false);
+        self.bump_revision();
+        true
+    }
+
+    fn resort_preserving_selection(&mut self, clamp_scroll: bool) {
         let selected_name = self.selected_entry().map(|entry| entry.name.clone());
         let anchor_path = self
             .selection_anchor
             .and_then(|idx| self.entries.get(idx))
             .map(|entry| entry.path.clone());
         let prev_index = self.selected;
-        self.sort = sort;
         fs::sort_entries(&mut self.entries, self.sort);
         self.restore_selection_after_transform(selected_name.as_deref(), prev_index);
         self.restore_anchor_by_path(anchor_path.as_deref());
         self.prune_selection_to_visible();
-        self.bump_revision();
-        true
+        if clamp_scroll {
+            self.clamp_scroll_to_bounds();
+        }
     }
 
     fn restore_anchor_by_path(&mut self, anchor_path: Option<&Path>) {
@@ -821,39 +829,36 @@ impl PaneState {
         changed
     }
 
+    /// Borrows actionable non-parent entries in display order without cloning `DirEntry` values.
+    pub fn action_target_entries(&self) -> impl Iterator<Item = &DirEntry> {
+        let multi = !self.selected_paths.is_empty();
+        let selected = self.selected;
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(move |(idx, entry)| {
+                if entry.kind == EntryKind::Parent {
+                    return None;
+                }
+                if multi {
+                    self.selected_paths.contains(&entry.path).then_some(entry)
+                } else {
+                    (idx == selected).then_some(entry)
+                }
+            })
+    }
+
     /// Returns the number of actionable non-parent entries without allocating.
     #[must_use]
     pub fn action_target_count(&self) -> usize {
-        if !self.selected_paths.is_empty() {
-            return self
-                .entries
-                .iter()
-                .filter(|entry| self.is_selected_non_parent(entry))
-                .count();
-        }
-        usize::from(
-            self.selected_entry()
-                .is_some_and(|entry| entry.kind != EntryKind::Parent),
-        )
+        self.action_target_entries().count()
     }
 
     /// Returns the entries that file operations (`F5`/`F6`/`F8`/`Cmd+C`) should act on in display
     /// order, always excluding the synthetic `..` parent row.
     #[must_use]
     pub fn action_targets(&self) -> Vec<DirEntry> {
-        if !self.selected_paths.is_empty() {
-            return self
-                .entries
-                .iter()
-                .filter(|entry| self.is_selected_non_parent(entry))
-                .cloned()
-                .collect();
-        }
-        self.selected_entry()
-            .filter(|entry| entry.kind != EntryKind::Parent)
-            .cloned()
-            .into_iter()
-            .collect()
+        self.action_target_entries().cloned().collect()
     }
 
     /// Returns a cached on-demand calculated size for `path` in this pane's current directory, if any.
@@ -877,48 +882,64 @@ impl PaneState {
         let mut visible_changed = false;
         let mut any_changed = false;
 
-        for (path, result) in updates {
-            let mut matched = false;
-            for entry in &mut self.entries {
-                if entry.path == *path
-                    && matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
-                {
-                    entry.apply_calculated_size(result.bytes, result.is_partial());
-                    visible_changed = true;
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
-                for entry in &mut self.stashed_entries {
+        if updates.len() <= 8 {
+            for (path, result) in updates {
+                let mut matched = false;
+                for entry in &mut self.entries {
                     if entry.path == *path
                         && matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
                     {
                         entry.apply_calculated_size(result.bytes, result.is_partial());
+                        visible_changed = true;
                         matched = true;
                         break;
                     }
                 }
+                if !matched {
+                    for entry in &mut self.stashed_entries {
+                        if entry.path == *path
+                            && matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
+                        {
+                            entry.apply_calculated_size(result.bytes, result.is_partial());
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if matched {
+                    self.calculated_dir_sizes.insert(path.clone(), *result);
+                    any_changed = true;
+                }
             }
-            if matched {
-                self.calculated_dir_sizes.insert(path.clone(), *result);
-                any_changed = true;
+        } else {
+            let lookup: HashMap<&Path, DirSizeResult> = updates
+                .iter()
+                .map(|(path, result)| (path.as_path(), *result))
+                .collect();
+            for entry in &mut self.entries {
+                if matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
+                    && let Some(&result) = lookup.get(entry.path.as_path())
+                {
+                    entry.apply_calculated_size(result.bytes, result.is_partial());
+                    self.calculated_dir_sizes.insert(entry.path.clone(), result);
+                    visible_changed = true;
+                    any_changed = true;
+                }
+            }
+            for entry in &mut self.stashed_entries {
+                if matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
+                    && let Some(&result) = lookup.get(entry.path.as_path())
+                {
+                    entry.apply_calculated_size(result.bytes, result.is_partial());
+                    self.calculated_dir_sizes.insert(entry.path.clone(), result);
+                    any_changed = true;
+                }
             }
         }
 
         if visible_changed {
             if self.sort.column == SortColumn::Size {
-                let selected_name = self.selected_entry().map(|entry| entry.name.clone());
-                let anchor_path = self
-                    .selection_anchor
-                    .and_then(|idx| self.entries.get(idx))
-                    .map(|entry| entry.path.clone());
-                let prev_index = self.selected;
-                fs::sort_entries(&mut self.entries, self.sort);
-                self.restore_selection_after_transform(selected_name.as_deref(), prev_index);
-                self.restore_anchor_by_path(anchor_path.as_deref());
-                self.prune_selection_to_visible();
-                self.clamp_scroll_to_bounds();
+                self.resort_preserving_selection(true);
             }
             self.bump_revision();
         }

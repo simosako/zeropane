@@ -145,13 +145,7 @@ impl AppState {
             return false;
         }
 
-        self.bookmarks_popover = None;
-        self.terminal_picker = None;
-        self.sync_standard_undo_menu();
-        self.clear_type_ahead();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_transient_ui(tx);
         self.close_empty_filter_bar(PaneSide::Left);
         if self
             .preview
@@ -201,6 +195,9 @@ impl AppState {
 
     /// Toggles the on-demand Bookmarks popover (`⌘B`).
     pub fn toggle_bookmarks_popover(&mut self, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
         if self.bookmarks_popover.is_some() {
             self.close_bookmarks_popover()
         } else {
@@ -210,14 +207,10 @@ impl AppState {
 
     /// Opens the on-demand Bookmarks popover anchored below the titlebar trigger (`⌘B`).
     pub fn open_bookmarks_popover(&mut self, tx: &mut Tx) -> bool {
-        if self.pending_conflict.is_some() {
+        if self.window_closed || self.pending_conflict.is_some() {
             return false;
         }
-        self.clear_type_ahead();
-        self.close_terminal_picker();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_transient_ui(tx);
         self.close_empty_filter_bar(self.active);
         tx.blur();
 
@@ -299,12 +292,7 @@ impl AppState {
         let Some(path) = target else {
             return false;
         };
-        self.bookmarks_popover = None;
-        self.sync_standard_undo_menu();
-        self.clear_type_ahead();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_transient_ui(tx);
         tx.blur();
         let side = self.active;
         self.navigate_pane(side, path, None);
@@ -313,12 +301,24 @@ impl AppState {
 
     /// Adds or removes the active pane's current directory from user bookmarks (`⌘D`).
     pub fn toggle_bookmark_active(&mut self, _tx: &mut Tx) -> bool {
-        if self.pending_conflict.is_some() {
+        if self.window_closed || self.pending_conflict.is_some() {
             return false;
         }
         let cwd = self.active_pane().cwd.clone();
+        let canon_cwd = self.active_pane().canonical_cwd.clone();
         let label = fs::dir_title(&cwd);
-        if let Some(pos) = self.bookmarks.iter().position(|b| same_directory(b, &cwd)) {
+        let existing_pos = self
+            .bookmarks
+            .iter()
+            .position(|b| b == &cwd)
+            .or_else(|| {
+                let target_canon = canon_cwd.as_deref()?;
+                self.canonical_bookmarks
+                    .iter()
+                    .position(|saved| saved.as_deref() == Some(target_canon))
+            })
+            .or_else(|| self.bookmarks.iter().position(|b| same_directory(b, &cwd)));
+        if let Some(pos) = existing_pos {
             self.bookmarks.remove(pos);
             if pos < self.canonical_bookmarks.len() {
                 self.canonical_bookmarks.remove(pos);
@@ -333,11 +333,7 @@ impl AppState {
             self.status_notice = Some(format!("Bookmark limit reached ({MAX_BOOKMARKS})"));
             return false;
         }
-        let canon = self
-            .active_pane()
-            .canonical_cwd
-            .clone()
-            .or_else(|| std::fs::canonicalize(&cwd).ok());
+        let canon = canon_cwd.or_else(|| std::fs::canonicalize(&cwd).ok());
         self.bookmarks.push(cwd);
         self.canonical_bookmarks.push(canon);
         self.clamp_popover_selection();
@@ -367,15 +363,13 @@ impl AppState {
     /// Jumps the active pane directly to a standard macOS Quick Access folder (`⇧⌘H`, `⇧⌘D`,
     /// `⇧⌘O`, `⌥⌘L`, `⇧⌘A`).
     pub fn jump_quick_access(&mut self, kind: QuickAccessKind, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            self.reopen_window(tx);
+        }
         if self.pending_conflict.is_some() {
             return false;
         }
-        self.bookmarks_popover = None;
-        self.sync_standard_undo_menu();
-        self.clear_type_ahead();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_transient_ui(tx);
         self.close_empty_filter_bar(self.active);
         tx.blur();
 

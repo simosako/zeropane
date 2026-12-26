@@ -336,6 +336,52 @@ impl AppState {
         state
     }
 
+    /// Resets workspace and transient state cleanly before populating a deterministic devtools
+    /// demo scene so no preview, popover, drag, job, or preference leaks across scenes.
+    pub fn reset_for_scene(
+        &mut self,
+        left: PaneState,
+        right: PaneState,
+        active: PaneSide,
+        home_dir: Option<PathBuf>,
+    ) {
+        self.teardown_preview_resources();
+        self.cancel_all_dir_size_jobs();
+        self.home_dir = home_dir;
+        self.left = left;
+        self.right = right;
+        self.active = active;
+        self.show_hidden = true;
+        self.preview_wrap = true;
+        self.terminal_app = TerminalPreference::default();
+        self.status_notice = None;
+        self.preview = None;
+        self.active_op = None;
+        self.pending_conflict = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.active_drag = None;
+        self.external_drop = None;
+        self.external_drag_out = None;
+        self.active_mods = Mods::default();
+        self.path_jump = None;
+        self.path_jump_edit = TextEdit::default();
+        self.rename = None;
+        self.rename_edit = TextEdit::default();
+        self.new_folder = None;
+        self.new_folder_edit = TextEdit::default();
+        self.left_filter_edit = TextEdit::default();
+        self.right_filter_edit = TextEdit::default();
+        self.bookmarks.clear();
+        self.canonical_bookmarks.clear();
+        self.bookmarks_popover = None;
+        self.terminal_picker = None;
+        self.type_ahead = None;
+        self.last_click = None;
+        self.persistence_path = None;
+        self.last_saved_state = None;
+    }
+
     /// Attaches Rune's window `Waker` to the off-thread preview loaders and image cache (`AppSpec::setup`).
     pub fn setup(&mut self, waker: Waker) {
         self.waker = Some(waker.clone());
@@ -441,6 +487,11 @@ impl AppState {
         self.close_terminal_picker();
     }
 
+    fn dismiss_transient_ui(&mut self, tx: &mut Tx) {
+        self.dismiss_popovers();
+        self.dismiss_inline_editors(tx);
+    }
+
     /// Triggers asynchronous initial directory loads for both panes after frame 1 (`App::on_ready`)
     /// and starts macOS FSEvents watching for the two open pane directories.
     pub fn start_initial_loads(&mut self) {
@@ -472,7 +523,12 @@ impl AppState {
     /// Synchronizes macOS FSEvents subscriptions with the two currently open pane directories.
     fn sync_directory_watcher(&mut self) {
         if let Some(watcher) = self.dir_watcher.as_mut() {
-            watcher.set_panes(&self.left.cwd, &self.right.cwd);
+            watcher.set_panes_with_canonical(
+                &self.left.cwd,
+                self.left.canonical_cwd.as_deref(),
+                &self.right.cwd,
+                self.right.canonical_cwd.as_deref(),
+            );
         }
     }
 
@@ -484,11 +540,32 @@ impl AppState {
     }
 
     /// Enters low-resource macOS standby when the window closes (`App::on_close`):
-    /// stops FSEvents watching and flushes persisted state while keeping the process alive.
+    /// tears down active previews/media, cancels background jobs and transient UI, stops FSEvents
+    /// watching, and flushes persisted state while keeping the process alive.
     pub fn handle_window_close(&mut self) {
         self.window_closed = true;
+        self.teardown_preview_resources();
+        if let Some(prev) = self.preview.take() {
+            let was_markdown = matches!(prev.content, crate::preview::PreviewContent::Markdown(_));
+            drop(prev);
+            if was_markdown {
+                rune_kit_core::markdown::trim_unused();
+            }
+        }
+        self.dismiss_popovers();
+        self.clear_type_ahead();
+        if self.path_jump.take().is_some() {
+            self.path_jump_edit = TextEdit::default();
+        }
+        if self.rename.take().is_some() {
+            self.rename_edit = TextEdit::default();
+        }
+        if self.new_folder.take().is_some() {
+            self.new_folder_edit = TextEdit::default();
+        }
+        self.active_drag = None;
+        self.external_drop = None;
         self.cancel_all_dir_size_jobs();
-        self.close_terminal_picker();
         self.stop_directory_watcher();
         self.flush_persisted_state();
     }
@@ -544,7 +621,16 @@ impl AppState {
         right_dirty: bool,
         tx: &mut Tx,
     ) -> bool {
-        if self.active_op.is_some() || self.pending_conflict.is_some() {
+        if self.active_op.is_some() {
+            return false;
+        }
+        if self.pending_conflict.is_some() {
+            if left_dirty {
+                self.deferred_watch_refresh[pane_side_index(PaneSide::Left)] = true;
+            }
+            if right_dirty {
+                self.deferred_watch_refresh[pane_side_index(PaneSide::Right)] = true;
+            }
             return false;
         }
         let mut refreshed_sync = false;

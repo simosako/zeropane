@@ -220,8 +220,7 @@ impl AppState {
         let can_mutate = self.can_mutate();
         let has_dir_or_app = self
             .active_pane()
-            .action_targets()
-            .iter()
+            .action_target_entries()
             .any(|entry| matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle));
         let mut menu = PopupMenu::new().item(popup_item(
             CTX_REVEAL_IN_FINDER,
@@ -940,11 +939,11 @@ impl AppState {
                 self.trigger_trash_selected();
                 true
             }
-            Key::Command(c) if cmd_only && c.eq_ignore_ascii_case(&'c') => {
+            _ if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'c') => {
                 self.copy_selected_to_clipboard(tx);
                 true
             }
-            Key::Command(c) if cmd_only && c.eq_ignore_ascii_case(&'v') => {
+            _ if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'v') => {
                 self.paste_from_clipboard(TransferKind::Copy, tx);
                 true
             }

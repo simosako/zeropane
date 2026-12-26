@@ -105,7 +105,7 @@ impl AppState {
                 rune_kit_core::markdown::trim_unused();
             }
             let saved_y = self.pane(target).current_scroll_y();
-            self.pane_mut(target).revision = self.pane(target).revision.wrapping_add(1);
+            self.pane_mut(target).bump_revision();
             tx.scroll_to_instant(target.scroll_key(), 0.0, saved_y);
             tx.instant();
         }
@@ -262,8 +262,10 @@ impl AppState {
             return false;
         }
 
-        let max_idx = (pdf.page_count - 1) as isize;
-        let target = (pdf.page_index as isize + delta).clamp(0, max_idx) as usize;
+        let target = pdf
+            .page_index
+            .saturating_add_signed(delta)
+            .min(pdf.page_count - 1);
         if target == pdf.page_index {
             return false;
         }
@@ -275,10 +277,12 @@ impl AppState {
             pdf.image = None;
             pdf.status = PdfPageStatus::Loading;
             preview.revision = preview.revision.wrapping_add(1);
-            self.pdf_page_loader
-                .request((path, target, doc), |(p, idx, d)| {
-                    preview::rasterize_pdf_page(p, &d, idx)
-                });
+            if self.waker.is_some() {
+                self.pdf_page_loader
+                    .request((path, target, doc), |(p, idx, d)| {
+                        preview::rasterize_pdf_page(p, &d, idx)
+                    });
+            }
         } else {
             preview.revision = preview.revision.wrapping_add(1);
         }
@@ -521,13 +525,17 @@ impl AppState {
         }
         tx.scroll_to_instant(scroll_key, 0.0, 0.0);
 
-        let home_dir = self.home_dir.clone();
-        let entry_path = entry.path;
-        let entry_kind = entry.kind;
-        self.preview_loader
-            .request((entry_path, entry_kind, home_dir), |(path, kind, home)| {
-                preview::load_preview(&path, kind, home.as_deref(), SystemTime::now())
-            });
+        if self.waker.is_some() {
+            let home_dir = self.home_dir.clone();
+            let entry_path = entry.path;
+            let entry_kind = entry.kind;
+            self.preview_loader.request(
+                (entry_path, entry_kind, home_dir),
+                |(path, kind, home)| {
+                    preview::load_preview(&path, kind, home.as_deref(), SystemTime::now())
+                },
+            );
+        }
     }
 
     /// Applies an off-thread `PreviewOutcome` if Quick Look is still open on the same path.

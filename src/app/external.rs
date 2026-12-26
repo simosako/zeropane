@@ -333,7 +333,7 @@ impl AppState {
         if self.window_closed {
             return false;
         }
-        let targets = self.pane(side).action_targets();
+        let targets: Vec<&crate::fs::DirEntry> = self.pane(side).action_target_entries().collect();
         if targets.is_empty() {
             return self.open_pane_in_finder(side, tx);
         }
@@ -354,7 +354,10 @@ impl AppState {
         }
 
         let single_name = (targets.len() == 1).then(|| targets[0].name.clone());
-        let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
+        let paths: Vec<PathBuf> = targets
+            .into_iter()
+            .map(|entry| entry.path.clone())
+            .collect();
         self.launch_finder(FinderDispatch::Reveal { paths, single_name }, tx)
     }
 
@@ -380,12 +383,7 @@ impl AppState {
     /// Executes a macOS Finder launch off the UI thread, recording requests safely without
     /// spawning external Finder processes during headless runs or automated tests.
     fn launch_finder(&mut self, request: FinderDispatch, tx: &mut Tx) -> bool {
-        self.clear_type_ahead();
-        self.close_bookmarks_popover();
-        self.close_terminal_picker();
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_transient_ui(tx);
 
         if let Some(handle) = self.app_handle.clone() {
             let _ = rune::task::spawn("zeropane-finder-launch", move || {
