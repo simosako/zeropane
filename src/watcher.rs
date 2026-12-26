@@ -7,6 +7,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -70,19 +71,33 @@ struct WatchedTargets {
     right: Option<WatchedDir>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WatchSpec {
+    left: Option<(PathBuf, Option<PathBuf>)>,
+    right: Option<(PathBuf, Option<PathBuf>)>,
+}
+
 enum WatchCommand {
-    Dirty { left: bool, right: bool },
+    Dirty {
+        left: bool,
+        right: bool,
+    },
+    SetPanes(WatchSpec),
+    #[cfg(test)]
+    GetWatchedPaths(mpsc::Sender<Vec<PathBuf>>),
     Shutdown,
 }
 
 /// Manages macOS FSEvents subscriptions for the two open panes and coalesces rapid bursts
 /// on an idle-blocking worker thread.
+///
+/// All filesystem probing (`canonicalize`, `is_dir`) and macOS `FSEventStream` registration
+/// (`watch` / `unwatch`) execute strictly on the worker thread so the UI thread is never blocked.
 pub struct DirWatcher {
-    watcher: Option<FsEventWatcher>,
-    watched_paths: Vec<PathBuf>,
-    targets: Arc<Mutex<WatchedTargets>>,
     tx: Option<mpsc::Sender<WatchCommand>>,
-    coalescer: Option<JoinHandle<()>>,
+    stopped: Arc<AtomicBool>,
+    last_spec: Option<WatchSpec>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl DirWatcher {
@@ -96,15 +111,173 @@ impl DirWatcher {
         coalesce_window: Duration,
         on_dirty: impl Fn(bool, bool) + Send + Sync + 'static,
     ) -> notify::Result<Self> {
-        let targets = Arc::new(Mutex::new(WatchedTargets::default()));
         let (tx, rx) = mpsc::channel::<WatchCommand>();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker = spawn_watcher_worker(
+            rx,
+            tx.clone(),
+            coalesce_window,
+            Arc::clone(&stopped),
+            Arc::new(on_dirty),
+        )
+        .map_err(notify::Error::io)?;
 
-        let coalescer =
-            spawn_coalescer(rx, coalesce_window, Arc::new(on_dirty)).map_err(notify::Error::io)?;
+        Ok(Self {
+            tx: Some(tx),
+            stopped,
+            last_spec: None,
+            worker: Some(worker),
+        })
+    }
 
+    /// Reconciles the watched macOS FSEvents directories to match `left_dir` and `right_dir`,
+    /// reusing precomputed canonical paths when available to avoid redundant `canonicalize` calls.
+    ///
+    /// Returns immediately without blocking the UI thread; the worker thread deduplicates rapid
+    /// updates, skips remote/non-local panes (`None`), and ignores unreadable/missing paths.
+    pub fn set_panes_with_canonical(
+        &mut self,
+        left_dir: Option<&Path>,
+        left_canonical: Option<&Path>,
+        right_dir: Option<&Path>,
+        right_canonical: Option<&Path>,
+    ) {
+        let spec = WatchSpec {
+            left: left_dir.map(|d| (d.to_path_buf(), left_canonical.map(Path::to_path_buf))),
+            right: right_dir.map(|d| (d.to_path_buf(), right_canonical.map(Path::to_path_buf))),
+        };
+        if self.last_spec.as_ref() == Some(&spec) {
+            return;
+        }
+        self.last_spec = Some(spec.clone());
+        if let Some(tx) = self.tx.as_ref() {
+            let _ = tx.send(WatchCommand::SetPanes(spec));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_panes(&mut self, left_dir: &Path, right_dir: &Path) {
+        self.set_panes_with_canonical(Some(left_dir), None, Some(right_dir), None);
+    }
+
+    #[cfg(test)]
+    fn watched_paths_snapshot(&self) -> Vec<PathBuf> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Vec::new();
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if tx.send(WatchCommand::GetWatchedPaths(reply_tx)).is_err() {
+            return Vec::new();
+        }
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default()
+    }
+
+    /// Signals the macOS FSEvents stream and worker thread to shut down promptly without
+    /// blocking the UI thread.
+    pub fn stop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(WatchCommand::Shutdown);
+        }
+        #[cfg(test)]
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        #[cfg(not(test))]
+        {
+            // Detach cleanly so the worker tears down FSEvents off the UI thread.
+            let _ = self.worker.take();
+        }
+    }
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn apply_watch_spec(
+    watcher: &mut Option<FsEventWatcher>,
+    watched_paths: &mut Vec<PathBuf>,
+    targets: &Arc<Mutex<WatchedTargets>>,
+    spec: WatchSpec,
+) {
+    let left_target = spec
+        .left
+        .as_ref()
+        .map(|(dir, canonical)| WatchedDir::new(dir, canonical.as_deref()));
+    let right_target = spec
+        .right
+        .as_ref()
+        .map(|(dir, canonical)| WatchedDir::new(dir, canonical.as_deref()));
+
+    let mut desired: Vec<PathBuf> = Vec::with_capacity(2);
+    let mut left_exists = false;
+    if let Some(left) = &left_target {
+        let left_key = left.watch_key().to_path_buf();
+        if left_key.is_dir() {
+            left_exists = true;
+            desired.push(left_key);
+        }
+    }
+    if let Some(right) = &right_target {
+        let right_key = right.watch_key().to_path_buf();
+        let same_as_left = left_exists
+            && left_target
+                .as_ref()
+                .is_some_and(|left| left.same_dir(right));
+        if right_key.is_dir() && !same_as_left {
+            desired.push(right_key);
+        }
+    }
+
+    if let Ok(mut guard) = targets.lock() {
+        guard.left = left_target;
+        guard.right = right_target;
+    }
+
+    let Some(watcher) = watcher.as_mut() else {
+        return;
+    };
+
+    // Unwatch any canonical paths no longer needed by either pane.
+    let mut retained = Vec::with_capacity(desired.len());
+    for existing in watched_paths.drain(..) {
+        if desired.iter().any(|d| d == &existing) {
+            retained.push(existing);
+        } else {
+            let _ = watcher.unwatch(&existing);
+        }
+    }
+
+    // Watch newly entered canonical directories (non-recursive).
+    for path in desired {
+        if retained.iter().any(|p| p == &path) {
+            continue;
+        }
+        if watcher.watch(&path, RecursiveMode::NonRecursive).is_ok() {
+            retained.push(path);
+        }
+    }
+
+    *watched_paths = retained;
+}
+
+fn spawn_watcher_worker(
+    rx: mpsc::Receiver<WatchCommand>,
+    cb_tx: mpsc::Sender<WatchCommand>,
+    window: Duration,
+    stopped: Arc<AtomicBool>,
+    on_dirty: Arc<dyn Fn(bool, bool) + Send + Sync>,
+) -> io::Result<JoinHandle<()>> {
+    let builder = thread::Builder::new().name("zeropane-fsevents".to_owned());
+    let worker = move || {
+        let targets = Arc::new(Mutex::new(WatchedTargets::default()));
         let cb_targets = Arc::clone(&targets);
-        let cb_tx = tx.clone();
-        let watcher = FsEventWatcher::new(
+        let mut watcher = FsEventWatcher::new(
             move |res: notify::Result<Event>| {
                 let Ok(event) = res else {
                     return;
@@ -123,120 +296,52 @@ impl DirWatcher {
                 }
             },
             Config::default(),
-        )?;
+        )
+        .ok();
+        let mut watched_paths: Vec<PathBuf> = Vec::new();
 
-        Ok(Self {
-            watcher: Some(watcher),
-            watched_paths: Vec::new(),
-            targets,
-            tx: Some(tx),
-            coalescer: Some(coalescer),
-        })
-    }
-
-    /// Reconciles the watched macOS FSEvents directories to match `left_dir` and `right_dir`,
-    /// reusing precomputed canonical paths when available to avoid redundant `canonicalize` calls.
-    ///
-    /// Deduplicates when both panes view the same directory (including symlink aliases), skips
-    /// remote/non-local panes (`None`), and ignores unreadable/missing paths gracefully.
-    pub fn set_panes_with_canonical(
-        &mut self,
-        left_dir: Option<&Path>,
-        left_canonical: Option<&Path>,
-        right_dir: Option<&Path>,
-        right_canonical: Option<&Path>,
-    ) {
-        let left_target = left_dir.map(|dir| WatchedDir::new(dir, left_canonical));
-        let right_target = right_dir.map(|dir| WatchedDir::new(dir, right_canonical));
-
-        let mut desired: Vec<PathBuf> = Vec::with_capacity(2);
-        let mut left_exists = false;
-        if let Some(left) = &left_target {
-            let left_key = left.watch_key().to_path_buf();
-            if left_key.is_dir() {
-                left_exists = true;
-                desired.push(left_key);
-            }
-        }
-        if let Some(right) = &right_target {
-            let right_key = right.watch_key().to_path_buf();
-            let same_as_left = left_exists
-                && left_target
-                    .as_ref()
-                    .is_some_and(|left| left.same_dir(right));
-            if right_key.is_dir() && !same_as_left {
-                desired.push(right_key);
-            }
-        }
-
-        if let Ok(mut guard) = self.targets.lock() {
-            guard.left = left_target;
-            guard.right = right_target;
-        }
-
-        let Some(watcher) = self.watcher.as_mut() else {
-            return;
-        };
-
-        // Unwatch any canonical paths no longer needed by either pane.
-        let mut retained = Vec::with_capacity(desired.len());
-        for existing in self.watched_paths.drain(..) {
-            if desired.iter().any(|d| d == &existing) {
-                retained.push(existing);
-            } else {
-                let _ = watcher.unwatch(&existing);
-            }
-        }
-
-        // Watch newly entered canonical directories (non-recursive).
-        for path in desired {
-            if retained.iter().any(|p| p == &path) {
-                continue;
-            }
-            if watcher.watch(&path, RecursiveMode::NonRecursive).is_ok() {
-                retained.push(path);
-            }
-        }
-
-        self.watched_paths = retained;
-    }
-
-    #[cfg(test)]
-    pub fn set_panes(&mut self, left_dir: &Path, right_dir: &Path) {
-        self.set_panes_with_canonical(Some(left_dir), None, Some(right_dir), None);
-    }
-
-    /// Stops the macOS FSEvents stream and shuts down the coalescer worker thread cleanly.
-    pub fn stop(&mut self) {
-        // Drop the FSEvents stream first so no further callbacks fire.
-        self.watcher = None;
-        self.watched_paths.clear();
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(WatchCommand::Shutdown);
-        }
-        if let Some(handle) = self.coalescer.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for DirWatcher {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn spawn_coalescer(
-    rx: mpsc::Receiver<WatchCommand>,
-    window: Duration,
-    on_dirty: Arc<dyn Fn(bool, bool) + Send + Sync>,
-) -> io::Result<JoinHandle<()>> {
-    let builder = thread::Builder::new().name("zeropane-fsevents".to_owned());
-    let worker = move || {
         // Block completely when idle (0% CPU, zero periodic timers).
         while let Ok(cmd) = rx.recv() {
             let (mut left_dirty, mut right_dirty) = match cmd {
                 WatchCommand::Dirty { left, right } => (left, right),
+                WatchCommand::SetPanes(mut latest) => {
+                    let mut pending_dirty = (false, false);
+                    let mut shutting_down = false;
+                    #[cfg(test)]
+                    let mut pending_queries = Vec::new();
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            WatchCommand::SetPanes(spec) => latest = spec,
+                            WatchCommand::Dirty { left, right } => {
+                                pending_dirty.0 |= left;
+                                pending_dirty.1 |= right;
+                            }
+                            #[cfg(test)]
+                            WatchCommand::GetWatchedPaths(reply) => pending_queries.push(reply),
+                            WatchCommand::Shutdown => {
+                                shutting_down = true;
+                                break;
+                            }
+                        }
+                    }
+                    if shutting_down {
+                        break;
+                    }
+                    apply_watch_spec(&mut watcher, &mut watched_paths, &targets, latest);
+                    #[cfg(test)]
+                    for reply in pending_queries {
+                        let _ = reply.send(watched_paths.clone());
+                    }
+                    if !pending_dirty.0 && !pending_dirty.1 {
+                        continue;
+                    }
+                    pending_dirty
+                }
+                #[cfg(test)]
+                WatchCommand::GetWatchedPaths(reply) => {
+                    let _ = reply.send(watched_paths.clone());
+                    continue;
+                }
                 WatchCommand::Shutdown => break,
             };
 
@@ -248,6 +353,13 @@ fn spawn_coalescer(
                         left_dirty |= left;
                         right_dirty |= right;
                     }
+                    Ok(WatchCommand::SetPanes(spec)) => {
+                        apply_watch_spec(&mut watcher, &mut watched_paths, &targets, spec);
+                    }
+                    #[cfg(test)]
+                    Ok(WatchCommand::GetWatchedPaths(reply)) => {
+                        let _ = reply.send(watched_paths.clone());
+                    }
                     Ok(WatchCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                         shutting_down = true;
                         break;
@@ -256,13 +368,16 @@ fn spawn_coalescer(
                 }
             }
 
-            if shutting_down {
+            if shutting_down || stopped.load(Ordering::Acquire) {
                 break;
             }
             if left_dirty || right_dirty {
                 on_dirty(left_dirty, right_dirty);
             }
         }
+
+        // Drop the FSEvents stream explicitly before thread exit.
+        drop(watcher);
     };
 
     builder.spawn(worker)
@@ -361,15 +476,17 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = Arc::clone(&calls);
 
-        let handle = spawn_coalescer(
+        let handle = spawn_watcher_worker(
             rx,
+            tx.clone(),
             Duration::from_millis(100),
+            Arc::new(AtomicBool::new(false)),
             Arc::new(move |left, right| {
                 calls_clone.fetch_add(1, Ordering::SeqCst);
                 let _ = done_tx.send((left, right));
             }),
         )
-        .expect("spawn coalescer");
+        .expect("spawn watcher worker");
 
         // Fire 20 rapid events across Left and Right within a few milliseconds.
         for i in 0..20 {
@@ -387,7 +504,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         tx.send(WatchCommand::Shutdown).expect("shutdown");
-        handle.join().expect("join coalescer");
+        handle.join().expect("join watcher worker");
     }
 
     #[test]
@@ -403,6 +520,7 @@ mod tests {
             })
             .expect("create macOS FSEvents watcher");
         watcher.set_panes(left_dir, right_dir);
+        assert_eq!(watcher.watched_paths_snapshot().len(), 2);
 
         // Give macOS FSEvents stream a brief moment to settle initial registration.
         thread::sleep(Duration::from_millis(80));
@@ -446,7 +564,7 @@ mod tests {
             .expect("create watcher");
         watcher.set_panes(&alias_dir, &real_dir);
         assert_eq!(
-            watcher.watched_paths.len(),
+            watcher.watched_paths_snapshot().len(),
             1,
             "symlink alias and canonical directory must be deduplicated to one watch path"
         );
