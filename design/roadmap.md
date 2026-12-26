@@ -220,7 +220,11 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 - Executed Undo/Redo asynchronously off the UI thread with strict non-destructive safety guards (refusing collisions, missing parents, and non-empty directories) and retry-aware failure retention.
 - Integrated dynamic macOS `Edit -> Undo` / `Edit -> Redo` titles and `validateMenuItem:` enablement via `simosako/rune`, automatically yielding to focused `TextEdit` undo history during inline text editing.
 
-### Change 31: `external-app-integration` *(Completed & Archived)*
+---
+
+## Completed Changes (v0.4.0)
+
+### Change 31: `external-app-integration` *(v0.4.0 — Completed & Archived)*
 **Goal**: Native macOS Copy Path (`⌥⌘C`) and Reveal/Open in Finder (`⌥⌘R`) integration complementing `Open in Terminal`.
 - Added `src/finder.rs` for plain-text POSIX path formatting, `/usr/bin/open` / `/usr/bin/open -R` argument builders, dangling-symlink-safe existence checks, and off-UI-thread Finder launching with explicit error reporting.
 - Added `⌥⌘C` (`Edit -> Copy Path`, `Copy Path`, `Copy N Paths`, `Copy Folder Path`) writing plain text without file URLs and falling back to the active pane's current directory when no real entry is selected.
@@ -230,13 +234,13 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 - Split overgrown monolithic modules (`src/app.rs`, `src/ui.rs`, `src/preview.rs`) into cohesive submodules (`src/app/{mod,bookmarks,drag_drop,external,input,navigation,operations,preview}.rs` + `src/app/tests/`, `src/ui/{mod,overlays,pane,preview,tests}.rs`, `src/preview/{mod,classify,zip,media,rich,tests}.rs`) with zero behavioral changes.
 - Fixed the macOS `⌘W` (`release_gpu_when_closed`) `enter.rs:292` panic by bumping the pinned `simosako/rune` fork to `cf087c85` (rehydrating `LayoutStore` slots after `release_hidden`, tracked upstream at `anomalyco/rune#11902`) with a headless regression test.
 
-### Change 32: `operation-progress-and-cancellation` *(Completed & Archived)*
+### Change 32: `operation-progress-and-cancellation` *(v0.4.0 — Completed & Archived)*
 **Goal**: Live, flicker-free transfer progress reporting and safe cooperative mid-transfer cancellation across all copy and move workflows.
 - Added reusable `TransferControl` (`Arc<AtomicBool>`), bounded cancellable pre-scan (`50,000` entries / `400 ms`), and `256 KiB` chunked fallback byte copying while preserving macOS APFS `clonefile(2)` fast cloning and per-file progress accounting.
 - Added cooperative cancellation via `Escape` (below conflict banners and modal popovers) or the status bar `Cancel (Esc)` button, with safe partial-artifact cleanup (including read-only nested directories), source preservation on cross-volume move cancel, staged `.zeropane-stage` overwrite protection, and completed-move undo history retention for cancelled batches.
 - Added a delayed (`200 ms` one-shot wakeup) compact status-bar progress track and `Cancel (Esc)` control with throttled (`100 ms`) worker updates, static indeterminate fallback (zero continuous GPU animation), and a deterministic `op-progress` devtools scene.
 
-### Change 33: `zip-compress-and-extract` *(Completed & Archived)*
+### Change 33: `zip-compress-and-extract` *(v0.4.0 — Completed & Archived)*
 **Goal**: Finder-compatible `.zip` compression and smart extraction in the active pane via macOS `/usr/bin/ditto` with live progress and zero new crate dependencies.
 - Added `src/archive.rs` wrapping `/usr/bin/ditto -V` off the UI thread with Finder-compatible `--sequesterRsrc` preservation, single-file vs directory/bundle `--keepParent` handling, APFS `clonefile(2)`-backed multi-item staging (`Archive.zip`), Archive Utility-style smart unwrapping, non-destructive sibling auto-renaming (` 2.zip` / ` 2`), and fast Central Directory pre-checks for empty and password-protected archives.
 - Streamed real-time byte and file progress from `ditto -V` (using bounded pre-scan totals for Compress and ZIP Central Directory `total_uncompressed` for Extract) into the shared `200 ms` delayed status-bar progress indicator and `Cancel (Esc)` control, killing `ditto` promptly and removing hidden staging trees on cancel.
