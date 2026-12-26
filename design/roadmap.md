@@ -241,8 +241,11 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 ## Planned Roadmap (In Priority Order)
 
 1. **`.zip` Compress & Extract via `ditto`**
-   - Add Finder-compatible `.zip` compression and extraction off the UI thread via macOS `/usr/bin/ditto`, reusing the shared progress/cancellation model and existing destination naming/conflict handling.
-2. **On-Demand Directory Size Calculation**
+   - Add Finder-compatible `.zip` compression and extraction in the active pane off the UI thread via macOS `/usr/bin/ditto`, reusing the shared progress/cancellation model and non-destructive naming.
+2. **Read-Only Virtual `.zip` Browsing & Selective Extraction**
+   - Allow entering a `.zip` archive in a pane as a read-only virtual folder (Midnight Commander style) to browse subdirectories, Quick Look individual files inside the archive in the opposite pane, and copy selected files or subfolders directly to the opposite pane (`F5` / drag-and-drop) with conflict handling and cancellation.
+   - Build on the existing pure-Rust ZIP/ZIP64 Central Directory parser with bounded on-demand single-entry decompression and strict read-only guards for mutating operations.
+3. **On-Demand Directory Size Calculation**
    - Add user-triggered, off-UI-thread directory size calculation (zero background polling) with immediate cancellation on directory change, refresh, or FSEvents updates.
-3. **macOS `QLThumbnailGenerator` Integration in Quick Look**
+4. **macOS `QLThumbnailGenerator` Integration in Quick Look**
    - Generate on-demand macOS Quick Look thumbnails for third-party documents and unsupported container formats (e.g., Office, iWork, PSD) while preserving low memory usage and strict FFI isolation.
