@@ -328,6 +328,7 @@ fn ssh_navigation_path_jump_symlinks_history_and_enter_quick_look() {
     assert!(rt.state.path_jump.is_none());
     assert_eq!(rt.state.left.cwd, Location::ssh(host.clone(), "/var/log"));
     assert_eq!(rt.state.left.load_state, PaneLoadState::Ready);
+    assert_eq!(rt.state.status_notice, None);
     assert_eq!(backend.stat_call_count(), 0);
     assert_eq!(backend.active_targets_snapshot(), vec![host.clone()]);
 
@@ -753,4 +754,35 @@ fn remote_quick_look_updates_immediately_on_cursor_move_with_zero_network_fetche
     let meta_state = PreviewState::remote_metadata(PaneSide::Right, &remote_entry, 7);
     assert_eq!(meta_state.entry_name, "config.toml");
     assert_eq!(meta_state.file_size, Some(128));
+}
+
+#[test]
+fn ssh_connect_error_clears_connecting_notice_and_offers_back_to_local() {
+    let (_ws, left, right, backend, _host) = setup_remote_fixture();
+    let mut state = real_dir_state(&left, &right);
+    state.set_remote_backend(Arc::new(backend));
+    let spec = rune::AppSpec::new("test", (960.0, 620.0), fixture_state, crate::ui::view);
+    let mut rt = rune::App::new(spec)
+        .init(move || state)
+        .on_key_capture(AppState::on_key_capture)
+        .headless_runtime((960.0, 620.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Connecting to an unconfigured host fails in the mock backend.
+    rt.update(|s, tx| {
+        s.activate_connect_server_host("unreachable-host", tx);
+    });
+    rt.frame(0.0);
+    assert!(matches!(rt.state.left.load_state, PaneLoadState::Error(_)));
+    assert_eq!(
+        rt.state.status_notice, None,
+        "Connecting notice must clear once the connect attempt finishes with an error"
+    );
+
+    // Initial root error has no parent directory, so Back to Local is shown instead of Go to Parent.
+    assert!(rt.find("pane-left-error-parent").is_none());
+    assert!(rt.find("pane-left-error-local").is_some());
+
+    rt.click("pane-left-error-local");
+    assert_eq!(rt.state.left.cwd, Location::Local(left));
 }

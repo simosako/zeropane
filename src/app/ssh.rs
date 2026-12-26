@@ -371,6 +371,7 @@ impl AppState {
         if self.pane(side).load_gen != generation {
             return false;
         }
+        self.status_notice = None;
         let listing_result = match result {
             Ok((resolved, listing)) => {
                 self.pane_mut(side).cwd = Location::Ssh(resolved);

@@ -571,7 +571,7 @@ fn new_folder_bar(p: &'static Palette, state: &AppState, meta: &NewFolderMeta, h
 fn pane_content(p: &'static Palette, state: &AppState, side: PaneSide, is_active: bool) -> El {
     let pane = state.pane(side);
     let content = match &pane.load_state {
-        PaneLoadState::Error(message) => return error_state(p, side, message),
+        PaneLoadState::Error(message) => return error_state(p, state, side, message),
         PaneLoadState::Loading if pane.entries.is_empty() => {
             return empty_or_loading_state(
                 p,
@@ -1104,7 +1104,7 @@ fn entry_row(
     )
 }
 
-fn error_state(p: &'static Palette, side: PaneSide, message: &str) -> El {
+fn error_state(p: &'static Palette, state: &AppState, side: PaneSide, message: &str) -> El {
     let err_key = match side {
         PaneSide::Left => "pane-left-error",
         PaneSide::Right => "pane-right-error",
@@ -1113,6 +1113,70 @@ fn error_state(p: &'static Palette, side: PaneSide, message: &str) -> El {
         PaneSide::Left => "pane-left-error-parent",
         PaneSide::Right => "pane-right-error-parent",
     };
+    let local_key = match side {
+        PaneSide::Left => "pane-left-error-local",
+        PaneSide::Right => "pane-right-error-local",
+    };
+    let pane = state.pane(side);
+    let has_parent = pane.cwd.parent().is_some();
+    let remote_target = pane.ssh_target().cloned();
+
+    let mut actions = row().gap(8.0).center_y();
+    if has_parent {
+        actions = actions.child(
+            el().key(back_key)
+                .role("button")
+                .label("Go to Parent")
+                .focusable(true)
+                .h(28.0)
+                .px(12.0)
+                .center()
+                .radius(6.0)
+                .fill(p.row_selected_inactive)
+                .hover(p.row_hover)
+                .press(p.row_press)
+                .on_press(move |s: &mut AppState| {
+                    s.set_active_pane(side);
+                    s.navigate_parent(side);
+                })
+                .child(
+                    text("Go to Parent (⌫)")
+                        .font(theme::FONT_META)
+                        .color(p.text_primary)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+    if let Some(target) = remote_target {
+        let btn_label = if has_parent {
+            "Disconnect"
+        } else {
+            "Back to Local"
+        };
+        actions = actions.child(
+            el().key(local_key)
+                .role("button")
+                .label(btn_label)
+                .focusable(true)
+                .h(28.0)
+                .px(12.0)
+                .center()
+                .radius(6.0)
+                .fill(p.row_selected_inactive)
+                .hover(p.row_hover)
+                .press(p.row_press)
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    s.set_active_pane(side);
+                    let _ = s.disconnect_ssh_target(&target, tx);
+                })
+                .child(
+                    text(btn_label)
+                        .font(theme::FONT_META)
+                        .color(p.text_primary)
+                        .a11y_hidden(),
+                ),
+        );
+    }
 
     col()
         .key(err_key)
@@ -1153,29 +1217,7 @@ fn error_state(p: &'static Palette, side: PaneSide, message: &str) -> El {
                         .color(p.text_secondary)
                         .wrap(),
                 )
-                .child(
-                    el().key(back_key)
-                        .role("button")
-                        .label("Go to Parent")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(12.0)
-                        .center()
-                        .radius(6.0)
-                        .fill(p.row_selected_inactive)
-                        .hover(p.row_hover)
-                        .press(p.row_press)
-                        .on_press(move |s: &mut AppState| {
-                            s.set_active_pane(side);
-                            s.navigate_parent(side);
-                        })
-                        .child(
-                            text("Go to Parent (⌫)")
-                                .font(theme::FONT_META)
-                                .color(p.text_primary)
-                                .a11y_hidden(),
-                        ),
-                ),
+                .child(actions),
         )
 }
 

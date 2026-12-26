@@ -100,6 +100,7 @@ pub fn build_ssh_args(target: &SshTarget) -> Vec<String> {
         "-T".to_owned(),
         "-e".to_owned(),
         "none".to_owned(),
+        "-s".to_owned(),
     ];
     if let Some(user) = &target.user {
         args.push("-l".to_owned());
@@ -111,7 +112,6 @@ pub fn build_ssh_args(target: &SshTarget) -> Vec<String> {
     }
     args.push("--".to_owned());
     args.push(target.host.clone());
-    args.push("-s".to_owned());
     args.push("sftp".to_owned());
     args
 }
@@ -620,9 +620,9 @@ mod tests {
                 "-T",
                 "-e",
                 "none",
+                "-s",
                 "--",
                 "prod-web",
-                "-s",
                 "sftp",
             ]
         );
@@ -632,8 +632,21 @@ mod tests {
                 .with_user(Some("deploy".to_owned()))
                 .with_port(Some(2222)),
         );
+        let dash_dash_idx = full
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("-- separator");
+        let subsystem_flag_idx = full
+            .iter()
+            .position(|arg| arg == "-s")
+            .expect("-s subsystem flag");
+        assert!(
+            subsystem_flag_idx < dash_dash_idx,
+            "-s must precede `--` so OpenSSH treats it as an option, not a remote command"
+        );
         assert!(full.windows(2).any(|w| w == ["-l", "deploy"]));
         assert!(full.windows(2).any(|w| w == ["-p", "2222"]));
+        assert_eq!(full[dash_dash_idx + 1], "10.0.1.5");
         assert_eq!(full.last().map(String::as_str), Some("sftp"));
     }
 

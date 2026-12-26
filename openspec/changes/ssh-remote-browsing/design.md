@@ -67,8 +67,9 @@ pub enum Location {
 - `-o ConnectTimeout=10` (bounded connect failure)
 - `-T` (no pseudo-TTY allocation)
 - `-e none` (disable escape characters)
+- `-s` (request SSH subsystem invocation; must precede `--` so OpenSSH parses it as an option rather than a remote command)
 - optional `-l <user>` and `-p <port>` when explicitly set in `SshTarget`
-- `-- <host> -s sftp`
+- `-- <host> sftp`
 
 Speak the OpenSSH SFTP v3 binary protocol (4-byte big-endian length + 1-byte type + 4-byte request id + payload) over the child's `stdin`/`stdout` pipes using a small pure-Rust framing module covering only the Phase 1 message set:
 - `SSH_FXP_INIT` (version 3) / `SSH_FXP_VERSION`
