@@ -1,0 +1,898 @@
+//! Pane focus switching, directory navigation, history, sorting, refresh, and inline editors.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use rune::{Key, KeyEvent, TextEdit, Tx};
+
+use crate::fs::{self, DirEntry, EntryKind, JumpTarget, SortColumn, SortDirection, SortSpec};
+use crate::ops;
+use crate::pane::{PaneLoadState, PaneSide};
+use crate::preview::PreviewContent;
+
+use super::input::{is_char_key, is_letter_key};
+use super::{
+    ActiveOp, AppState, NEW_FOLDER_INPUT_KEY, NewFolderMeta, PATH_JUMP_INPUT_KEY, PathJumpMeta,
+    RENAME_INPUT_KEY, RenameMeta, pane_side_index, read_directory_listing_safe,
+};
+
+impl AppState {
+    /// Closes an empty quick-filter bar on `side` while preserving non-empty active filters.
+    pub(super) fn close_empty_filter_bar(&mut self, side: PaneSide) {
+        if self.pane(side).filter_open && !self.pane(side).has_active_filter() {
+            self.pane_mut(side).filter_open = false;
+            *self.filter_edit_mut(side) = TextEdit::default();
+        }
+    }
+
+    /// Switches active focus between the left and right panes, closing Quick Look first if open.
+    pub fn switch_active_pane(&mut self, tx: &mut Tx) {
+        self.dismiss_inline_editors(tx);
+        self.close_empty_filter_bar(self.active);
+        tx.blur();
+        if self.preview.is_some() {
+            self.close_preview(tx);
+        }
+        self.set_active_pane(self.active.opposite());
+    }
+
+    /// Handles a primary click on empty pane space: dismisses active inline editors (such as
+    /// inline rename), activates `side`, and closes any empty quick-filter bar without altering
+    /// the pane's current row selection.
+    pub fn click_pane_background(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.dismiss_inline_editors(tx);
+        self.set_active_pane(side);
+        self.close_empty_filter_bar(side);
+        self.last_click = None;
+    }
+
+    /// Sets active focus to `side`, refreshing both panes so active/inactive highlight updates.
+    pub fn set_active_pane(&mut self, side: PaneSide) {
+        if self.active != side {
+            let prev = self.active;
+            self.clear_type_ahead();
+            self.close_empty_filter_bar(prev);
+            if self.path_jump.take().is_some() {
+                self.path_jump_edit = TextEdit::default();
+            }
+            if self.rename.take().is_some() {
+                self.rename_edit = TextEdit::default();
+            }
+            if self.new_folder.take().is_some() {
+                self.new_folder_edit = TextEdit::default();
+            }
+            if self.preview.as_ref().is_some_and(|p| p.target_pane == side) {
+                self.teardown_preview_resources();
+                if let Some(prev_preview) = self.preview.take() {
+                    let was_markdown = matches!(prev_preview.content, PreviewContent::Markdown(_));
+                    drop(prev_preview);
+                    if was_markdown {
+                        rune_kit_core::markdown::trim_unused();
+                    }
+                }
+            }
+            self.active = side;
+            self.status_notice = None;
+            self.left.revision = self.left.revision.wrapping_add(1);
+            self.right.revision = self.right.revision.wrapping_add(1);
+        }
+    }
+
+    /// Navigates `side` to `target_dir` off the UI thread with generation fencing and records the
+    /// departed directory onto that pane's back history stack.
+    pub fn navigate_pane(
+        &mut self,
+        side: PaneSide,
+        target_dir: PathBuf,
+        select_child_name: Option<String>,
+    ) {
+        self.navigate_pane_with_history(side, target_dir, select_child_name, true);
+    }
+
+    fn navigate_pane_with_history(
+        &mut self,
+        side: PaneSide,
+        target_dir: PathBuf,
+        select_child_name: Option<String>,
+        record_history: bool,
+    ) {
+        self.clear_type_ahead();
+        if self.rename.as_ref().is_some_and(|r| r.side == side) {
+            self.rename = None;
+            self.rename_edit = TextEdit::default();
+        }
+        if self.new_folder.as_ref().is_some_and(|nf| nf.side == side) {
+            self.new_folder = None;
+            self.new_folder_edit = TextEdit::default();
+        }
+        *self.filter_edit_mut(side) = TextEdit::default();
+        self.status_notice = None;
+        if record_history {
+            self.pane_mut(side).record_history(&target_dir);
+        }
+        let generation = self
+            .pane_mut(side)
+            .begin_navigation(target_dir.clone(), select_child_name);
+        self.deferred_watch_refresh[pane_side_index(side)] = false;
+        self.sync_directory_watcher();
+
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+
+        let task_name = match side {
+            PaneSide::Left => "zeropane read left dir",
+            PaneSide::Right => "zeropane read right dir",
+        };
+        let _ = rune::task::spawn(task_name, move || {
+            let result = read_directory_listing_safe(&target_dir);
+            handle.update_if(move |state, tx| {
+                let changed = state.apply_listing_result(side, generation, result);
+                if changed {
+                    tx.scroll_to_instant(side.scroll_key(), 0.0, 0.0);
+                    if let Some(target_y) = state.pane(side).target_scroll_for_selection() {
+                        state.pane(side).set_scroll_y(target_y);
+                        tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
+                    }
+                    if side == state.active && state.preview.is_some() {
+                        state.refresh_preview_for_active(tx);
+                    }
+                }
+                changed
+            });
+        });
+    }
+
+    /// Navigates `side` back one entry in its directory history (`⌘[`), restoring cursor proximity.
+    pub fn go_back(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        self.dismiss_inline_editors(tx);
+        self.set_active_pane(side);
+        let Some(entry) = self.pane_mut(side).pop_back_push_forward() else {
+            return false;
+        };
+        tx.blur();
+        self.navigate_pane_with_history(side, entry.dir, entry.selected_name, false);
+        true
+    }
+
+    /// Navigates `side` forward one entry in its directory history (`⌘]`), restoring cursor proximity.
+    pub fn go_forward(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        self.dismiss_inline_editors(tx);
+        self.set_active_pane(side);
+        let Some(entry) = self.pane_mut(side).pop_forward_push_back() else {
+            return false;
+        };
+        tx.blur();
+        self.navigate_pane_with_history(side, entry.dir, entry.selected_name, false);
+        true
+    }
+
+    /// Applies an asynchronous directory listing result for `side` if `generation` is still current.
+    pub fn apply_listing_result(
+        &mut self,
+        side: PaneSide,
+        generation: u64,
+        result: Result<fs::DirListing, String>,
+    ) -> bool {
+        let show_hidden = self.show_hidden;
+        self.pane_mut(side)
+            .apply_listing_result(generation, result, show_hidden)
+    }
+
+    /// Applies an asynchronous directory load result for `side` if `generation` is still current.
+    #[allow(dead_code)]
+    pub fn apply_load_result(
+        &mut self,
+        side: PaneSide,
+        generation: u64,
+        result: Result<Vec<DirEntry>, String>,
+    ) -> bool {
+        let show_hidden = self.show_hidden;
+        self.pane_mut(side)
+            .apply_load_result(generation, result, show_hidden)
+    }
+
+    /// Toggles visibility of dotfiles across both panes in memory without disk I/O (`⇧⌘.`).
+    pub fn toggle_show_hidden(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        let prev_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
+
+        self.show_hidden = !self.show_hidden;
+        let show = self.show_hidden;
+
+        for side in [PaneSide::Left, PaneSide::Right] {
+            if self.pane_mut(side).set_show_hidden(show) {
+                let scroll_y = self.pane(side).current_scroll_y();
+                tx.scroll_to_instant(side.scroll_key(), 0.0, scroll_y);
+            }
+        }
+
+        self.sync_active_scroll(tx);
+
+        if self.preview.is_some() {
+            let next_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
+            if prev_active_path != next_active_path {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+
+        self.status_notice = Some(if show {
+            "Showing hidden files".to_owned()
+        } else {
+            "Hiding hidden files".to_owned()
+        });
+        self.flush_persisted_state();
+    }
+
+    /// Changes or reverses the sort order of `side` independently in memory without disk I/O.
+    pub fn toggle_sort_column(&mut self, side: PaneSide, column: SortColumn, tx: &mut Tx) {
+        let next_sort = self.pane(side).sort.toggled(column);
+        self.set_pane_sort(side, next_sort, tx);
+    }
+
+    /// Applies an explicit `SortSpec` to `side` independently in memory without disk I/O.
+    pub fn set_pane_sort(&mut self, side: PaneSide, sort: SortSpec, tx: &mut Tx) {
+        self.dismiss_inline_editors(tx);
+        self.set_active_pane(side);
+
+        let prev_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
+        if self.pane_mut(side).set_sort(sort) {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() {
+                let next_active_path = self.active_pane().selected_entry().map(|e| e.path.clone());
+                if prev_active_path != next_active_path {
+                    self.refresh_preview_for_active(tx);
+                }
+            }
+            let spec = self.pane(side).sort;
+            let direction = match spec.direction {
+                SortDirection::Ascending => "ascending",
+                SortDirection::Descending => "descending",
+            };
+            self.status_notice = Some(format!("Sorted by {} ({direction})", spec.column.label()));
+            self.flush_persisted_state();
+        }
+    }
+
+    pub(super) fn select_sort_column_for_menu(
+        &mut self,
+        side: PaneSide,
+        column: SortColumn,
+        tx: &mut Tx,
+    ) {
+        if self.pane(side).sort.column == column {
+            return;
+        }
+        self.set_pane_sort(side, SortSpec::new(column, column.default_direction()), tx);
+    }
+
+    /// Navigates `side` up to its parent directory, scheduling the exited folder to be reselected.
+    pub fn navigate_parent(&mut self, side: PaneSide) -> bool {
+        let cwd = &self.pane(side).cwd;
+        let Some(parent) = cwd.parent().map(Path::to_path_buf) else {
+            return false;
+        };
+        let exited_name = cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        self.navigate_pane(side, parent, exited_name);
+        true
+    }
+
+    /// Refreshes `side` in-place off the UI thread while preserving cursor proximity and scroll.
+    pub fn refresh_pane(&mut self, side: PaneSide, select_name: Option<String>, tx: &mut Tx) {
+        self.refresh_pane_with_options(side, select_name, false, tx);
+    }
+
+    fn selected_non_parent_name(&self, side: PaneSide) -> Option<String> {
+        self.pane(side)
+            .selected_entry()
+            .filter(|entry| entry.kind != EntryKind::Parent)
+            .map(|entry| entry.name.clone())
+    }
+
+    /// Manually refreshes the active pane in place (`⌘R`), preserving selection and reloading any
+    /// open Quick Look preview.
+    pub fn refresh_active_pane(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        self.dismiss_popovers();
+        self.cancel_rename(tx);
+        let side = self.active;
+        let selected_name = self.selected_non_parent_name(side);
+        self.status_notice = Some("Refreshed".to_owned());
+        self.refresh_pane_with_options(side, selected_name, true, tx);
+    }
+
+    /// Manually refreshes both left and right panes simultaneously in place (`⇧⌘R`).
+    pub fn refresh_both_panes(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        self.dismiss_popovers();
+        self.cancel_rename(tx);
+        let active_side = self.active;
+        for side in [PaneSide::Left, PaneSide::Right] {
+            let selected_name = self.selected_non_parent_name(side);
+            self.refresh_pane_with_options(side, selected_name, side == active_side, tx);
+        }
+        self.status_notice = Some("Refreshed both panes".to_owned());
+    }
+
+    pub(super) fn refresh_pane_with_options(
+        &mut self,
+        side: PaneSide,
+        select_name: Option<String>,
+        force_preview_refresh: bool,
+        tx: &mut Tx,
+    ) {
+        let target_dir = self.pane(side).cwd.clone();
+        let fallback_index = self.pane(side).selected;
+        let generation = self
+            .pane_mut(side)
+            .begin_refresh(select_name, fallback_index);
+
+        let Some(handle) = self.app_handle.clone() else {
+            // In headless unit tests without a live AppHandle, apply synchronously if target exists.
+            if target_dir.is_dir() {
+                let result = fs::read_directory_listing(&target_dir, SystemTime::now());
+                self.finish_pane_refresh_with_options(
+                    side,
+                    generation,
+                    result,
+                    force_preview_refresh,
+                    tx,
+                );
+            }
+            return;
+        };
+
+        let task_name = match side {
+            PaneSide::Left => "zeropane refresh left dir",
+            PaneSide::Right => "zeropane refresh right dir",
+        };
+        let _ = rune::task::spawn(task_name, move || {
+            let result = read_directory_listing_safe(&target_dir);
+            handle.update_if(move |state, tx| {
+                state.finish_pane_refresh_with_options(
+                    side,
+                    generation,
+                    result,
+                    force_preview_refresh,
+                    tx,
+                )
+            });
+        });
+    }
+
+    fn finish_pane_refresh_with_options(
+        &mut self,
+        side: PaneSide,
+        generation: u64,
+        result: Result<fs::DirListing, String>,
+        force_preview_refresh: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        let changed = self.apply_listing_result(side, generation, result);
+        if changed {
+            let scroll_y = self.pane(side).current_scroll_y();
+            tx.scroll_to_instant(side.scroll_key(), 0.0, scroll_y);
+            if let Some(target_y) = self.pane(side).target_scroll_for_selection() {
+                self.pane(side).set_scroll_y(target_y);
+                tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
+            }
+            if side == self.active && self.preview.is_some() {
+                let preview_stale = match (
+                    self.preview.as_ref().map(|p| &p.source_path),
+                    self.active_pane().selected_entry().map(|e| &e.path),
+                ) {
+                    (Some(prev_path), Some(sel_path)) => prev_path != sel_path,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if force_preview_refresh || preview_stale {
+                    self.refresh_preview_for_active(tx);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Opens the inline pane-header direct path editor (`⇧⌘G` / `⌘L`) prefilled with the active
+    /// pane's path.
+    pub fn open_path_jump(&mut self, tx: &mut Tx) {
+        self.open_path_jump_for(self.active, tx);
+    }
+
+    /// Activates `side` (when inactive) and opens the inline direct path editor inside `side`'s
+    /// pane header, prefilled and selected with that pane's current directory path.
+    pub fn open_path_jump_for(&mut self, side: PaneSide, tx: &mut Tx) {
+        if self.pending_conflict.is_some() {
+            return;
+        }
+        self.set_active_pane(side);
+        self.clear_type_ahead();
+        self.close_bookmarks_popover();
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+        self.close_empty_filter_bar(side);
+        let initial = self.display_path(side);
+        let mut edit = TextEdit::new(initial);
+        edit.anchor = 0;
+        edit.focus = edit.text.len();
+        self.path_jump_edit = edit;
+        self.path_jump = Some(PathJumpMeta {
+            target_pane: side,
+            error: None,
+        });
+        tx.focus(PATH_JUMP_INPUT_KEY, true);
+    }
+
+    /// Clears the inline validation error message on the active path editor when the user edits text.
+    pub fn clear_path_jump_error(&mut self) {
+        if let Some(jump) = self.path_jump.as_mut() {
+            jump.error = None;
+        }
+    }
+
+    /// Cancels inline direct path editing without changing either pane's directory.
+    pub fn cancel_path_jump(&mut self, tx: &mut Tx) {
+        if self.path_jump.take().is_some() {
+            self.path_jump_edit = TextEdit::default();
+            tx.blur();
+            self.flush_deferred_watch_refresh(tx);
+        }
+    }
+
+    /// Validates and navigates to the path currently entered in the inline pane-header path editor.
+    ///
+    /// Returns `true` when navigation started and the editor closed; returns `false` when the path
+    /// is invalid (keeping the editor open with the user's text intact so they can fix it).
+    pub fn submit_path_jump(&mut self, tx: &mut Tx) -> bool {
+        let Some(target_pane) = self.path_jump.as_ref().map(|jump| jump.target_pane) else {
+            return false;
+        };
+        let resolved = fs::resolve_jump_path(
+            &self.path_jump_edit.text,
+            &self.pane(target_pane).cwd,
+            self.home_dir.as_deref(),
+        );
+        match resolved {
+            Ok(JumpTarget::Directory(dir)) => {
+                self.path_jump = None;
+                self.path_jump_edit = TextEdit::default();
+                tx.blur();
+                self.navigate_pane(target_pane, dir, None);
+                self.flush_deferred_watch_refresh(tx);
+                true
+            }
+            Ok(JumpTarget::SelectInParent { dir, entry_name }) => {
+                self.path_jump = None;
+                self.path_jump_edit = TextEdit::default();
+                tx.blur();
+                self.navigate_pane(target_pane, dir, Some(entry_name));
+                self.flush_deferred_watch_refresh(tx);
+                true
+            }
+            Err(message) => {
+                if let Some(jump) = self.path_jump.as_mut() {
+                    jump.error = Some(message);
+                }
+                tx.focus(PATH_JUMP_INPUT_KEY, true);
+                false
+            }
+        }
+    }
+
+    /// Starts inline renaming (`F2`) on the active pane's selected entry with Finder-style base-name
+    /// pre-selection. Ignores the synthetic `..` parent row and active busy/conflict states.
+    pub fn start_rename(&mut self, tx: &mut Tx) -> bool {
+        self.clear_type_ahead();
+        if !self.ensure_not_busy() {
+            return false;
+        }
+        self.close_bookmarks_popover();
+        self.cancel_path_jump(tx);
+        self.cancel_new_folder(tx);
+        self.close_empty_filter_bar(self.active);
+
+        let side = self.active;
+        let index = self.pane(side).selected;
+        let Some(entry) = self.pane(side).selected_entry().cloned() else {
+            return false;
+        };
+        if entry.kind == EntryKind::Parent {
+            return false;
+        }
+        self.pane_mut(side).clear_selection();
+
+        self.sync_active_scroll(tx);
+
+        let selection_end = ops::rename_selection_end(&entry.name, entry.kind);
+        let mut edit = TextEdit::new(entry.name.clone());
+        edit.anchor = 0;
+        edit.focus = selection_end;
+
+        self.rename_edit = edit;
+        self.rename = Some(RenameMeta {
+            side,
+            index,
+            src_path: entry.path,
+            original_name: entry.name,
+            error: None,
+        });
+        self.status_notice = None;
+        tx.focus(RENAME_INPUT_KEY, false);
+        true
+    }
+
+    /// Clears any inline rename validation error once the user edits the filename text.
+    pub fn clear_rename_error(&mut self) {
+        if let Some(meta) = self.rename.as_mut()
+            && meta.error.take().is_some()
+        {
+            self.status_notice = None;
+        }
+    }
+
+    /// Cancels inline renaming without modifying the filesystem and returns focus to the workspace.
+    pub fn cancel_rename(&mut self, tx: &mut Tx) {
+        if let Some(meta) = self.rename.take() {
+            self.rename_edit = TextEdit::default();
+            if meta.error.is_some() {
+                self.status_notice = None;
+            }
+            tx.blur();
+            self.flush_deferred_watch_refresh(tx);
+        }
+    }
+
+    /// Validates and executes the active inline rename off the UI thread.
+    ///
+    /// Returns `true` when the editor closed (either as a no-op or after dispatching rename);
+    /// returns `false` when validation or collision checks fail, preserving the user's text.
+    pub fn submit_rename(&mut self, tx: &mut Tx) -> bool {
+        let Some(meta) = self.rename.as_ref() else {
+            return false;
+        };
+        let src_path = meta.src_path.clone();
+        let original_name = meta.original_name.clone();
+
+        let trimmed = match ops::validate_entry_name(&self.rename_edit.text) {
+            Ok(name) => name.to_owned(),
+            Err(msg) => {
+                if let Some(meta_mut) = self.rename.as_mut() {
+                    meta_mut.error = Some(msg.clone());
+                }
+                self.status_notice = Some(msg);
+                tx.focus(RENAME_INPUT_KEY, false);
+                return false;
+            }
+        };
+
+        if trimmed == original_name {
+            self.cancel_rename(tx);
+            return true;
+        }
+
+        if ops::rename_would_collide(&src_path, &trimmed) {
+            let msg = format!("\"{trimmed}\" already exists");
+            if let Some(meta_mut) = self.rename.as_mut() {
+                meta_mut.error = Some(msg.clone());
+            }
+            self.status_notice = Some(msg);
+            tx.focus(RENAME_INPUT_KEY, false);
+            return false;
+        }
+
+        if !self.ensure_not_busy() {
+            return false;
+        }
+
+        self.rename = None;
+        self.rename_edit = TextEdit::default();
+        tx.blur();
+
+        self.status_notice = Some(format!("Renaming \"{original_name}\"…"));
+        self.active_op = Some(ActiveOp::single());
+        self.sync_standard_undo_menu();
+
+        let Some(handle) = self.app_handle.clone() else {
+            let outcome = ops::execute_rename(&src_path, &trimmed);
+            self.finish_op_outcome(outcome, tx);
+            return true;
+        };
+
+        let _ = rune::task::spawn("zeropane rename", move || {
+            let outcome = ops::execute_rename(&src_path, &trimmed);
+            handle.update_if(move |state, tx| {
+                state.finish_op_outcome(outcome, tx);
+                true
+            });
+        });
+        true
+    }
+
+    /// Starts inline new-folder creation (`⇧⌘N` / `F7`) inside the active pane with a unique
+    /// macOS-style default name pre-selected for immediate replacement.
+    pub fn start_new_folder(&mut self, tx: &mut Tx) -> bool {
+        self.clear_type_ahead();
+        if !self.ensure_not_busy() {
+            return false;
+        }
+        if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
+            return false;
+        }
+        self.close_bookmarks_popover();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.close_empty_filter_bar(self.active);
+
+        let side = self.active;
+        let parent_dir = self.pane(side).cwd.clone();
+        let initial = ops::default_new_folder_name(&parent_dir);
+        let mut edit = TextEdit::new(initial);
+        edit.anchor = 0;
+        edit.focus = edit.text.len();
+
+        self.new_folder_edit = edit;
+        self.new_folder = Some(NewFolderMeta {
+            side,
+            parent_dir,
+            error: None,
+        });
+        self.status_notice = None;
+        tx.focus(NEW_FOLDER_INPUT_KEY, true);
+        true
+    }
+
+    /// Opens and focuses the inline quick-filter bar (`⌘F`) for the active pane with zero disk I/O.
+    pub fn open_quick_filter(&mut self, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        self.clear_type_ahead();
+        self.close_bookmarks_popover();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+
+        let side = self.active;
+        let current_query = self.pane(side).filter_query.clone();
+        let mut edit = TextEdit::new(current_query);
+        edit.anchor = 0;
+        edit.focus = edit.text.len();
+        *self.filter_edit_mut(side) = edit;
+        self.pane_mut(side).filter_open = true;
+        self.status_notice = None;
+        tx.focus(side.filter_input_key(), true);
+        true
+    }
+
+    /// Applies the current text in `side`'s quick-filter input live in memory without disk I/O.
+    pub fn update_filter_query(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.set_active_pane(side);
+        let query = self.filter_edit(side).text.clone();
+        let show_hidden = self.show_hidden;
+        let prev_path = self.pane(side).selected_entry().map(|e| e.path.clone());
+
+        if self.pane_mut(side).set_filter_query(query, show_hidden) {
+            let scroll_y = self.pane(side).current_scroll_y();
+            tx.scroll_to_instant(side.scroll_key(), 0.0, scroll_y);
+            if let Some(target_y) = self.pane(side).target_scroll_for_selection() {
+                self.pane(side).set_scroll_y(target_y);
+                tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
+            }
+            if side == self.active && self.preview.is_some() {
+                let next_path = self.pane(side).selected_entry().map(|e| e.path.clone());
+                if prev_path != next_path {
+                    self.refresh_preview_for_active(tx);
+                }
+            }
+        }
+    }
+
+    /// Returns keyboard focus from `side`'s quick-filter input to the pane list without opening
+    /// the selected entry (`⇧Return`), keeping any non-empty filter active (or closing when empty).
+    pub fn blur_quick_filter(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.set_active_pane(side);
+        self.close_empty_filter_bar(side);
+        tx.blur();
+    }
+
+    /// Commits `side`'s quick-filter input (`Return`), blurring the input and immediately opening
+    /// or entering the selected entry unless the active filter currently has zero real matches.
+    pub fn submit_quick_filter(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.set_active_pane(side);
+        let skip_zero_match_parent =
+            self.pane(side).has_active_filter() && self.pane(side).item_count() == 0;
+        self.close_empty_filter_bar(side);
+        tx.blur();
+        if !skip_zero_match_parent {
+            let _ = self.activate_selected(side, tx);
+        }
+    }
+
+    /// Clears `side`'s quick-filter query, closes its filter bar, restores filtered entries in
+    /// memory without disk I/O, and returns focus to the pane workspace.
+    pub fn clear_quick_filter(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        let show_hidden = self.show_hidden;
+        let prev_path = self.pane(side).selected_entry().map(|e| e.path.clone());
+        *self.filter_edit_mut(side) = TextEdit::default();
+        let cleared = self.pane_mut(side).clear_filter(show_hidden);
+        if cleared {
+            let scroll_y = self.pane(side).current_scroll_y();
+            tx.scroll_to_instant(side.scroll_key(), 0.0, scroll_y);
+            if let Some(target_y) = self.pane(side).target_scroll_for_selection() {
+                self.pane(side).set_scroll_y(target_y);
+                tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
+            }
+            if side == self.active && self.preview.is_some() {
+                let next_path = self.pane(side).selected_entry().map(|e| e.path.clone());
+                if prev_path != next_path {
+                    self.refresh_preview_for_active(tx);
+                }
+            }
+            tx.blur();
+        }
+        cleared
+    }
+
+    /// Moves selection down inside `side` while the quick-filter input retains keyboard focus.
+    pub fn filter_move_down(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.set_active_pane(side);
+        if self.pane_mut(side).move_down() {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+    }
+
+    /// Moves selection up inside `side` while the quick-filter input retains keyboard focus.
+    pub fn filter_move_up(&mut self, side: PaneSide, tx: &mut Tx) {
+        self.set_active_pane(side);
+        if self.pane_mut(side).move_up() {
+            self.sync_active_scroll(tx);
+            if self.preview.is_some() {
+                self.refresh_preview_for_active(tx);
+            }
+        }
+    }
+
+    /// Intercepts navigation and dismissal keys while `side`'s quick-filter input has focus.
+    pub fn handle_filter_input_key(&mut self, side: PaneSide, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let shift_only = ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
+        let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+
+        if cmd_only && is_char_key(&ev.key, tx.key_base(), '[') {
+            let _ = self.go_back(side, tx);
+            return true;
+        }
+        if cmd_only && is_char_key(&ev.key, tx.key_base(), ']') {
+            let _ = self.go_forward(side, tx);
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'f') {
+            let edit = self.filter_edit_mut(side);
+            edit.anchor = 0;
+            edit.focus = edit.text.len();
+            return true;
+        }
+
+        match &ev.key {
+            Key::Escape if no_mods => {
+                let _ = self.clear_quick_filter(side, tx);
+                true
+            }
+            Key::Enter if shift_only => {
+                self.blur_quick_filter(side, tx);
+                true
+            }
+            Key::Down if no_mods => {
+                self.filter_move_down(side, tx);
+                true
+            }
+            Key::Up if no_mods => {
+                self.filter_move_up(side, tx);
+                true
+            }
+            Key::Tab if no_mods => {
+                self.switch_active_pane(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Clears any inline new-folder validation error once the user edits the folder name text.
+    pub fn clear_new_folder_error(&mut self) {
+        if let Some(meta) = self.new_folder.as_mut()
+            && meta.error.take().is_some()
+        {
+            self.status_notice = None;
+        }
+    }
+
+    /// Cancels inline new-folder creation without mutating the filesystem and restores focus.
+    pub fn cancel_new_folder(&mut self, tx: &mut Tx) {
+        if let Some(meta) = self.new_folder.take() {
+            self.new_folder_edit = TextEdit::default();
+            if meta.error.is_some() {
+                self.status_notice = None;
+            }
+            tx.blur();
+            self.flush_deferred_watch_refresh(tx);
+        }
+    }
+
+    /// Validates and creates the requested folder off the UI thread.
+    ///
+    /// Returns `true` when creation was dispatched and the editor closed; returns `false` when
+    /// validation or collision checks fail, preserving the user's input text.
+    pub fn submit_new_folder(&mut self, tx: &mut Tx) -> bool {
+        let Some(meta) = self.new_folder.as_ref() else {
+            return false;
+        };
+        let parent_dir = meta.parent_dir.clone();
+
+        let trimmed = match ops::validate_entry_name(&self.new_folder_edit.text) {
+            Ok(name) => name.to_owned(),
+            Err(msg) => {
+                if let Some(meta_mut) = self.new_folder.as_mut() {
+                    meta_mut.error = Some(msg.clone());
+                }
+                self.status_notice = Some(msg);
+                tx.focus(NEW_FOLDER_INPUT_KEY, true);
+                return false;
+            }
+        };
+
+        if ops::folder_name_exists(&parent_dir, &trimmed) {
+            let msg = format!("\"{trimmed}\" already exists");
+            if let Some(meta_mut) = self.new_folder.as_mut() {
+                meta_mut.error = Some(msg.clone());
+            }
+            self.status_notice = Some(msg);
+            tx.focus(NEW_FOLDER_INPUT_KEY, true);
+            return false;
+        }
+
+        if !self.ensure_not_busy() {
+            return false;
+        }
+
+        self.new_folder = None;
+        self.new_folder_edit = TextEdit::default();
+        tx.blur();
+
+        self.status_notice = Some(format!("Creating folder \"{trimmed}\"…"));
+        self.active_op = Some(ActiveOp::single());
+        self.sync_standard_undo_menu();
+
+        let Some(handle) = self.app_handle.clone() else {
+            let outcome = ops::execute_create_folder(&parent_dir, &trimmed);
+            self.finish_op_outcome(outcome, tx);
+            return true;
+        };
+
+        let _ = rune::task::spawn("zeropane create folder", move || {
+            let outcome = ops::execute_create_folder(&parent_dir, &trimmed);
+            handle.update_if(move |state, tx| {
+                state.finish_op_outcome(outcome, tx);
+                true
+            });
+        });
+        true
+    }
+
+    /// Formats the active pane's directory path with `~` home abbreviation.
+    #[must_use]
+    pub fn display_path(&self, side: PaneSide) -> String {
+        fs::abbreviate_home(&self.pane(side).cwd, self.home_dir.as_deref())
+    }
+}

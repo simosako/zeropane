@@ -20,11 +20,12 @@ devtools = ["rune/devtools", "rune/headless"]
 # `fast_clean_own` debug assertion bug on `fe9b5cfd` with virtual lists), release-unused
 # `devtools`/`headless` tooling, and non-macOS/unused features (`cpu-boot`, `hunspell`,
 # `spellcheck`, `dbus`, `x11`, `web-*`, `windows-*`).
-# Pinned to the public `simosako/rune` fork (`feat/macos-standard-menu-validation`, based on
-# `feat/macos-drop-feedback` / `anomalyco/rune@fe9b5cfd`) carrying minimal macOS patches for
-# `drop.rs` DropFeedback/Mods forwarding and `validateMenuItem:` standard Edit Undo/Redo
-# menu validation until merged upstream.
-rune = { git = "https://github.com/simosako/rune", rev = "ab4a988524ca388643fd1e42707ea52412e74c68", default-features = false, features = [
+# Pinned to the public `simosako/rune` fork (`fix/release-hidden-layout-rehydrate`, based on
+# `feat/macos-standard-menu-validation` / `feat/macos-drop-feedback` / `anomalyco/rune@fe9b5cfd`)
+# carrying minimal macOS/runtime patches for `drop.rs` DropFeedback/Mods forwarding,
+# `validateMenuItem:` standard Edit Undo/Redo menu validation, and `LayoutStore` slot
+# rehydration after `release_hidden` until merged upstream.
+rune = { git = "https://github.com/simosako/rune", rev = "cf087c851089ccf917f06abc00e52ad65081e5ac", default-features = false, features = [
     "accessibility",
     "aat",
     "animated",
@@ -52,13 +53,13 @@ rune = { git = "https://github.com/simosako/rune", rev = "ab4a988524ca388643fd1e
     "virtual-list",
     "webp",
 ] }
-rune-highlights = { git = "https://github.com/simosako/rune", rev = "ab4a988524ca388643fd1e42707ea52412e74c68" }
-rune-kit-core = { git = "https://github.com/simosako/rune", rev = "ab4a988524ca388643fd1e42707ea52412e74c68", default-features = false, features = ["markdown", "syntax", "mermaid", "ansi-log"] }
+rune-highlights = { git = "https://github.com/simosako/rune", rev = "cf087c851089ccf917f06abc00e52ad65081e5ac" }
+rune-kit-core = { git = "https://github.com/simosako/rune", rev = "cf087c851089ccf917f06abc00e52ad65081e5ac", default-features = false, features = ["markdown", "syntax", "mermaid", "ansi-log"] }
 trash = "5"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 
 [dev-dependencies]
-rune = { git = "https://github.com/simosako/rune", rev = "ab4a988524ca388643fd1e42707ea52412e74c68", default-features = false, features = ["devtools", "headless"] }
+rune = { git = "https://github.com/simosako/rune", rev = "cf087c851089ccf917f06abc00e52ad65081e5ac", default-features = false, features = ["devtools", "headless"] }
 
 [profile.dev]
 debug = "line-tables-only"

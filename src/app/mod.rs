@@ -1,0 +1,711 @@
+//! Application state, dual-pane coordination, Quick Look preview pipeline, file operations,
+//! keyboard routing, and off-thread directory loading.
+
+mod bookmarks;
+mod drag_drop;
+mod external;
+mod input;
+mod navigation;
+mod operations;
+mod preview;
+
+#[cfg(test)]
+mod tests;
+
+pub use bookmarks::{BookmarksPopoverState, QuickAccessItem, QuickAccessKind};
+pub use drag_drop::{
+    ActiveDragState, DragSourceItem, DropTarget, ExternalDragOutState, ExternalDropState,
+    FileDragPayload, HoveredDropTarget,
+};
+#[cfg(test)]
+pub use drag_drop::{
+    is_ephemeral_external_drop, is_valid_drop_destination, is_valid_external_drop_destination,
+    resolve_drag_transfer_kind, resolve_external_drag_transfer_kind,
+};
+#[cfg(test)]
+pub use external::FinderLaunchRequest;
+pub use external::TerminalPickerState;
+pub use operations::{ActiveOp, BatchProgress, ConflictPrompt, QueuedTransfer};
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use rune::{AppHandle, ImageCache, Latest, Mods, TextEdit, Tx, Waker, WindowGeometry};
+use rune_kit_core::ansi_log::AnsiLog;
+use rune_kit_core::diff::DiffState;
+
+use crate::fs::{self, EntryKind};
+use crate::ops::UndoEntry;
+use crate::pane::{PaneSide, PaneState};
+use crate::preview::{PdfPageOutcome, PreviewOutcome, PreviewState};
+use crate::state_store::{self, PersistedState};
+use crate::terminal::TerminalPreference;
+use crate::watcher::DirWatcher;
+
+/// Maximum interval between two clicks on the same row to treat them as a double-click.
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
+
+/// Debounce window for cursor-following Quick Look preview requests.
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(35);
+
+/// Active progress refresh interval while a Quick Look media clip is playing or seeking (~20 Hz).
+const MEDIA_PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Relative seek step in seconds for `-5s` / `+5s` buttons and `←` / `→` media shortcuts.
+pub const MEDIA_SEEK_STEP_SECS: f64 = 5.0;
+
+/// Target Retina display scale for scaled Quick Look image decodes.
+const IMAGE_DECODE_SCALE: f32 = 2.0;
+
+/// Idle window after which the type-ahead filename query resets lazily on the next keystroke.
+pub const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// Maximum number of in-memory file-operation undo entries retained per session.
+pub const MAX_UNDO_HISTORY: usize = 50;
+
+/// Stable element key for the inline pane-header direct path navigation text input.
+pub const PATH_JUMP_INPUT_KEY: &str = "path-jump-input";
+
+/// Stable element key for the inline filename rename text input inside the active selected row.
+pub const RENAME_INPUT_KEY: &str = "inline-rename-input";
+
+/// Stable element key for the inline new-folder creation text input inside the active pane.
+pub const NEW_FOLDER_INPUT_KEY: &str = "new-folder-input";
+
+/// Active direct path navigation session shown in the top bar (`⇧⌘G` / `⌘L`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathJumpMeta {
+    pub target_pane: PaneSide,
+    pub error: Option<String>,
+}
+
+/// Active inline filename rename session shown inside the active pane's selected row (`F2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameMeta {
+    pub side: PaneSide,
+    pub index: usize,
+    pub src_path: PathBuf,
+    pub original_name: String,
+    pub error: Option<String>,
+}
+
+/// Active inline new-folder creation session shown beneath the active pane's column headers (`⇧⌘N` / `F7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewFolderMeta {
+    pub side: PaneSide,
+    pub parent_dir: PathBuf,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TypeAheadState {
+    query: String,
+    last_key_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClickRecord {
+    side: PaneSide,
+    index: usize,
+    at: Instant,
+}
+
+pub struct AppState {
+    pub left: PaneState,
+    pub right: PaneState,
+    pub active: PaneSide,
+    /// Whether Unix dotfiles (entries starting with `.`, excluding `..`) are displayed. Defaults to `true`.
+    pub show_hidden: bool,
+    /// Whether Quick Look text and source previews wrap long lines by default. Defaults to `true`.
+    pub preview_wrap: bool,
+    /// Preferred macOS terminal application used by `Open in <Terminal>` (defaults to `Terminal.app`).
+    pub terminal_app: TerminalPreference,
+    pub home_dir: Option<PathBuf>,
+    pub app_handle: Option<AppHandle<AppState>>,
+    pub status_notice: Option<String>,
+    /// User-saved bookmarked directories (ordered, deduplicated, capped at `MAX_BOOKMARKS`).
+    pub bookmarks: Vec<PathBuf>,
+    /// Canonicalized paths corresponding to `bookmarks` so per-frame UI checks avoid disk I/O.
+    canonical_bookmarks: Vec<Option<PathBuf>>,
+    /// Active Bookmarks popover state (when open via `⌘B` or titlebar button).
+    pub bookmarks_popover: Option<BookmarksPopoverState>,
+    /// Active on-demand Terminal App picker popover state (when open via `zeropane > Terminal App…`).
+    pub terminal_picker: Option<TerminalPickerState>,
+    terminal_scan_gen: u64,
+    #[cfg(test)]
+    pub last_terminal_launch: Option<(TerminalPreference, PathBuf)>,
+    #[cfg(test)]
+    pub last_finder_launch: Option<FinderLaunchRequest>,
+    /// Last non-maximized/non-fullscreen logical window size reported by `App::on_window_geometry`.
+    pub window_size: Option<(u32, u32)>,
+    /// Optional path to persist lightweight session state (`None` in headless scenes/tests).
+    pub persistence_path: Option<PathBuf>,
+    last_saved_state: Option<PersistedState>,
+    /// Active opposite-pane Quick Look preview (if open). Shadowed `PaneState` stays intact.
+    pub preview: Option<PreviewState>,
+    /// Currently running background file operation (if any).
+    pub active_op: Option<ActiveOp>,
+    /// Pending destination name conflict awaiting user resolution (if any).
+    pub pending_conflict: Option<ConflictPrompt>,
+    /// Bounded in-memory undo stack for recent reversible file operations (`MAX_UNDO_HISTORY`).
+    pub undo_stack: VecDeque<UndoEntry>,
+    /// In-memory redo stack populated by undo and cleared on any new mutating file operation.
+    pub redo_stack: Vec<UndoEntry>,
+    /// Active in-app file drag-and-drop session state (if any).
+    pub active_drag: Option<ActiveDragState>,
+    /// Active external macOS file drag-in hover state (if any).
+    pub external_drop: Option<ExternalDropState>,
+    /// Active native macOS drag-out session handed off from zeropane (if any).
+    pub external_drag_out: Option<ExternalDragOutState>,
+    /// Latest modifier key state tracked via `App::on_modifiers` and drag pointer actions.
+    pub active_mods: Mods,
+    /// Active inline pane-header direct path editor metadata (when open via click, `⇧⌘G`, or `⌘L`).
+    pub path_jump: Option<PathJumpMeta>,
+    /// Owned single-line text editor state bound to `path_jump` so `on_edit` never panics.
+    pub path_jump_edit: TextEdit,
+    /// Active inline filename rename session metadata (when open via `F2`).
+    pub rename: Option<RenameMeta>,
+    /// Owned single-line text editor state bound to `rename` so `on_edit` never panics.
+    pub rename_edit: TextEdit,
+    /// Active inline new-folder creation session metadata (when open via `⇧⌘N` / `F7`).
+    pub new_folder: Option<NewFolderMeta>,
+    /// Owned single-line text editor state bound to `new_folder` so `on_edit` never panics.
+    pub new_folder_edit: TextEdit,
+    /// Owned single-line text editor state for the left pane's inline quick filter (`⌘F`).
+    pub left_filter_edit: TextEdit,
+    /// Owned single-line text editor state for the right pane's inline quick filter (`⌘F`).
+    pub right_filter_edit: TextEdit,
+    /// Owned diff viewer state backing active Quick Look `.diff` / `.patch` previews.
+    pub diff_preview_state: DiffState,
+    /// Owned ANSI log buffer backing active Quick Look ANSI log previews.
+    pub ansi_log_state: AnsiLog,
+    preview_loader: Latest<PreviewOutcome>,
+    pdf_page_loader: Latest<PdfPageOutcome>,
+    preview_rev: u64,
+    waker: Option<Waker>,
+    image_cache: Option<ImageCache>,
+    last_click: Option<ClickRecord>,
+    type_ahead: Option<TypeAheadState>,
+    dir_watcher: Option<DirWatcher>,
+    deferred_watch_refresh: [bool; 2],
+    /// `true` while the window is closed in macOS `keep_running` standby.
+    pub window_closed: bool,
+}
+
+impl AppState {
+    #[must_use]
+    pub fn new(
+        start_dir: PathBuf,
+        home_dir: Option<PathBuf>,
+        app_handle: Option<AppHandle<AppState>>,
+    ) -> Self {
+        Self::from_persisted(
+            start_dir,
+            home_dir,
+            app_handle,
+            PersistedState::default(),
+            None,
+        )
+    }
+
+    /// Creates an application state initialized from `persisted` state with graceful fallback to
+    /// `default_dir` whenever a saved pane directory no longer exists on disk.
+    #[must_use]
+    pub fn from_persisted(
+        default_dir: PathBuf,
+        home_dir: Option<PathBuf>,
+        app_handle: Option<AppHandle<AppState>>,
+        persisted: PersistedState,
+        persistence_path: Option<PathBuf>,
+    ) -> Self {
+        let left_dir = persisted
+            .left_dir
+            .as_ref()
+            .filter(|dir| dir.is_dir())
+            .cloned()
+            .unwrap_or_else(|| default_dir.clone());
+        let right_dir = persisted
+            .right_dir
+            .as_ref()
+            .filter(|dir| dir.is_dir())
+            .cloned()
+            .unwrap_or(default_dir);
+
+        let mut left = PaneState::new(left_dir);
+        left.sort = persisted.left_sort;
+        let mut right = PaneState::new(right_dir);
+        right.sort = persisted.right_sort;
+
+        let last_saved_state = persistence_path.as_ref().map(|_| persisted.clone());
+        let canonical_bookmarks = persisted
+            .bookmarks
+            .iter()
+            .map(|path| std::fs::canonicalize(path).ok())
+            .collect();
+
+        Self {
+            left,
+            right,
+            active: PaneSide::Left,
+            show_hidden: persisted.show_hidden,
+            preview_wrap: persisted.preview_wrap,
+            terminal_app: persisted.terminal_app,
+            home_dir,
+            app_handle,
+            status_notice: None,
+            bookmarks: persisted.bookmarks,
+            canonical_bookmarks,
+            bookmarks_popover: None,
+            terminal_picker: None,
+            terminal_scan_gen: 0,
+            #[cfg(test)]
+            last_terminal_launch: None,
+            #[cfg(test)]
+            last_finder_launch: None,
+            window_size: persisted.window_size,
+            persistence_path,
+            last_saved_state,
+            preview: None,
+            active_op: None,
+            pending_conflict: None,
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
+            active_drag: None,
+            external_drop: None,
+            external_drag_out: None,
+            active_mods: Mods::default(),
+            path_jump: None,
+            path_jump_edit: TextEdit::default(),
+            rename: None,
+            rename_edit: TextEdit::default(),
+            new_folder: None,
+            new_folder_edit: TextEdit::default(),
+            left_filter_edit: TextEdit::default(),
+            right_filter_edit: TextEdit::default(),
+            diff_preview_state: DiffState::default(),
+            ansi_log_state: AnsiLog::new(),
+            preview_loader: Latest::default().debounce(PREVIEW_DEBOUNCE),
+            pdf_page_loader: Latest::default(),
+            preview_rev: 0,
+            waker: None,
+            image_cache: None,
+            last_click: None,
+            type_ahead: None,
+            dir_watcher: None,
+            deferred_watch_refresh: [false, false],
+            window_closed: false,
+        }
+    }
+
+    /// Creates a deterministic state with pre-populated panes for unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_panes(
+        left: PaneState,
+        right: PaneState,
+        active: PaneSide,
+        home_dir: Option<PathBuf>,
+    ) -> Self {
+        let mut state = Self::from_persisted(
+            left.cwd.clone(),
+            home_dir,
+            None,
+            PersistedState::default(),
+            None,
+        );
+        state.left = left;
+        state.right = right;
+        state.active = active;
+        state
+    }
+
+    /// Attaches Rune's window `Waker` to the off-thread preview loaders and image cache (`AppSpec::setup`).
+    pub fn setup(&mut self, waker: Waker) {
+        self.waker = Some(waker.clone());
+        self.preview_loader.set_waker(waker.clone());
+        self.pdf_page_loader.set_waker(waker.clone());
+        self.image_cache = Some(ImageCache::new(waker));
+    }
+
+    /// Drains settled Quick Look preview results and observes image decode readiness (`AppSpec::poll`).
+    ///
+    /// Returns `true` only when visible state changed so idle windows produce zero redraws.
+    pub fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+
+        if let Some(outcome) = self.preview_loader.take()
+            && self.apply_preview_outcome(outcome, tx)
+        {
+            changed = true;
+        }
+
+        if let Some(page_outcome) = self.pdf_page_loader.take()
+            && self.apply_pdf_page_outcome(page_outcome, tx)
+        {
+            changed = true;
+        }
+
+        if self.poll_image_readiness() {
+            changed = true;
+        }
+
+        if self.poll_media_playback(tx) {
+            changed = true;
+        }
+
+        if changed {
+            tx.instant();
+        }
+        changed
+    }
+
+    /// Borrows the specified pane.
+    #[must_use]
+    pub const fn pane(&self, side: PaneSide) -> &PaneState {
+        match side {
+            PaneSide::Left => &self.left,
+            PaneSide::Right => &self.right,
+        }
+    }
+
+    /// Mutably borrows the specified pane.
+    pub const fn pane_mut(&mut self, side: PaneSide) -> &mut PaneState {
+        match side {
+            PaneSide::Left => &mut self.left,
+            PaneSide::Right => &mut self.right,
+        }
+    }
+
+    /// Borrows the currently active pane.
+    #[must_use]
+    pub const fn active_pane(&self) -> &PaneState {
+        self.pane(self.active)
+    }
+
+    /// Mutably borrows the currently active pane.
+    pub const fn active_pane_mut(&mut self) -> &mut PaneState {
+        self.pane_mut(self.active)
+    }
+
+    /// Borrows the quick-filter text editor state for `side`.
+    #[must_use]
+    pub const fn filter_edit(&self, side: PaneSide) -> &TextEdit {
+        match side {
+            PaneSide::Left => &self.left_filter_edit,
+            PaneSide::Right => &self.right_filter_edit,
+        }
+    }
+
+    /// Mutably borrows the quick-filter text editor state for `side`.
+    pub const fn filter_edit_mut(&mut self, side: PaneSide) -> &mut TextEdit {
+        match side {
+            PaneSide::Left => &mut self.left_filter_edit,
+            PaneSide::Right => &mut self.right_filter_edit,
+        }
+    }
+
+    fn dismiss_inline_editors(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        self.cancel_path_jump(tx);
+        self.cancel_rename(tx);
+        self.cancel_new_folder(tx);
+    }
+
+    fn dismiss_popovers(&mut self) {
+        self.close_bookmarks_popover();
+        self.close_terminal_picker();
+    }
+
+    /// Triggers asynchronous initial directory loads for both panes after frame 1 (`App::on_ready`)
+    /// and starts macOS FSEvents watching for the two open pane directories.
+    pub fn start_initial_loads(&mut self) {
+        let left_dir = self.left.cwd.clone();
+        let right_dir = self.right.cwd.clone();
+        self.sync_standard_undo_menu();
+        self.ensure_directory_watcher();
+        self.navigate_pane(PaneSide::Left, left_dir, None);
+        self.navigate_pane(PaneSide::Right, right_dir, None);
+    }
+
+    /// Starts the macOS FSEvents watcher when running with a live `AppHandle`.
+    fn ensure_directory_watcher(&mut self) {
+        if self.dir_watcher.is_some() {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        if let Ok(watcher) = DirWatcher::new(move |left_dirty, right_dirty| {
+            handle.update_if(move |state, tx| {
+                state.handle_fs_watch_event(left_dirty, right_dirty, tx)
+            });
+        }) {
+            self.dir_watcher = Some(watcher);
+        }
+    }
+
+    /// Synchronizes macOS FSEvents subscriptions with the two currently open pane directories.
+    fn sync_directory_watcher(&mut self) {
+        if let Some(watcher) = self.dir_watcher.as_mut() {
+            watcher.set_panes(&self.left.cwd, &self.right.cwd);
+        }
+    }
+
+    /// Stops macOS FSEvents watching and tears down the coalescer worker thread cleanly.
+    pub fn stop_directory_watcher(&mut self) {
+        if let Some(mut watcher) = self.dir_watcher.take() {
+            watcher.stop();
+        }
+    }
+
+    /// Enters low-resource macOS standby when the window closes (`App::on_close`):
+    /// stops FSEvents watching and flushes persisted state while keeping the process alive.
+    pub fn handle_window_close(&mut self) {
+        self.window_closed = true;
+        self.close_terminal_picker();
+        self.stop_directory_watcher();
+        self.flush_persisted_state();
+    }
+
+    /// Restores FSEvents watching and quietly refreshes both panes when reopening from closed
+    /// macOS standby (`App::on_reopen`). Returns `false` so Rune's default reopen handler
+    /// restores and activates the window.
+    pub fn handle_window_reopen(&mut self, _has_visible_windows: bool, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            self.window_closed = false;
+            self.ensure_directory_watcher();
+            self.sync_directory_watcher();
+            if self.active_op.is_none() && self.pending_conflict.is_none() {
+                self.refresh_pane_quietly(PaneSide::Left, tx);
+                self.refresh_pane_quietly(PaneSide::Right, tx);
+            }
+            tx.instant();
+        }
+        false
+    }
+
+    /// Reopens or activates the workspace window (`File -> New Window`, `⌘N`).
+    pub fn reopen_window(&mut self, tx: &mut Tx) {
+        let _ = self.handle_window_reopen(false, tx);
+        if let Some(handle) = self.app_handle.as_ref() {
+            handle.open();
+        }
+    }
+
+    /// Synchronizes the native macOS menu bar and Dock bookmarks menu with the latest bookmarks
+    /// and preferred terminal application.
+    pub fn sync_native_menus(&self) {
+        let Some(handle) = self.app_handle.as_ref() else {
+            return;
+        };
+        let items = crate::menu::build_native_menu_items(
+            self.home_dir.as_deref(),
+            &self.bookmarks,
+            &self.terminal_app,
+        );
+        let _ = handle.set_menu(items);
+        self.sync_standard_undo_menu();
+    }
+
+    /// Handles a coalesced macOS FSEvents dirty notification for the left and/or right pane.
+    ///
+    /// Quietly refreshes affected panes off the UI thread (preserving cursor, scroll, active quick
+    /// filter, multi-selection, and existing status notices, while updating an open Quick Look
+    /// preview) and defers refreshes while inline editing is active.
+    pub fn handle_fs_watch_event(
+        &mut self,
+        left_dirty: bool,
+        right_dirty: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        if self.active_op.is_some() || self.pending_conflict.is_some() {
+            return false;
+        }
+        let mut refreshed_sync = false;
+        for (side, dirty) in [(PaneSide::Left, left_dirty), (PaneSide::Right, right_dirty)] {
+            if !dirty {
+                continue;
+            }
+            if self.is_inline_editing_blocking_refresh(side) {
+                self.deferred_watch_refresh[pane_side_index(side)] = true;
+                continue;
+            }
+            self.deferred_watch_refresh[pane_side_index(side)] = false;
+            self.refresh_pane_quietly(side, tx);
+            if self.app_handle.is_none() {
+                refreshed_sync = true;
+            }
+        }
+        refreshed_sync
+    }
+
+    /// Flushes any automatic FSEvents refreshes that were deferred while inline editing was active.
+    pub fn flush_deferred_watch_refresh(&mut self, tx: &mut Tx) {
+        if self.active_op.is_some() || self.pending_conflict.is_some() {
+            return;
+        }
+        for side in [PaneSide::Left, PaneSide::Right] {
+            let idx = pane_side_index(side);
+            if self.deferred_watch_refresh[idx] && !self.is_inline_editing_blocking_refresh(side) {
+                self.deferred_watch_refresh[idx] = false;
+                self.refresh_pane_quietly(side, tx);
+            }
+        }
+    }
+
+    fn is_inline_editing_blocking_refresh(&self, side: PaneSide) -> bool {
+        self.path_jump.is_some()
+            || self.rename.as_ref().is_some_and(|r| r.side == side)
+            || self.new_folder.as_ref().is_some_and(|nf| nf.side == side)
+    }
+
+    fn refresh_pane_quietly(&mut self, side: PaneSide, tx: &mut Tx) {
+        let selected_name = self
+            .pane(side)
+            .selected_entry()
+            .filter(|entry| entry.kind != EntryKind::Parent)
+            .map(|entry| entry.name.clone());
+        self.refresh_pane_with_options(side, selected_name, side == self.active, tx);
+    }
+
+    /// Builds a snapshot of lightweight persistent state from the current workspace.
+    #[must_use]
+    pub fn persisted_snapshot(&self) -> PersistedState {
+        PersistedState {
+            show_hidden: self.show_hidden,
+            preview_wrap: self.preview_wrap,
+            terminal_app: self.terminal_app.clone(),
+            left_dir: Some(self.left.cwd.clone()),
+            right_dir: Some(self.right.cwd.clone()),
+            left_sort: self.left.sort,
+            right_sort: self.right.sort,
+            window_size: self.window_size,
+            bookmarks: self.bookmarks.clone(),
+        }
+    }
+
+    /// Persists the current lightweight state atomically when persistence is enabled and state
+    /// differs from the last saved snapshot.
+    pub fn flush_persisted_state(&mut self) {
+        let Some(path) = self.persistence_path.as_deref() else {
+            return;
+        };
+        let snapshot = self.persisted_snapshot();
+        if self.last_saved_state.as_ref() == Some(&snapshot) {
+            return;
+        }
+        if state_store::save_to_path(path, &snapshot).is_ok() {
+            self.last_saved_state = Some(snapshot);
+        }
+    }
+
+    /// Passively records the native window's logical size from `App::on_window_geometry`.
+    ///
+    /// Always returns `false` so geometry observation triggers zero extra redraws.
+    pub fn record_window_geometry(&mut self, geometry: WindowGeometry) -> bool {
+        if let Some(size) = logical_window_size(
+            geometry.physical_size,
+            geometry.scale_factor,
+            geometry.maximized,
+            geometry.full_screen,
+        ) {
+            self.window_size = Some(size);
+        }
+        false
+    }
+}
+
+fn read_directory_listing_safe(dir: &Path) -> Result<fs::DirListing, String> {
+    match std::panic::catch_unwind(|| fs::read_directory_listing(dir, SystemTime::now())) {
+        Ok(result) => result,
+        Err(_) => Err(format!("Unexpected error reading {}", dir.display())),
+    }
+}
+
+fn pane_side_index(side: PaneSide) -> usize {
+    match side {
+        PaneSide::Left => 0,
+        PaneSide::Right => 1,
+    }
+}
+
+fn logical_window_size(
+    physical_size: (u32, u32),
+    scale_factor: f64,
+    maximized: bool,
+    full_screen: bool,
+) -> Option<(u32, u32)> {
+    if maximized
+        || full_screen
+        || physical_size.0 == 0
+        || physical_size.1 == 0
+        || !scale_factor.is_finite()
+        || scale_factor <= 0.0
+    {
+        return None;
+    }
+    let logical_w = (f64::from(physical_size.0) / scale_factor).round();
+    let logical_h = (f64::from(physical_size.1) / scale_factor).round();
+    if logical_w <= 0.0 || logical_h <= 0.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some(state_store::clamp_window_size(
+        logical_w as u32,
+        logical_h as u32,
+    ))
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn path_is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
+    if candidate == ancestor || candidate.starts_with(ancestor) {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(candidate),
+        std::fs::canonicalize(ancestor),
+    ) {
+        (Ok(cc), Ok(ca)) => cc == ca || cc.starts_with(&ca),
+        _ => false,
+    }
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canon) = std::fs::canonicalize(ancestor) {
+            return match path.strip_prefix(ancestor) {
+                Ok(rest) if !rest.as_os_str().is_empty() => canon.join(rest),
+                _ => canon,
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
+fn rewrite_path_prefix(cwd: &Path, old_prefix: &Path, new_prefix: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = cwd.strip_prefix(old_prefix) {
+        return Some(if rel.as_os_str().is_empty() {
+            new_prefix.to_path_buf()
+        } else {
+            new_prefix.join(rel)
+        });
+    }
+    let canon_cwd = canonicalize_existing_prefix(cwd);
+    let canon_old = canonicalize_existing_prefix(old_prefix);
+    let rel = canon_cwd.strip_prefix(&canon_old).ok()?;
+    Some(if rel.as_os_str().is_empty() {
+        new_prefix.to_path_buf()
+    } else {
+        new_prefix.join(rel)
+    })
+}

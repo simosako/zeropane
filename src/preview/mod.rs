@@ -1,0 +1,1014 @@
+//! Opposite-pane Quick Look preview models, file classification, bounded syntax-highlighted
+//! text loading, and off-thread metadata extraction.
+
+mod classify;
+mod media;
+mod rich;
+mod zip;
+
+#[cfg(test)]
+mod tests;
+
+pub use classify::classify_path;
+pub use media::{rasterize_pdf_page, synth_pcm_wav_bytes};
+pub use rich::{count_diff_lines, highlight_text_source};
+
+use std::fmt::Write as _;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use rune::{Image, PageImage, PdfPreview, Player, PlayerState, Span};
+use rune_highlights::Lang;
+use rune_kit_core::ansi_log::AnsiLog;
+use rune_kit_core::diff::{DiffMode, FileDiff};
+
+use crate::fs::{self as zfs, DirEntry, EntryKind};
+use crate::pane::PaneSide;
+
+use media::{load_image_handoff, load_media_preview, load_pdf_preview};
+use rich::{
+    load_ansi_log_preview, load_diff_preview, load_markdown_preview, load_mermaid_preview,
+    load_text_or_binary_preview, write_diff_summary,
+};
+use zip::load_zip_preview;
+
+/// Maximum bytes read from a text or source code file for Quick Look preview (256 KiB).
+const TEXT_PREVIEW_MAX_BYTES: usize = 256 * 1024;
+
+/// Maximum UTF-8 bytes rendered on a single code line before truncating with `…`.
+const MAX_LINE_BYTES: usize = 1024;
+
+/// Prefix length inspected for NUL bytes when sniffing binary files.
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+
+/// Maximum directory entries counted during metadata preview so large folders stay instant.
+const DIR_COUNT_LIMIT: usize = 1_000;
+
+/// Maximum display dimension (in logical points) requested for scaled Quick Look image decodes.
+pub const IMAGE_PREVIEW_MAX_PT: f32 = 960.0;
+
+/// Maximum archive entries stored for Quick Look preview so large archives stay instant.
+const ARCHIVE_PREVIEW_MAX_ENTRIES: usize = 2_000;
+
+/// Maximum ZIP Central Directory bytes read into memory (4 MiB).
+const ARCHIVE_CD_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum distinct local images decoded per Markdown preview.
+const MARKDOWN_MAX_LOCAL_IMAGES: usize = 16;
+
+/// Maximum pixel length on the longer edge when rasterizing a PDF preview page (960 pt × 2x Retina).
+const PDF_PREVIEW_MAX_EDGE_PX: u32 = 1_920;
+
+/// Maximum PDF file size accepted for Quick Look preview (matches Rune's 64 MiB CoreGraphics cap).
+const PDF_PREVIEW_MAX_BYTES: usize = PdfPreview::MAX_INPUT_BYTES;
+
+/// High-level preview rendering classification for a filesystem entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewKind {
+    Code {
+        lang: Lang,
+        kind_label: &'static str,
+    },
+    Markdown {
+        kind_label: &'static str,
+    },
+    Mermaid {
+        kind_label: &'static str,
+    },
+    Diff {
+        kind_label: &'static str,
+    },
+    AnsiLog {
+        kind_label: &'static str,
+    },
+    PlainText {
+        kind_label: &'static str,
+    },
+    Image {
+        kind_label: &'static str,
+    },
+    Pdf {
+        kind_label: &'static str,
+    },
+    Video {
+        kind_label: &'static str,
+    },
+    Audio {
+        kind_label: &'static str,
+    },
+    Archive {
+        kind_label: &'static str,
+    },
+    Metadata {
+        kind_label: &'static str,
+    },
+}
+
+impl PreviewKind {
+    /// Human-readable kind label shown in the Quick Look subtitle and metadata view.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Code { kind_label, .. }
+            | Self::Markdown { kind_label }
+            | Self::Mermaid { kind_label }
+            | Self::Diff { kind_label }
+            | Self::AnsiLog { kind_label }
+            | Self::PlainText { kind_label }
+            | Self::Image { kind_label }
+            | Self::Pdf { kind_label }
+            | Self::Video { kind_label }
+            | Self::Audio { kind_label }
+            | Self::Archive { kind_label }
+            | Self::Metadata { kind_label } => kind_label,
+        }
+    }
+}
+
+/// One pre-highlighted monospace line ready for virtualized `rune::rich` rendering.
+#[derive(Clone, Debug)]
+pub struct HighlightedLine {
+    pub text: String,
+    pub spans: Vec<Span>,
+}
+
+/// Bounded UTF-8 text or syntax-highlighted source preview.
+#[derive(Clone, Debug)]
+pub struct TextPreview {
+    pub lines: Vec<HighlightedLine>,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+}
+
+/// Observed decode lifecycle of an active scaled image preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageStatus {
+    Pending,
+    Ready([u32; 2]),
+    Error(String),
+}
+
+/// Active scaled image preview handle paired with fallback metadata for error recovery.
+#[derive(Clone, Debug)]
+pub struct ImagePreview {
+    pub image: Image,
+    pub status: ImageStatus,
+    pub fallback_meta: MetadataPreview,
+}
+
+/// Structured metadata view used for directories, `.app` bundles, binaries, and unsupported files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataPreview {
+    pub kind_label: String,
+    pub size_label: String,
+    pub modified_label: String,
+    pub permissions_label: String,
+    pub item_count_label: Option<String>,
+    pub display_path: String,
+    pub note: Option<String>,
+}
+
+/// One entry inside a read-only archive preview listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub uncompressed_size: u64,
+    pub compressed_size: u64,
+    pub encrypted: bool,
+}
+
+/// Bounded read-only archive contents preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchivePreview {
+    pub entries: Vec<ArchiveEntry>,
+    pub total_entries: u64,
+    pub total_uncompressed: u64,
+    pub total_compressed: u64,
+    pub has_encrypted: bool,
+    pub truncated: bool,
+}
+
+/// Active presentation mode for a Quick Look Markdown preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkdownViewMode {
+    Rendered,
+    Source,
+}
+
+/// Resolved local image reference discovered inside a Markdown document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownImageRef {
+    pub raw_src: String,
+    pub resolved_path: PathBuf,
+}
+
+/// Off-thread loaded Markdown payload handed to the UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownLoaded {
+    pub source: Arc<str>,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+    pub local_images: Vec<MarkdownImageRef>,
+}
+
+/// Active Markdown preview state holding shared source, lazy raw highlight cache, and local images.
+#[derive(Clone, Debug)]
+pub struct MarkdownPreview {
+    pub source: Arc<str>,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+    pub mode: MarkdownViewMode,
+    pub source_cache: Option<TextPreview>,
+    pub images: Arc<[(String, Image)]>,
+    pub pending_images: usize,
+}
+
+impl MarkdownPreview {
+    /// Builds a rendered Markdown preview with pre-resolved image handles (useful for scenes/tests).
+    #[must_use]
+    pub fn rendered(
+        source: impl Into<Arc<str>>,
+        total_bytes: u64,
+        truncated: bool,
+        images: Vec<(String, Image)>,
+    ) -> Self {
+        let source = source.into();
+        let shown_bytes = source.len();
+        let pending_images = images
+            .iter()
+            .filter(|(_, img)| !img.is_ready() && img.error().is_none())
+            .count();
+        Self {
+            source,
+            total_bytes,
+            shown_bytes,
+            truncated,
+            mode: MarkdownViewMode::Rendered,
+            source_cache: None,
+            images: Arc::from(images),
+            pending_images,
+        }
+    }
+
+    /// Lazily builds and caches syntax-highlighted raw Markdown source on first switch to `Source`.
+    pub fn ensure_source_cache(&mut self) -> &TextPreview {
+        self.source_cache.get_or_insert_with(|| {
+            let lang = Lang::from_name("markdown").unwrap_or(Lang::PLAIN);
+            highlight_text_source(&self.source, lang, self.total_bytes, self.truncated)
+        })
+    }
+}
+
+/// Render lifecycle of the active page inside a Quick Look PDF preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PdfPageStatus {
+    Loading,
+    Ready([u32; 2]),
+    Error(String),
+}
+
+/// Off-thread opened PDF document and initial rasterized page handed to the UI thread.
+#[derive(Clone, Debug)]
+pub struct PdfLoaded {
+    pub doc: Arc<PdfPreview>,
+    pub page_count: usize,
+    pub page_index: usize,
+    pub page_image: PageImage,
+    pub fallback_meta: MetadataPreview,
+}
+
+/// Off-thread rasterization result for an on-demand PDF page turn.
+#[derive(Clone, Debug)]
+pub struct PdfPageOutcome {
+    pub path: PathBuf,
+    pub page_index: usize,
+    pub result: Result<PageImage, String>,
+}
+
+/// Active Quick Look PDF preview state retaining only the currently displayed page image.
+#[derive(Clone, Debug)]
+pub struct PdfDocumentPreview {
+    /// Opened CoreGraphics PDF handle (`None` for deterministic headless scenes/tests).
+    pub doc: Option<Arc<PdfPreview>>,
+    pub page_count: usize,
+    pub page_index: usize,
+    pub image: Option<Image>,
+    pub status: PdfPageStatus,
+    pub fallback_meta: MetadataPreview,
+}
+
+impl PdfDocumentPreview {
+    /// Builds a deterministic ready PDF preview for headless scenes and unit tests.
+    #[must_use]
+    pub fn ready(
+        doc: Option<Arc<PdfPreview>>,
+        page_count: usize,
+        page_index: usize,
+        image: Image,
+        dims: [u32; 2],
+        fallback_meta: MetadataPreview,
+    ) -> Self {
+        let clamped_count = page_count.max(1);
+        let clamped_index = page_index.min(clamped_count - 1);
+        Self {
+            doc,
+            page_count: clamped_count,
+            page_index: clamped_index,
+            image: Some(image),
+            status: PdfPageStatus::Ready(dims),
+            fallback_meta,
+        }
+    }
+}
+
+/// Active presentation mode for a standalone Quick Look Mermaid preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MermaidViewMode {
+    Rendered,
+    Source,
+}
+
+/// Off-thread loaded Mermaid diagram source handed to the UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MermaidLoaded {
+    pub source: Arc<str>,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+}
+
+/// Active standalone Mermaid diagram preview with lazy raw source highlighting.
+#[derive(Clone, Debug)]
+pub struct MermaidPreview {
+    pub source: Arc<str>,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+    pub mode: MermaidViewMode,
+    pub source_cache: Option<TextPreview>,
+}
+
+impl MermaidPreview {
+    /// Builds a rendered standalone Mermaid preview ready for display or scenes/tests.
+    #[must_use]
+    pub fn rendered(source: impl Into<Arc<str>>, total_bytes: u64, truncated: bool) -> Self {
+        let source = source.into();
+        let shown_bytes = source.len();
+        Self {
+            source,
+            total_bytes,
+            shown_bytes,
+            truncated,
+            mode: MermaidViewMode::Rendered,
+            source_cache: None,
+        }
+    }
+
+    /// Lazily builds and caches raw monospace lines on first switch to `Source` mode (or fallback).
+    pub fn ensure_source_cache(&mut self) -> &TextPreview {
+        self.source_cache.get_or_insert_with(|| {
+            highlight_text_source(&self.source, Lang::PLAIN, self.total_bytes, self.truncated)
+        })
+    }
+}
+
+/// Off-thread parsed unified diff/patch payload handed to the UI thread.
+#[derive(Clone, Debug)]
+pub struct DiffLoaded {
+    pub files: Vec<FileDiff>,
+    pub file_count: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+}
+
+/// Lightweight metadata for an active Quick Look diff preview (rows live in `AppState::diff_preview_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffPreviewMeta {
+    pub file_count: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+    pub mode: DiffMode,
+}
+
+/// Off-thread parsed ANSI-colored log payload handed to the UI thread.
+#[derive(Clone, Debug)]
+pub struct AnsiLogLoaded {
+    pub log: AnsiLog,
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+}
+
+/// Lightweight metadata for an active Quick Look ANSI log preview (rows live in `AppState::ansi_log_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnsiLogPreviewMeta {
+    pub total_bytes: u64,
+    pub shown_bytes: usize,
+    pub truncated: bool,
+}
+
+/// Media stream category for native macOS AVFoundation Quick Look playback previews.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Video,
+    Audio,
+}
+
+/// Off-thread probed container metadata handed to the UI thread before creating a `Player`.
+#[derive(Clone, Debug)]
+pub struct MediaLoaded {
+    pub kind: MediaKind,
+    pub duration: Option<f64>,
+    pub natural_size: Option<(u32, u32)>,
+    pub has_sound: bool,
+    pub fallback_meta: MetadataPreview,
+}
+
+/// Active native video or audio Quick Look preview state.
+#[derive(Clone, Debug)]
+pub struct MediaPreview {
+    pub kind: MediaKind,
+    /// Native Rune `Player` handle (`None` only in synthetic headless video scenes).
+    pub player: Option<Player>,
+    /// Synthetic poster image used by deterministic headless video scenes when `player` is `None`.
+    pub scene_poster: Option<Image>,
+    pub duration: Option<f64>,
+    pub natural_size: Option<(u32, u32)>,
+    pub has_sound: bool,
+    pub fallback_meta: MetadataPreview,
+    /// Active scrub drag target in seconds (overrides live player time while dragging).
+    pub scrub_target: Option<f64>,
+    /// Last observed playback state for minimal-diff `AppState::poll` updates.
+    pub last_state: PlayerState,
+    pub last_playing: bool,
+    pub last_seeking: bool,
+    pub last_muted: bool,
+    pub last_time: f64,
+}
+
+impl MediaPreview {
+    /// Creates an active paused media preview backed by a live `rune::Player`.
+    #[must_use]
+    pub fn from_player(loaded: MediaLoaded, player: Player) -> Self {
+        let last_state = player.state();
+        let last_playing = player.is_playing();
+        let last_seeking = player.is_seeking();
+        let last_muted = player.muted();
+        let last_time = player.time();
+        Self {
+            kind: loaded.kind,
+            player: Some(player),
+            scene_poster: None,
+            duration: loaded.duration,
+            natural_size: loaded.natural_size,
+            has_sound: loaded.has_sound,
+            fallback_meta: loaded.fallback_meta,
+            scrub_target: None,
+            last_state,
+            last_playing,
+            last_seeking,
+            last_muted,
+            last_time,
+        }
+    }
+
+    /// Creates a deterministic paused media preview for headless scenes and UI tests.
+    #[must_use]
+    pub fn ready_scene(
+        kind: MediaKind,
+        player: Option<Player>,
+        scene_poster: Option<Image>,
+        duration: Option<f64>,
+        natural_size: Option<(u32, u32)>,
+        has_sound: bool,
+        fallback_meta: MetadataPreview,
+    ) -> Self {
+        let last_muted = player.as_ref().map_or(!has_sound, Player::muted);
+        let last_state = player.as_ref().map_or(PlayerState::Ready, Player::state);
+        Self {
+            kind,
+            player,
+            scene_poster,
+            duration,
+            natural_size,
+            has_sound,
+            fallback_meta,
+            scrub_target: None,
+            last_state,
+            last_playing: false,
+            last_seeking: false,
+            last_muted,
+            last_time: 0.0,
+        }
+    }
+
+    /// Returns the known positive clip duration in seconds, preferring live player metadata.
+    #[must_use]
+    pub fn effective_duration(&self) -> Option<f64> {
+        self.player
+            .as_ref()
+            .and_then(Player::duration)
+            .or(self.duration)
+            .filter(|d| d.is_finite() && *d > 0.0)
+    }
+
+    /// Returns the upright video display dimensions `(width, height)` when available.
+    #[must_use]
+    pub fn effective_size(&self) -> Option<(u32, u32)> {
+        self.player
+            .as_ref()
+            .and_then(Player::natural_size)
+            .or(self.natural_size)
+            .filter(|&(w, h)| w > 0 && h > 0)
+    }
+
+    /// Returns whether this media clip has a playable audio track.
+    #[must_use]
+    pub fn effective_has_sound(&self) -> bool {
+        self.player
+            .as_ref()
+            .and_then(Player::has_sound)
+            .unwrap_or(self.has_sound)
+    }
+
+    /// Returns the displayed playback position in seconds (active scrub drag target or live time).
+    #[must_use]
+    pub fn displayed_time(&self) -> f64 {
+        let raw = self
+            .scrub_target
+            .unwrap_or_else(|| self.player.as_ref().map_or(self.last_time, Player::time));
+        let clamped = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+        match self.effective_duration() {
+            Some(dur) => clamped.min(dur),
+            None => clamped,
+        }
+    }
+
+    /// Returns the current lifecycle state of the underlying player (or `Ready` in synthetic scenes).
+    #[must_use]
+    pub fn state(&self) -> PlayerState {
+        self.player
+            .as_ref()
+            .map_or_else(|| self.last_state.clone(), Player::state)
+    }
+
+    /// Returns whether playback is currently active.
+    #[must_use]
+    pub fn is_playing(&self) -> bool {
+        self.player
+            .as_ref()
+            .map_or(self.last_playing, Player::is_playing)
+    }
+
+    /// Returns whether audio output is currently muted.
+    #[must_use]
+    pub fn is_muted(&self) -> bool {
+        self.player.as_ref().map_or(self.last_muted, Player::muted)
+    }
+}
+
+/// Body content currently rendered inside the Quick Look pane.
+#[derive(Clone, Debug)]
+pub enum PreviewContent {
+    Loading,
+    Text(TextPreview),
+    Markdown(MarkdownPreview),
+    Mermaid(MermaidPreview),
+    Diff(DiffPreviewMeta),
+    AnsiLog(AnsiLogPreviewMeta),
+    Image(ImagePreview),
+    Pdf(PdfDocumentPreview),
+    Media(Box<MediaPreview>),
+    Archive(ArchivePreview),
+    Metadata(MetadataPreview),
+    Empty,
+    Error(String),
+}
+
+/// Active opposite-pane Quick Look preview state owned by `AppState`.
+#[derive(Clone, Debug)]
+pub struct PreviewState {
+    /// Pane currently shadowed by the Quick Look preview (always opposite `AppState.active`).
+    pub target_pane: PaneSide,
+    /// Full path of the previewed entry (empty when active pane has no selection).
+    pub source_path: PathBuf,
+    /// Display name shown in `Quick Look: <name>`.
+    pub entry_name: String,
+    /// Entry classification used to choose the header/fallback icon.
+    pub entry_kind: EntryKind,
+    /// File byte size when known.
+    pub file_size: Option<u64>,
+    /// Human-readable file kind subtitle (e.g., `Rust source file`, `PNG image`, `Directory`).
+    pub kind_label: String,
+    /// Current rendered preview payload.
+    pub content: PreviewContent,
+    /// Monotonically incremented whenever preview content changes so virtualized code rows refresh.
+    pub revision: u64,
+}
+
+impl PreviewState {
+    /// Creates a new loading Quick Look state targeting `target_pane` for `entry`.
+    #[must_use]
+    pub fn loading_for_entry(target_pane: PaneSide, entry: &DirEntry, revision: u64) -> Self {
+        let classified = classify_path(&entry.path, entry.kind);
+        Self {
+            target_pane,
+            source_path: entry.path.clone(),
+            entry_name: entry.name.clone(),
+            entry_kind: entry.kind,
+            file_size: entry.size_bytes,
+            kind_label: classified.label().to_owned(),
+            content: PreviewContent::Loading,
+            revision,
+        }
+    }
+
+    /// Creates an empty-selection Quick Look placeholder when the active directory has no entries.
+    #[must_use]
+    pub fn empty(target_pane: PaneSide, revision: u64) -> Self {
+        Self {
+            target_pane,
+            source_path: PathBuf::new(),
+            entry_name: "No selection".to_owned(),
+            entry_kind: EntryKind::File,
+            file_size: None,
+            kind_label: "Empty directory".to_owned(),
+            content: PreviewContent::Empty,
+            revision,
+        }
+    }
+
+    /// Builds a deterministic ready preview state (for headless scenes and tests).
+    #[must_use]
+    pub fn ready(
+        target_pane: PaneSide,
+        entry: &DirEntry,
+        kind_label: impl Into<String>,
+        content: PreviewContent,
+    ) -> Self {
+        Self {
+            target_pane,
+            source_path: entry.path.clone(),
+            entry_name: entry.name.clone(),
+            entry_kind: entry.kind,
+            file_size: entry.size_bytes,
+            kind_label: kind_label.into(),
+            content,
+            revision: 1,
+        }
+    }
+
+    /// Formats the subtitle line beneath `Quick Look: <name>` (e.g., `2.6 KB • Rust source file`).
+    #[must_use]
+    pub fn subtitle(&self) -> String {
+        let mut out = String::with_capacity(48);
+        let push_sep = |out: &mut String| {
+            if !out.is_empty() {
+                out.push_str(" • ");
+            }
+        };
+        if let Some(bytes) = self.file_size {
+            out.push_str(&zfs::format_bytes(bytes));
+        }
+        if !self.kind_label.is_empty() {
+            push_sep(&mut out);
+            out.push_str(&self.kind_label);
+        }
+        match &self.content {
+            PreviewContent::Image(img) => {
+                if let ImageStatus::Ready([w, h]) = img.status {
+                    push_sep(&mut out);
+                    let _ = write!(&mut out, "{w} × {h} px");
+                }
+            }
+            PreviewContent::Archive(archive) => {
+                push_sep(&mut out);
+                write_count(&mut out, archive.total_entries, "item", "items");
+            }
+            PreviewContent::Pdf(pdf) => {
+                push_sep(&mut out);
+                write_count(&mut out, pdf.page_count as u64, "page", "pages");
+            }
+            PreviewContent::Media(media) => {
+                if media.kind == MediaKind::Video
+                    && let Some((w, h)) = media.effective_size()
+                {
+                    push_sep(&mut out);
+                    let _ = write!(&mut out, "{w} × {h}");
+                }
+                if let Some(dur) = media.effective_duration() {
+                    push_sep(&mut out);
+                    write_media_duration(&mut out, dur);
+                }
+            }
+            PreviewContent::Diff(diff) => {
+                push_sep(&mut out);
+                write_diff_summary(&mut out, diff.file_count, diff.additions, diff.deletions);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Stable scroll container key for scrollable preview content.
+    #[must_use]
+    pub const fn scroll_key(&self) -> &'static str {
+        match self.target_pane {
+            PaneSide::Left => "preview-left-scroll",
+            PaneSide::Right => "preview-right-scroll",
+        }
+    }
+}
+
+/// Off-thread preview work result delivered via `rune::Latest<PreviewOutcome>`.
+#[derive(Clone, Debug)]
+pub struct PreviewOutcome {
+    pub path: PathBuf,
+    pub kind_label: String,
+    pub file_size: Option<u64>,
+    pub payload: PreviewPayload,
+}
+
+impl PreviewOutcome {
+    fn new(path: &Path, kind_label: &str, file_size: Option<u64>, payload: PreviewPayload) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            kind_label: kind_label.to_owned(),
+            file_size,
+            payload,
+        }
+    }
+
+    fn error(path: &Path, kind_label: &str, file_size: Option<u64>, message: String) -> Self {
+        Self::new(path, kind_label, file_size, PreviewPayload::Error(message))
+    }
+
+    fn metadata_fallback(
+        path: &Path,
+        kind_label: &str,
+        file_size: Option<u64>,
+        mut meta: MetadataPreview,
+        note: String,
+    ) -> Self {
+        meta.note = Some(note);
+        Self::new(path, kind_label, file_size, PreviewPayload::Metadata(meta))
+    }
+}
+
+/// Concrete payload produced by the off-thread preview loader.
+#[derive(Clone, Debug)]
+pub enum PreviewPayload {
+    Text(TextPreview),
+    Markdown(MarkdownLoaded),
+    Mermaid(MermaidLoaded),
+    Diff(Box<DiffLoaded>),
+    AnsiLog(Box<AnsiLogLoaded>),
+    /// Signals the UI thread to kick off scaled decoding on `ImageCache` after debounce settles.
+    StartImage {
+        fallback_meta: MetadataPreview,
+    },
+    Pdf(Box<PdfLoaded>),
+    Media(Box<MediaLoaded>),
+    Archive(ArchivePreview),
+    Metadata(MetadataPreview),
+    Error(String),
+}
+
+/// Runs off the UI thread to build the preview outcome for a selected entry.
+#[must_use]
+pub fn load_preview(
+    path: &Path,
+    entry_kind: EntryKind,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+) -> PreviewOutcome {
+    let classified = classify_path(path, entry_kind);
+
+    match classified {
+        PreviewKind::Code { lang, kind_label } => {
+            load_text_or_binary_preview(path, lang, kind_label, home_dir, now)
+        }
+        PreviewKind::Markdown { kind_label } => {
+            load_markdown_preview(path, kind_label, home_dir, now)
+        }
+        PreviewKind::Mermaid { kind_label } => {
+            load_mermaid_preview(path, kind_label, home_dir, now)
+        }
+        PreviewKind::Diff { kind_label } => load_diff_preview(path, kind_label, home_dir, now),
+        PreviewKind::AnsiLog { kind_label } => {
+            load_ansi_log_preview(path, kind_label, home_dir, now)
+        }
+        PreviewKind::PlainText { kind_label } => {
+            load_text_or_binary_preview(path, Lang::PLAIN, kind_label, home_dir, now)
+        }
+        PreviewKind::Image { kind_label } => load_image_handoff(path, kind_label, home_dir, now),
+        PreviewKind::Pdf { kind_label } => load_pdf_preview(path, kind_label, home_dir, now),
+        PreviewKind::Video { kind_label } | PreviewKind::Audio { kind_label } => {
+            load_media_preview(path, kind_label, home_dir, now)
+        }
+        PreviewKind::Archive { kind_label } => load_zip_preview(path, kind_label, home_dir, now),
+        PreviewKind::Metadata { kind_label } => {
+            let note = match entry_kind {
+                EntryKind::File => Some(
+                    "Preview for this file type is not yet supported — press Return to open with the default macOS app."
+                        .to_owned(),
+                ),
+                EntryKind::AppBundle => {
+                    Some("Press Return to launch this macOS application.".to_owned())
+                }
+                EntryKind::Directory | EntryKind::Parent => None,
+            };
+            load_metadata_outcome(path, entry_kind, kind_label, home_dir, now, note)
+        }
+    }
+}
+
+fn write_thousands(out: &mut String, n: u64) {
+    // Max `u64` is 20 digits + 6 commas = 26 ASCII bytes.
+    let mut buf = [0u8; 26];
+    let mut pos = buf.len();
+    let mut rem = n;
+    let mut group = 0u8;
+    loop {
+        if group == 3 {
+            pos -= 1;
+            buf[pos] = b',';
+            group = 0;
+        }
+        pos -= 1;
+        buf[pos] = b'0' + (rem % 10) as u8;
+        rem /= 10;
+        group += 1;
+        if rem == 0 {
+            break;
+        }
+    }
+    if let Ok(formatted) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(formatted);
+    }
+}
+
+/// Formats a non-negative integer with thousands separators (e.g., `15,432`).
+#[must_use]
+pub fn format_thousands(n: u64) -> String {
+    let mut out = String::with_capacity(8);
+    write_thousands(&mut out, n);
+    out
+}
+
+fn write_count(out: &mut String, count: u64, singular: &str, plural: &str) {
+    write_thousands(out, count);
+    out.push(' ');
+    out.push_str(if count == 1 { singular } else { plural });
+}
+
+/// Formats an item count with singular/plural noun and thousands separators (e.g., `1 item`, `2,000 items`).
+#[must_use]
+pub fn format_item_count(count: u64) -> String {
+    let mut out = String::with_capacity(16);
+    write_count(&mut out, count, "item", "items");
+    out
+}
+
+fn write_media_duration(out: &mut String, seconds: f64) {
+    let total = if seconds.is_finite() && seconds > 0.0 {
+        seconds.floor() as u64
+    } else {
+        0
+    };
+    let hours = total / 3_600;
+    let minutes = (total % 3_600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        let _ = write!(out, "{hours}:{minutes:02}:{secs:02}");
+    } else {
+        let _ = write!(out, "{minutes}:{secs:02}");
+    }
+}
+
+/// Formats a media duration or playback position as `M:SS` or `H:MM:SS` (e.g., `0:34`, `1:02:05`).
+#[must_use]
+pub fn format_media_duration(seconds: f64) -> String {
+    let mut out = String::with_capacity(8);
+    write_media_duration(&mut out, seconds);
+    out
+}
+
+fn load_file_metadata(
+    path: &Path,
+    entry_kind: EntryKind,
+    kind_label: &str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+    note: Option<String>,
+) -> Result<(MetadataPreview, Option<u64>), String> {
+    let metadata = fs::metadata(path)
+        .or_else(|_| fs::symlink_metadata(path))
+        .map_err(|err| format_read_error(path, &err))?;
+
+    let file_size = if entry_kind == EntryKind::File {
+        Some(metadata.len())
+    } else {
+        None
+    };
+
+    let size_label = match file_size {
+        Some(bytes) => format!("{} ({bytes} bytes)", zfs::format_bytes(bytes)),
+        None => "--".to_owned(),
+    };
+
+    let modified_label = zfs::format_modified(metadata.modified().ok(), now);
+    let permissions_label = format_posix_permissions(metadata.permissions().mode());
+    let item_count_label = match entry_kind {
+        EntryKind::Directory | EntryKind::Parent => count_directory_items_bounded(path),
+        EntryKind::AppBundle | EntryKind::File => None,
+    };
+
+    Ok((
+        MetadataPreview {
+            kind_label: kind_label.to_owned(),
+            size_label,
+            modified_label,
+            permissions_label,
+            item_count_label,
+            display_path: zfs::abbreviate_home(path, home_dir),
+            note,
+        },
+        file_size,
+    ))
+}
+
+/// Gathers filesystem metadata (size, modified time, POSIX mode, bounded dir count) off-thread.
+#[must_use]
+fn load_metadata_outcome(
+    path: &Path,
+    entry_kind: EntryKind,
+    kind_label: &str,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+    note: Option<String>,
+) -> PreviewOutcome {
+    match load_file_metadata(path, entry_kind, kind_label, home_dir, now, note) {
+        Ok((meta, file_size)) => {
+            PreviewOutcome::new(path, kind_label, file_size, PreviewPayload::Metadata(meta))
+        }
+        Err(err) => PreviewOutcome::error(path, kind_label, None, err),
+    }
+}
+
+/// Counts entries in `dir` up to `DIR_COUNT_LIMIT` so large folders never stall Quick Look.
+fn count_directory_items_bounded(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut count = 0usize;
+    for entry in entries {
+        if entry.is_err() {
+            continue;
+        }
+        count += 1;
+        if count > DIR_COUNT_LIMIT {
+            return Some(format!(
+                "{}+ items",
+                format_thousands(DIR_COUNT_LIMIT as u64)
+            ));
+        }
+    }
+    Some(format_item_count(count as u64))
+}
+
+/// Formats UNIX permission bits as `rwxr-xr-x (0755)`.
+#[must_use]
+fn format_posix_permissions(mode: u32) -> String {
+    let bits = mode & 0o777;
+    let mut text = String::with_capacity(16);
+    for shift in [6, 3, 0] {
+        let triad = (bits >> shift) & 0o7;
+        text.push(if triad & 0o4 != 0 { 'r' } else { '-' });
+        text.push(if triad & 0o2 != 0 { 'w' } else { '-' });
+        text.push(if triad & 0o1 != 0 { 'x' } else { '-' });
+    }
+    let _ = write!(&mut text, " ({bits:04o})");
+    text
+}
+
+fn format_read_error(path: &Path, err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            format!("Permission denied: {}", path.display())
+        }
+        std::io::ErrorKind::NotFound => format!("Item not found: {}", path.display()),
+        _ => format!("Cannot preview {}: {err}", path.display()),
+    }
+}

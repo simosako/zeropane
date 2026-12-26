@@ -1,0 +1,779 @@
+//! Opposite-pane Quick Look preview lifecycle, media/PDF controls, and image cache polling.
+
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use rune::{ImageCache, ImageLimits, Player, PlayerState, Tx};
+use rune_kit_core::diff::DiffMode;
+
+use crate::pane::PaneSide;
+use crate::preview::{
+    self, AnsiLogPreviewMeta, DiffPreviewMeta, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus,
+    MarkdownPreview, MarkdownViewMode, MediaKind, MediaPreview, MermaidPreview, MermaidViewMode,
+    PdfDocumentPreview, PdfPageOutcome, PdfPageStatus, PreviewContent, PreviewOutcome,
+    PreviewPayload, PreviewState,
+};
+
+use super::{AppState, IMAGE_DECODE_SCALE, MEDIA_PROGRESS_POLL_INTERVAL};
+
+impl AppState {
+    /// Returns the active Quick Look preview if it currently shadows `side`.
+    #[must_use]
+    pub fn preview_for(&self, side: PaneSide) -> Option<&PreviewState> {
+        self.preview.as_ref().filter(|p| p.target_pane == side)
+    }
+
+    pub(super) fn teardown_preview_resources(&mut self) {
+        self.preview_loader.cancel();
+        self.pdf_page_loader.cancel();
+        self.stop_active_media();
+        self.clear_aux_preview_states();
+    }
+
+    fn ensure_image_cache(&mut self) -> &mut ImageCache {
+        self.image_cache
+            .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})))
+    }
+
+    fn upload_pdf_page_image(
+        &mut self,
+        page_image: rune::PageImage,
+    ) -> (rune::Image, PdfPageStatus) {
+        let dims = [page_image.width, page_image.height];
+        let image =
+            self.ensure_image_cache()
+                .rgba(page_image.width, page_image.height, page_image.rgba);
+        let status = if let Some(err) = image.error() {
+            PdfPageStatus::Error(err.to_string())
+        } else if image.is_ready() {
+            PdfPageStatus::Ready(dims)
+        } else {
+            PdfPageStatus::Loading
+        };
+        (image, status)
+    }
+
+    /// Toggles opposite-pane Quick Look preview mode on or off.
+    pub fn toggle_preview(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        if self.preview.is_some() {
+            self.close_preview(tx);
+        } else {
+            self.open_preview_for_active(tx);
+        }
+    }
+
+    /// Opens Quick Look in the pane opposite `self.active` for the currently selected entry.
+    pub fn open_preview_for_active(&mut self, tx: &mut Tx) {
+        let target = self.active.opposite();
+        let rev = self.next_preview_rev();
+        self.preview = Some(PreviewState::empty(target, rev));
+        self.refresh_preview_for_active(tx);
+    }
+
+    /// Clears owned auxiliary preview buffers (`DiffState` and `AnsiLog`) to release memory promptly.
+    fn clear_aux_preview_states(&mut self) {
+        if !self.diff_preview_state.files().is_empty() {
+            self.diff_preview_state.set_files(Vec::new());
+        }
+        if !self.ansi_log_state.is_empty() {
+            self.ansi_log_state.clear();
+        }
+    }
+
+    /// Pauses and releases any active Quick Look media `Player` immediately so audio silences at once.
+    fn stop_active_media(&mut self) {
+        if let Some(preview) = self.preview.as_mut()
+            && let PreviewContent::Media(media) = &mut preview.content
+            && let Some(player) = media.player.take()
+        {
+            player.pause();
+            drop(player);
+        }
+    }
+
+    /// Closes Quick Look, cancels in-flight work, drops payload memory, and restores opposite scroll.
+    pub fn close_preview(&mut self, tx: &mut Tx) {
+        self.teardown_preview_resources();
+        if let Some(prev) = self.preview.take() {
+            let was_markdown = matches!(prev.content, PreviewContent::Markdown(_));
+            let target = prev.target_pane;
+            drop(prev);
+            if was_markdown {
+                rune_kit_core::markdown::trim_unused();
+            }
+            let saved_y = self.pane(target).current_scroll_y();
+            self.pane_mut(target).revision = self.pane(target).revision.wrapping_add(1);
+            tx.scroll_to_instant(target.scroll_key(), 0.0, saved_y);
+            tx.instant();
+        }
+    }
+
+    /// Toggles soft line wrapping for Quick Look text, source, diff, and ANSI log previews (`⌥Z`).
+    pub fn toggle_preview_wrap(&mut self, tx: &mut Tx) {
+        if self.pending_conflict.is_some() {
+            return;
+        }
+        self.preview_wrap = !self.preview_wrap;
+        self.diff_preview_state.set_wrap(self.preview_wrap);
+        if let Some(preview) = self.preview.as_mut() {
+            preview.revision = preview.revision.wrapping_add(1);
+            if self.preview_wrap {
+                tx.scroll_to_instant(preview.scroll_key(), 0.0, 0.0);
+            }
+        }
+        self.status_notice = Some(if self.preview_wrap {
+            "Preview line wrap: On".to_owned()
+        } else {
+            "Preview line wrap: Off".to_owned()
+        });
+        self.flush_persisted_state();
+        tx.instant();
+    }
+
+    /// Switches an active Markdown Quick Look preview between `Rendered` and raw `Source` views.
+    pub fn toggle_markdown_view_mode(&mut self, tx: &mut Tx) {
+        if self.pending_conflict.is_some() {
+            return;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return;
+        };
+        let scroll_key = preview.scroll_key();
+        let PreviewContent::Markdown(md) = &mut preview.content else {
+            return;
+        };
+        match md.mode {
+            MarkdownViewMode::Rendered => {
+                md.ensure_source_cache();
+                md.mode = MarkdownViewMode::Source;
+            }
+            MarkdownViewMode::Source => {
+                md.mode = MarkdownViewMode::Rendered;
+            }
+        }
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+        tx.instant();
+    }
+
+    /// Switches a standalone Mermaid Quick Look preview between `Rendered` and raw `Source` views.
+    pub fn toggle_mermaid_view_mode(&mut self, tx: &mut Tx) {
+        if self.pending_conflict.is_some() {
+            return;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return;
+        };
+        let scroll_key = preview.scroll_key();
+        let PreviewContent::Mermaid(mmd) = &mut preview.content else {
+            return;
+        };
+        match mmd.mode {
+            MermaidViewMode::Rendered => {
+                mmd.ensure_source_cache();
+                mmd.mode = MermaidViewMode::Source;
+            }
+            MermaidViewMode::Source => {
+                mmd.mode = MermaidViewMode::Rendered;
+            }
+        }
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+        tx.instant();
+    }
+
+    /// Switches an active Diff Quick Look preview between `Unified` and `Split` layouts.
+    pub fn toggle_diff_view_mode(&mut self, tx: &mut Tx) {
+        if self.pending_conflict.is_some() {
+            return;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return;
+        };
+        let PreviewContent::Diff(diff_meta) = &mut preview.content else {
+            return;
+        };
+        let next_mode = match diff_meta.mode {
+            DiffMode::Unified => DiffMode::Split,
+            DiffMode::Split => DiffMode::Unified,
+        };
+        diff_meta.mode = next_mode;
+        self.diff_preview_state.set_mode(next_mode);
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.instant();
+    }
+
+    /// Opens a clicked external Markdown link (`http://`, `https://`, `mailto:`) via macOS defaults.
+    pub fn open_markdown_link(&mut self, url: &str, tx: &mut Tx) -> bool {
+        let trimmed = url.trim();
+        if !is_allowed_external_url(trimmed) {
+            return false;
+        }
+        match tx.open_url(trimmed) {
+            Ok(()) => {
+                self.status_notice = Some(format!("Opened {trimmed}"));
+                tx.instant();
+                true
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Could not open link: {err}"));
+                tx.instant();
+                false
+            }
+        }
+    }
+
+    /// Returns `true` when Quick Look is displaying a multi-page PDF document.
+    #[must_use]
+    pub fn has_multipage_pdf_preview(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| {
+            matches!(
+                &p.content,
+                PreviewContent::Pdf(pdf) if pdf.page_count > 1
+            )
+        })
+    }
+
+    /// Steps a multi-page PDF Quick Look preview backward by one page, clamping at page 0.
+    pub fn pdf_prev_page(&mut self, tx: &mut Tx) -> bool {
+        self.step_pdf_page(-1, tx)
+    }
+
+    /// Steps a multi-page PDF Quick Look preview forward by one page, clamping at the last page.
+    pub fn pdf_next_page(&mut self, tx: &mut Tx) -> bool {
+        self.step_pdf_page(1, tx)
+    }
+
+    fn step_pdf_page(&mut self, delta: isize, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let path = preview.source_path.clone();
+        let PreviewContent::Pdf(pdf) = &mut preview.content else {
+            return false;
+        };
+        if pdf.page_count <= 1 {
+            return false;
+        }
+
+        let max_idx = (pdf.page_count - 1) as isize;
+        let target = (pdf.page_index as isize + delta).clamp(0, max_idx) as usize;
+        if target == pdf.page_index {
+            return false;
+        }
+
+        pdf.page_index = target;
+        let doc = pdf.doc.clone();
+        if let Some(doc) = doc {
+            // Release the previous page image immediately so only one page texture is retained.
+            pdf.image = None;
+            pdf.status = PdfPageStatus::Loading;
+            preview.revision = preview.revision.wrapping_add(1);
+            self.pdf_page_loader
+                .request((path, target, doc), |(p, idx, d)| {
+                    preview::rasterize_pdf_page(p, &d, idx)
+                });
+        } else {
+            preview.revision = preview.revision.wrapping_add(1);
+        }
+        tx.instant();
+        true
+    }
+
+    /// Returns `true` when Quick Look is displaying an active playable video or audio preview.
+    #[must_use]
+    pub fn has_media_preview(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| {
+            matches!(
+                &p.content,
+                PreviewContent::Media(media) if !matches!(media.state(), PlayerState::Failed(_))
+            )
+        })
+    }
+
+    /// Toggles playback (Play / Pause / Replay) on the active Quick Look media preview.
+    pub fn media_toggle_play(&mut self, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let PreviewContent::Media(media) = &mut preview.content else {
+            return false;
+        };
+        if matches!(media.state(), PlayerState::Failed(_)) {
+            return false;
+        }
+
+        if let Some(player) = media.player.as_ref() {
+            if player.is_playing() {
+                player.pause();
+            } else {
+                player.play();
+            }
+            media.last_playing = player.is_playing();
+            media.last_state = player.state();
+            if media.last_playing || player.is_seeking() {
+                tx.wake_after(MEDIA_PROGRESS_POLL_INTERVAL);
+            }
+        } else {
+            media.last_playing = !media.last_playing;
+            media.last_state = if media.last_playing {
+                PlayerState::Playing
+            } else {
+                PlayerState::Ready
+            };
+        }
+
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.instant();
+        true
+    }
+
+    /// Seeks the active Quick Look media preview by `delta_secs`, clamped to clip bounds.
+    pub fn media_seek_relative(&mut self, delta_secs: f64, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() || !delta_secs.is_finite() {
+            return false;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let PreviewContent::Media(media) = &mut preview.content else {
+            return false;
+        };
+        if matches!(media.state(), PlayerState::Failed(_)) {
+            return false;
+        }
+
+        let base = media.displayed_time();
+        let mut target = (base + delta_secs).max(0.0);
+        if let Some(dur) = media.effective_duration() {
+            target = target.min(dur);
+        }
+        media.scrub_target = None;
+        media.last_time = target;
+
+        if let Some(player) = media.player.as_ref() {
+            player.seek(target);
+            media.last_state = player.state();
+            if player.is_playing() || player.is_seeking() {
+                tx.wake_after(MEDIA_PROGRESS_POLL_INTERVAL);
+            }
+        }
+
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.instant();
+        true
+    }
+
+    /// Handles scrub slider drag (`done == false` → `seek_fast`) and commit (`done == true` → `seek`).
+    pub fn media_scrub(&mut self, target_secs: f64, done: bool, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() || !target_secs.is_finite() {
+            return false;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let PreviewContent::Media(media) = &mut preview.content else {
+            return false;
+        };
+        if matches!(media.state(), PlayerState::Failed(_)) {
+            return false;
+        }
+
+        let mut clamped = target_secs.max(0.0);
+        if let Some(dur) = media.effective_duration() {
+            clamped = clamped.min(dur);
+        }
+
+        if done {
+            media.scrub_target = None;
+            media.last_time = clamped;
+            if let Some(player) = media.player.as_ref() {
+                player.seek(clamped);
+            }
+        } else {
+            media.scrub_target = Some(clamped);
+            if let Some(player) = media.player.as_ref() {
+                player.seek_fast(clamped);
+            }
+        }
+
+        if media
+            .player
+            .as_ref()
+            .is_some_and(|p| p.is_playing() || p.is_seeking())
+        {
+            tx.wake_after(MEDIA_PROGRESS_POLL_INTERVAL);
+        }
+
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.instant();
+        true
+    }
+
+    /// Toggles audio mute on the active Quick Look media preview (no-op when clip has no sound track).
+    pub fn media_toggle_mute(&mut self, tx: &mut Tx) -> bool {
+        if self.pending_conflict.is_some() {
+            return false;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let PreviewContent::Media(media) = &mut preview.content else {
+            return false;
+        };
+        if matches!(media.state(), PlayerState::Failed(_)) || !media.effective_has_sound() {
+            return false;
+        }
+
+        let next_muted = !media.is_muted();
+        if let Some(player) = media.player.as_ref() {
+            player.set_muted(next_muted);
+        }
+        media.last_muted = next_muted;
+        preview.revision = preview.revision.wrapping_add(1);
+        tx.instant();
+        true
+    }
+
+    /// Observes live `Player` state and playback position; schedules wakeups strictly while playing or seeking.
+    pub(super) fn poll_media_playback(&mut self, tx: &mut Tx) -> bool {
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        let PreviewContent::Media(media) = &mut preview.content else {
+            return false;
+        };
+        let Some(player) = media.player.as_ref() else {
+            return false;
+        };
+
+        let playing = player.is_playing();
+        let seeking = player.is_seeking();
+        if playing || seeking {
+            tx.wake_after(MEDIA_PROGRESS_POLL_INTERVAL);
+        }
+
+        let state = player.state();
+        let muted = player.muted();
+        let time = player.time();
+        let time_changed = (time - media.last_time).abs() >= 0.05;
+        let changed = state != media.last_state
+            || playing != media.last_playing
+            || seeking != media.last_seeking
+            || muted != media.last_muted
+            || time_changed;
+
+        if changed {
+            media.last_state = state;
+            media.last_playing = playing;
+            media.last_seeking = seeking;
+            media.last_muted = muted;
+            media.last_time = time;
+            if let Some(dur) = player.duration().filter(|d| d.is_finite() && *d > 0.0) {
+                media.duration = Some(dur);
+            }
+            if let Some(size) = player.natural_size().filter(|&(w, h)| w > 0 && h > 0) {
+                media.natural_size = Some(size);
+            }
+            if let Some(sound) = player.has_sound() {
+                media.has_sound = sound;
+            }
+            preview.revision = preview.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Refreshes the open Quick Look preview to track the active pane's current selection.
+    pub fn refresh_preview_for_active(&mut self, tx: &mut Tx) {
+        if self.preview.is_none() {
+            return;
+        }
+        let target = self.active.opposite();
+        self.teardown_preview_resources();
+        let was_markdown = self
+            .preview
+            .as_ref()
+            .is_some_and(|p| matches!(p.content, PreviewContent::Markdown(_)));
+        let rev = self.next_preview_rev();
+
+        let Some(entry) = self.active_pane().selected_entry().cloned() else {
+            self.preview = Some(PreviewState::empty(target, rev));
+            if was_markdown {
+                rune_kit_core::markdown::trim_unused();
+            }
+            return;
+        };
+
+        let preview_state = PreviewState::loading_for_entry(target, &entry, rev);
+        let scroll_key = preview_state.scroll_key();
+        self.preview = Some(preview_state);
+        if was_markdown {
+            rune_kit_core::markdown::trim_unused();
+        }
+        tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+
+        let home_dir = self.home_dir.clone();
+        let entry_path = entry.path;
+        let entry_kind = entry.kind;
+        self.preview_loader
+            .request((entry_path, entry_kind, home_dir), |(path, kind, home)| {
+                preview::load_preview(&path, kind, home.as_deref(), SystemTime::now())
+            });
+    }
+
+    /// Applies an off-thread `PreviewOutcome` if Quick Look is still open on the same path.
+    pub fn apply_preview_outcome(&mut self, outcome: PreviewOutcome, tx: &mut Tx) -> bool {
+        let Some(preview) = self.preview.as_ref() else {
+            return false;
+        };
+        if preview.source_path != outcome.path {
+            return false;
+        }
+
+        let scroll_key = preview.scroll_key();
+        self.stop_active_media();
+        self.clear_aux_preview_states();
+        let content =
+            match outcome.payload {
+                PreviewPayload::Text(text) => PreviewContent::Text(text),
+                PreviewPayload::Markdown(loaded) => {
+                    let images = if loaded.local_images.is_empty() {
+                        Vec::new()
+                    } else {
+                        let cache = self.ensure_image_cache();
+                        let limits = ImageLimits::new().with_first_frame_only(true);
+                        loaded
+                            .local_images
+                            .into_iter()
+                            .map(|img_ref| {
+                                let image = cache.file_scaled_with_limits(
+                                    &img_ref.resolved_path,
+                                    IMAGE_PREVIEW_MAX_PT,
+                                    IMAGE_DECODE_SCALE,
+                                    limits,
+                                );
+                                (img_ref.raw_src, image)
+                            })
+                            .collect()
+                    };
+                    PreviewContent::Markdown(MarkdownPreview::rendered(
+                        loaded.source,
+                        loaded.total_bytes,
+                        loaded.truncated,
+                        images,
+                    ))
+                }
+                PreviewPayload::Mermaid(loaded) => PreviewContent::Mermaid(
+                    MermaidPreview::rendered(loaded.source, loaded.total_bytes, loaded.truncated),
+                ),
+                PreviewPayload::Diff(loaded) => {
+                    self.diff_preview_state.set_files(loaded.files);
+                    self.diff_preview_state.set_mode(DiffMode::Unified);
+                    self.diff_preview_state.set_wrap(self.preview_wrap);
+                    PreviewContent::Diff(DiffPreviewMeta {
+                        file_count: loaded.file_count,
+                        additions: loaded.additions,
+                        deletions: loaded.deletions,
+                        total_bytes: loaded.total_bytes,
+                        shown_bytes: loaded.shown_bytes,
+                        truncated: loaded.truncated,
+                        mode: DiffMode::Unified,
+                    })
+                }
+                PreviewPayload::AnsiLog(loaded) => {
+                    self.ansi_log_state = loaded.log;
+                    PreviewContent::AnsiLog(AnsiLogPreviewMeta {
+                        total_bytes: loaded.total_bytes,
+                        shown_bytes: loaded.shown_bytes,
+                        truncated: loaded.truncated,
+                    })
+                }
+                PreviewPayload::Pdf(loaded) => {
+                    let (image, status) = self.upload_pdf_page_image(loaded.page_image);
+                    PreviewContent::Pdf(PdfDocumentPreview {
+                        doc: Some(loaded.doc),
+                        page_count: loaded.page_count,
+                        page_index: loaded.page_index,
+                        image: Some(image),
+                        status,
+                        fallback_meta: loaded.fallback_meta,
+                    })
+                }
+                PreviewPayload::Media(loaded) => {
+                    let player = match loaded.kind {
+                        MediaKind::Video => {
+                            let player = Player::file(&outcome.path);
+                            // Videos start paused on their poster frame; unmute when audio exists
+                            // so clicking Play behaves naturally like Finder Quick Look.
+                            player.set_muted(!loaded.has_sound);
+                            player
+                        }
+                        MediaKind::Audio => Player::audio(outcome.path.as_path()),
+                    };
+                    if let Some(waker) = self.waker.clone() {
+                        player.set_waker(waker);
+                    }
+                    PreviewContent::Media(Box::new(MediaPreview::from_player(*loaded, player)))
+                }
+                PreviewPayload::Archive(archive) => PreviewContent::Archive(archive),
+                PreviewPayload::Metadata(meta) => PreviewContent::Metadata(meta),
+                PreviewPayload::Error(msg) => PreviewContent::Error(msg),
+                PreviewPayload::StartImage { fallback_meta } => {
+                    let cache = self.ensure_image_cache();
+                    let limits = ImageLimits::new().with_first_frame_only(true);
+                    let image = cache.file_scaled_with_limits(
+                        &outcome.path,
+                        IMAGE_PREVIEW_MAX_PT,
+                        IMAGE_DECODE_SCALE,
+                        limits,
+                    );
+                    let status = if let Some(err) = image.error() {
+                        ImageStatus::Error(err.to_string())
+                    } else if image.is_ready() {
+                        ImageStatus::Ready(image.size().unwrap_or([0, 0]))
+                    } else {
+                        ImageStatus::Pending
+                    };
+                    PreviewContent::Image(ImagePreview {
+                        image,
+                        status,
+                        fallback_meta,
+                    })
+                }
+            };
+
+        let rev = self.next_preview_rev();
+        if let Some(preview_mut) = self.preview.as_mut() {
+            preview_mut.kind_label = outcome.kind_label;
+            if outcome.file_size.is_some() {
+                preview_mut.file_size = outcome.file_size;
+            }
+            preview_mut.content = content;
+            preview_mut.revision = rev;
+        }
+        tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+        true
+    }
+
+    /// Applies an off-thread `PdfPageOutcome` if Quick Look is still showing the matching PDF and page.
+    pub fn apply_pdf_page_outcome(&mut self, outcome: PdfPageOutcome, tx: &mut Tx) -> bool {
+        let matches_target = self.preview.as_ref().is_some_and(|preview| {
+            preview.source_path == outcome.path
+                && matches!(
+                    &preview.content,
+                    PreviewContent::Pdf(pdf) if pdf.page_index == outcome.page_index
+                )
+        });
+        if !matches_target {
+            return false;
+        }
+
+        let uploaded = match outcome.result {
+            Ok(page_image) => {
+                let (image, status) = self.upload_pdf_page_image(page_image);
+                (Some(image), status)
+            }
+            Err(err) => (None, PdfPageStatus::Error(err)),
+        };
+
+        let rev = self.next_preview_rev();
+        if let Some(preview) = self.preview.as_mut()
+            && let PreviewContent::Pdf(pdf) = &mut preview.content
+        {
+            pdf.image = uploaded.0;
+            pdf.status = uploaded.1;
+            preview.revision = rev;
+        }
+        tx.instant();
+        true
+    }
+
+    pub(super) fn poll_image_readiness(&mut self) -> bool {
+        let Some(preview) = self.preview.as_mut() else {
+            return false;
+        };
+        match &mut preview.content {
+            PreviewContent::Image(img) => {
+                if img.status != ImageStatus::Pending {
+                    return false;
+                }
+
+                if let Some(err) = img.image.error() {
+                    img.status = ImageStatus::Error(err.to_string());
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                if img.image.is_ready() {
+                    let dims = img.image.size().unwrap_or([0, 0]);
+                    img.status = ImageStatus::Ready(dims);
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                false
+            }
+            PreviewContent::Pdf(pdf) => {
+                if pdf.status != PdfPageStatus::Loading {
+                    return false;
+                }
+                let Some(img) = pdf.image.as_ref() else {
+                    return false;
+                };
+                if let Some(err) = img.error() {
+                    pdf.status = PdfPageStatus::Error(err.to_string());
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                if img.is_ready() {
+                    let dims = img.size().unwrap_or([0, 0]);
+                    pdf.status = PdfPageStatus::Ready(dims);
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                false
+            }
+            PreviewContent::Markdown(md) => {
+                if md.pending_images == 0 {
+                    return false;
+                }
+                let still_pending = md
+                    .images
+                    .iter()
+                    .filter(|(_, img)| !img.is_ready() && img.error().is_none())
+                    .count();
+                if still_pending < md.pending_images {
+                    md.pending_images = still_pending;
+                    preview.revision = preview.revision.wrapping_add(1);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn next_preview_rev(&mut self) -> u64 {
+        self.preview_rev = self.preview_rev.wrapping_add(1).max(1);
+        self.preview_rev
+    }
+}
+
+/// Returns `true` only for safe external link schemes (`http://`, `https://`, `mailto:`).
+pub(super) fn is_allowed_external_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        rest.starts_with("//") && rest.len() > 2
+    } else if scheme.eq_ignore_ascii_case("mailto") {
+        !rest.is_empty()
+    } else {
+        false
+    }
+}
