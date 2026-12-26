@@ -1432,14 +1432,36 @@ fn preview_metadata_body(
 
     if let Some(items) = &meta.item_count_label {
         card = card.child(metadata_row(p, "Contents", items));
-    } else {
-        card = card.child(metadata_row(p, "Size", &meta.size_label));
+    }
+
+    if let Some(dir_size_label) = meta.dir_size.format_row_label() {
+        card = card.child(metadata_row_with_key(
+            p,
+            "Size",
+            &dir_size_label,
+            "quick-look-metadata-size",
+        ));
+    } else if meta.item_count_label.is_none() {
+        card = card.child(metadata_row_with_key(
+            p,
+            "Size",
+            &meta.size_label,
+            "quick-look-metadata-size",
+        ));
     }
 
     card = card
         .child(metadata_row(p, "Modified", &meta.modified_label))
         .child(metadata_row(p, "Permissions", &meta.permissions_label))
         .child(metadata_row(p, "Location", &meta.display_path));
+
+    let partial_note = meta.dir_size.partial_note();
+    let combined_note = match (&partial_note, &meta.note) {
+        (Some(partial), Some(note)) => Some(format!("{partial}. {note}")),
+        (Some(partial), None) => Some(partial.clone()),
+        (None, Some(note)) => Some(note.clone()),
+        (None, None) => None,
+    };
 
     if let Some(err) = error_note {
         card = card.child(
@@ -1459,16 +1481,17 @@ fn preview_metadata_body(
                         .wrap(),
                 ),
         );
-    } else if let Some(note) = &meta.note {
+    } else if let Some(note) = combined_note {
         card = card.child(
             col()
+                .key("quick-look-metadata-note")
                 .w_full()
                 .px(12.0)
                 .py(8.0)
                 .radius(6.0)
                 .fill(p.preview_banner_bg)
                 .child(
-                    text(note.as_str())
+                    text(note)
                         .w_full()
                         .min_w(0.0)
                         .font(theme::FONT_META)
@@ -1502,6 +1525,33 @@ fn metadata_row(p: Palette, label: &'static str, value: &str) -> El {
         )
         .child(
             text(value)
+                .grow(1.0)
+                .min_w(0.0)
+                .font(theme::FONT_META)
+                .color(p.text_primary)
+                .truncate(),
+        )
+}
+
+fn metadata_row_with_key(
+    p: Palette,
+    label: &'static str,
+    value: &str,
+    value_key: &'static str,
+) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(
+            text(label)
+                .w(88.0)
+                .font(theme::FONT_META)
+                .color(p.text_muted),
+        )
+        .child(
+            text(value)
+                .key(value_key)
                 .grow(1.0)
                 .min_w(0.0)
                 .font(theme::FONT_META)

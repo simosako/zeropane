@@ -967,6 +967,7 @@ fn formats_media_duration_and_subtitles() {
     let meta = MetadataPreview {
         kind_label: "MP4 video".to_owned(),
         size_label: "4.2 MB".to_owned(),
+        dir_size: DirSizeDisplay::None,
         modified_label: "1m ago".to_owned(),
         permissions_label: "rw-r--r-- (0644)".to_owned(),
         item_count_label: None,
@@ -1066,4 +1067,81 @@ fn loads_valid_wav_off_thread_and_falls_back_on_corrupt_media() {
         }
         other => panic!("expected Metadata fallback for empty MP3, got {other:?}"),
     }
+}
+
+#[test]
+fn dir_size_display_formats_calculating_ready_partial_and_subtitle() {
+    use crate::dir_size::DirSizeResult;
+
+    assert_eq!(DirSizeDisplay::None.format_row_label(), None);
+    assert_eq!(DirSizeDisplay::None.partial_note(), None);
+
+    assert_eq!(
+        DirSizeDisplay::Calculating {
+            bytes_so_far: 0,
+            files_so_far: 0,
+        }
+        .format_row_label()
+        .as_deref(),
+        Some("Calculating…")
+    );
+    assert_eq!(
+        DirSizeDisplay::Calculating {
+            bytes_so_far: 1_400_000,
+            files_so_far: 1_234,
+        }
+        .format_row_label()
+        .as_deref(),
+        Some("Calculating… (1.4 MB, 1,234 files)")
+    );
+
+    let exact = DirSizeDisplay::Ready(DirSizeResult {
+        bytes: 4_800_000,
+        file_count: 1,
+        skipped_dirs: 0,
+    });
+    assert_eq!(
+        exact.format_row_label().as_deref(),
+        Some("4.8 MB (4,800,000 bytes • 1 file)")
+    );
+    assert_eq!(exact.partial_note(), None);
+
+    let partial = DirSizeDisplay::Ready(DirSizeResult {
+        bytes: 1_200_000_000,
+        file_count: 4_321,
+        skipped_dirs: 2,
+    });
+    assert_eq!(
+        partial.format_row_label().as_deref(),
+        Some("~1.2 GB (1,200,000,000 bytes • 4,321 files)")
+    );
+    assert_eq!(
+        partial.partial_note().as_deref(),
+        Some("2 unreadable folders skipped")
+    );
+
+    let dir_entry = DirEntry::from_parts(
+        "src".to_owned(),
+        PathBuf::from("/tmp/src"),
+        EntryKind::Directory,
+        None,
+        "2m ago".to_owned(),
+    );
+    let meta = MetadataPreview {
+        kind_label: "Folder".to_owned(),
+        size_label: "--".to_owned(),
+        dir_size: partial,
+        modified_label: "2m ago".to_owned(),
+        permissions_label: "rwxr-xr-x (0755)".to_owned(),
+        item_count_label: Some("12 items".to_owned()),
+        display_path: "~/src".to_owned(),
+        note: None,
+    };
+    let preview = PreviewState::ready(
+        PaneSide::Right,
+        &dir_entry,
+        "Folder",
+        PreviewContent::Metadata(meta),
+    );
+    assert_eq!(preview.subtitle(), "~1.2 GB • Folder");
 }

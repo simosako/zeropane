@@ -9,7 +9,7 @@ mod tests;
 
 use rune::{Color, Cx, El, col, el, row, text};
 
-use crate::app::{ActiveOp, AppState, LiveOpProgress};
+use crate::app::{ActiveDirSizeJob, ActiveOp, AppState, LiveOpProgress};
 use crate::fs::{self, EntryKind};
 use crate::ops::TransferKind;
 use crate::pane::{PaneLoadState, PaneSide};
@@ -372,6 +372,11 @@ fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
         && let Some(live) = op.live_progress.as_ref()
     {
         op_progress_controls(p, op, live, hair)
+    } else if state
+        .active_pane_size_job()
+        .is_some_and(ActiveDirSizeJob::shows_progress)
+    {
+        dir_size_cancel_control(p, hair)
     } else {
         text(status_shortcut_hints(state))
             .key("status-shortcuts")
@@ -480,6 +485,33 @@ fn op_progress_controls(p: Palette, op: &ActiveOp, live: &LiveOpProgress, hair: 
         .child(cancel_btn)
 }
 
+fn dir_size_cancel_control(p: Palette, hair: f32) -> El {
+    el().key("dir-size-cancel-btn")
+        .role("button")
+        .label("Cancel directory size calculation (Escape)")
+        .focusable(true)
+        .h(20.0)
+        .px(8.0)
+        .center()
+        .radius(4.0)
+        .fill(p.preview_badge_bg)
+        .hover(p.preview_badge_hover)
+        .press(p.preview_badge_press)
+        .border_sides([hair, hair, hair, hair], p.border)
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+            if s.cancel_pane_size_job(s.active) {
+                tx.instant();
+            }
+        })
+        .child(
+            text("Cancel (Esc)")
+                .key("dir-size-cancel-btn-text")
+                .font(theme::FONT_META)
+                .color(p.text_primary)
+                .a11y_hidden(),
+        )
+}
+
 fn format_status_summary(state: &AppState) -> String {
     if let Some(drag) = &state.active_drag {
         let item_desc = if let [first] = drag.payload.items.as_slice() {
@@ -533,6 +565,12 @@ fn format_status_summary(state: &AppState) -> String {
             return live.format_summary();
         }
     }
+    if let Some(job) = state
+        .active_pane_size_job()
+        .filter(|job| job.shows_progress())
+    {
+        return job.format_summary();
+    }
     if let Some(notice) = &state.status_notice {
         return notice.clone();
     }
@@ -543,23 +581,29 @@ fn format_status_summary(state: &AppState) -> String {
         PaneLoadState::Ready => {
             let count = pane.item_count();
             let noun = if count == 1 { "item" } else { "items" };
-            let (selected_count, total_file_bytes, selected_file_count) = pane.selected_summary();
-            if selected_count >= 2 {
-                if selected_file_count > 0 {
-                    let size_label = fs::format_size(EntryKind::File, Some(total_file_bytes));
-                    format!("{count} {noun} • {selected_count} selected ({size_label})")
+            let base = if let Some(total) = pane.dir_total_size {
+                let total_label = fs::format_calculated_size(total.bytes, total.is_partial());
+                format!("{count} {noun} (Total: {total_label})")
+            } else {
+                format!("{count} {noun}")
+            };
+            let sel = pane.selected_summary();
+            if sel.count >= 2 {
+                if sel.known_count > 0 {
+                    let size_label = fs::format_calculated_size(sel.known_bytes, sel.any_partial);
+                    format!("{base} • {} selected ({size_label})", sel.count)
                 } else {
-                    format!("{count} {noun} • {selected_count} selected")
+                    format!("{base} • {} selected", sel.count)
                 }
             } else {
                 match pane.selected_entry() {
-                    Some(entry) if entry.kind == EntryKind::File => {
-                        format!("{count} {noun} • 1 selected ({})", entry.size_label)
+                    Some(entry) if entry.size_bytes.is_some() => {
+                        format!("{base} • 1 selected ({})", entry.size_label)
                     }
                     Some(entry) if entry.kind != EntryKind::Parent => {
-                        format!("{count} {noun} • 1 selected ({})", entry.name)
+                        format!("{base} • 1 selected ({})", entry.name)
                     }
-                    _ => format!("{count} {noun}"),
+                    _ => base,
                 }
             }
         }

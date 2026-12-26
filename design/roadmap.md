@@ -248,12 +248,20 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 
 ---
 
+## Completed Changes (Post-v0.4.0)
+
+### Change 34: `on-demand-directory-size` *(Completed & Archived — Fixes #3)*
+**Goal**: Safe, zero-polling, on-demand recursive size calculation for directories and `.app` bundles across Quick Look, pane `Size` columns, and the status bar.
+- Added pure-Rust, zero-dependency `src/dir_size.rs` (`#![deny(unsafe_code)]`) with iterative `lstat` traversal, logical (`st_size`) decimal SI totals, dotfiles inclusion, symlink cycle prevention (one-level top-level target resolution), `nlink > 1` hardlink deduplication, same-volume (`st_dev`) boundary protection, unreadable-subdirectory skipping (`~` partial indicator), and single-pass active-pane traversal attributing both total size and all immediate child directory/`.app` subtotals with zero extra passes.
+- Added automatic off-UI-thread recursive size calculation in Quick Look (`Space`) for directories and `.app` bundles (excluding `..`, reusing cached pane sizes when available) that propagates completed sizes back into the active pane's `Size` column and cancels immediately on cursor move or preview close.
+- Added `View -> Calculate Folder Size` (`⌃⌘S`), empty-pane `Calculate Folder Size`, row `Calculate Size`, and multi-selection `Calculate Sizes` context menus, independent per-pane status-bar `Total:` summaries, delayed (`200 ms`) live progress with clickable `Cancel (Esc)`, `None`-last `Size` sorting with in-place auto-re-sorting, and immediate cooperative cancellation/clearing on navigation, refresh (`⌘R`/`⇧⌘R`), FSEvents updates, and window close (`⌘W`).
+
+---
+
 ## Planned Roadmap (In Priority Order)
 
 1. **Read-Only Virtual `.zip` Browsing & Selective Extraction**
    - Allow entering a `.zip` archive in a pane as a read-only virtual folder (Midnight Commander style) to browse subdirectories, Quick Look individual files inside the archive in the opposite pane, and copy selected files or subfolders directly to the opposite pane (`F5` / drag-and-drop) with conflict handling and cancellation.
    - Build on the existing pure-Rust ZIP/ZIP64 Central Directory parser with bounded on-demand single-entry decompression and strict read-only guards for mutating operations.
-2. **On-Demand Directory Size Calculation**
-   - Add user-triggered, off-UI-thread directory size calculation (zero background polling) with immediate cancellation on directory change, refresh, or FSEvents updates.
-3. **macOS `QLThumbnailGenerator` Integration in Quick Look**
+2. **macOS `QLThumbnailGenerator` Integration in Quick Look**
    - Generate on-demand macOS Quick Look thumbnails for third-party documents and unsupported container formats (e.g., Office, iWork, PSD) while preserving low memory usage and strict FFI isolation.

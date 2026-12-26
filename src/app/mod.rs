@@ -2,6 +2,7 @@
 //! keyboard routing, and off-thread directory loading.
 
 mod bookmarks;
+mod dir_size;
 mod drag_drop;
 mod external;
 mod input;
@@ -13,6 +14,7 @@ mod preview;
 mod tests;
 
 pub use bookmarks::{BookmarksPopoverState, QuickAccessItem, QuickAccessKind};
+pub use dir_size::{ActiveDirSizeJob, ActivePreviewSizeJob};
 pub use drag_drop::{
     ActiveDragState, DragSourceItem, DropTarget, ExternalDragOutState, ExternalDropState,
     FileDragPayload, HoveredDropTarget,
@@ -148,6 +150,11 @@ pub struct AppState {
     last_saved_state: Option<PersistedState>,
     /// Active opposite-pane Quick Look preview (if open). Shadowed `PaneState` stays intact.
     pub preview: Option<PreviewState>,
+    /// Independent per-pane on-demand directory size calculation jobs (`[Left, Right]`).
+    pub pane_size_jobs: [Option<ActiveDirSizeJob>; 2],
+    next_dir_size_job_id: u64,
+    /// Active Quick Look directory size calculation job (if any).
+    pub preview_size_job: Option<ActivePreviewSizeJob>,
     /// Currently running background file operation (if any).
     pub active_op: Option<ActiveOp>,
     next_op_id: u64,
@@ -272,6 +279,9 @@ impl AppState {
             persistence_path,
             last_saved_state,
             preview: None,
+            pane_size_jobs: [None, None],
+            next_dir_size_job_id: 1,
+            preview_size_job: None,
             active_op: None,
             next_op_id: 1,
             pending_conflict: None,
@@ -361,6 +371,10 @@ impl AppState {
         }
 
         if self.poll_op_progress() {
+            changed = true;
+        }
+
+        if self.poll_dir_size_progress() {
             changed = true;
         }
 
@@ -473,6 +487,7 @@ impl AppState {
     /// stops FSEvents watching and flushes persisted state while keeping the process alive.
     pub fn handle_window_close(&mut self) {
         self.window_closed = true;
+        self.cancel_all_dir_size_jobs();
         self.close_terminal_picker();
         self.stop_directory_watcher();
         self.flush_persisted_state();

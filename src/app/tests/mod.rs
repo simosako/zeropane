@@ -1,3 +1,4 @@
+mod dir_size;
 mod drag_drop;
 mod external_and_input;
 mod operations;

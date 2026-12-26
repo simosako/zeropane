@@ -175,6 +175,16 @@ pub fn build_native_menu_items_with_quick_access(
             state.toggle_preview_wrap(tx);
         },
     ));
+    items.push(menu_item_with_shortcut(
+        "Calculate Folder Size",
+        "view-calculate-folder-size",
+        "View",
+        "ctrl+cmd+s",
+        |state, tx| {
+            let _ = state.calculate_active_pane_size(tx);
+            tx.instant();
+        },
+    ));
 
     // Go menu.
     items.push(menu_item_with_shortcut(
@@ -363,6 +373,7 @@ mod tests {
             ("view-quick-filter", "View", "super+f"),
             ("view-toggle-hidden", "View", "shift+super+period"),
             ("view-toggle-preview-wrap", "View", "alt+z"),
+            ("view-calculate-folder-size", "View", "ctrl+super+s"),
             ("go-back", "Go", "super+bracketleft"),
             ("go-forward", "Go", "super+bracketright"),
             ("go-bookmarks", "Go", "super+b"),
@@ -393,6 +404,8 @@ mod tests {
                 assert_eq!(item.title(), "Reveal in Finder");
             } else if id == "edit-copy-path" {
                 assert_eq!(item.title(), "Copy Path");
+            } else if id == "view-calculate-folder-size" {
+                assert_eq!(item.title(), "Calculate Folder Size");
             }
         }
 

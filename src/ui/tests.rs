@@ -126,6 +126,7 @@ fn sample_metadata(kind_label: &str, note: Option<&str>) -> MetadataPreview {
     MetadataPreview {
         kind_label: kind_label.to_owned(),
         size_label: "1.2 KB (1200 bytes)".to_owned(),
+        dir_size: crate::preview::DirSizeDisplay::None,
         modified_label: "just now".to_owned(),
         permissions_label: "rw-r--r-- (0644)".to_owned(),
         item_count_label: None,
@@ -2916,4 +2917,194 @@ fn status_bar_archive_progress_renders_indeterminate_cancels_and_settles_with_ze
         !polled_changed,
         "settled window after archive cancel must produce zero idle poll redraws"
     );
+}
+
+#[test]
+fn status_bar_and_quick_look_render_dir_size_totals_delayed_cancel_and_metadata_cards() {
+    use crate::dir_size::{DirSizeProgress, DirSizeResult, PaneDirSizeResult};
+    use crate::preview::{DirSizeDisplay, MetadataPreview, PreviewContent, PreviewState};
+
+    let mut rt = runtime(sample_state());
+
+    // 1. Completed active-pane total + child sizes render in status bar and keep opposite pane independent.
+    let src_path = rt.state.left.entries[1].path.clone();
+    rt.update(|s, _| {
+        s.left.apply_pane_dir_size(PaneDirSizeResult {
+            total: DirSizeResult {
+                bytes: 4_800_000_000,
+                file_count: 900,
+                skipped_dirs: 0,
+            },
+            child_sizes: vec![(
+                src_path.clone(),
+                DirSizeResult {
+                    bytes: 684_200,
+                    file_count: 48,
+                    skipped_dirs: 0,
+                },
+            )],
+        });
+        s.left.select_index(1);
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        format_status_summary(&rt.state),
+        "3 items (Total: 4.8 GB) • 1 selected (684.2 KB)"
+    );
+
+    // Partial total prefixes with `~`.
+    rt.update(|s, _| {
+        s.left.dir_total_size = Some(DirSizeResult {
+            bytes: 4_800_000_000,
+            file_count: 900,
+            skipped_dirs: 2,
+        });
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        format_status_summary(&rt.state),
+        "3 items (Total: ~4.8 GB) • 1 selected (684.2 KB)"
+    );
+
+    // Multi-selection combining a calculated folder and a regular file includes both in combined size.
+    rt.update(|s, _| {
+        assert!(s.left.extend_selection_down());
+    });
+    rt.frame(0.0);
+    assert!(
+        format_status_summary(&rt.state).contains("2 selected (684.5 KB)"),
+        "got {}",
+        format_status_summary(&rt.state)
+    );
+
+    // 2. Delayed reveal (200ms) shows live progress and clickable Cancel (Esc), yielding to active_op.
+    rt.update(|s, tx| {
+        assert!(s.calculate_active_pane_size(tx));
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("dir-size-cancel-btn").is_none(),
+        "cancel control must stay hidden before reveal delay"
+    );
+    assert!(rt.find("status-shortcuts").is_some());
+
+    let (job_id, load_gen, ctrl) = {
+        let job = rt.state.active_pane_size_job().expect("active size job");
+        (job.job_id, job.pane_load_gen, job.control.clone())
+    };
+    rt.state
+        .set_pane_size_job_revealed_for_test(PaneSide::Left, true);
+    rt.update(|s, _| {
+        assert!(s.update_pane_size_progress(
+            PaneSide::Left,
+            load_gen,
+            job_id,
+            DirSizeProgress {
+                bytes_so_far: 1_400_000_000,
+                files_so_far: 12_340,
+            },
+        ));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("dir-size-cancel-btn").is_some());
+    assert!(rt.find("status-shortcuts").is_none());
+    assert_eq!(
+        format_status_summary(&rt.state),
+        "Calculating folder size… (1.4 GB, 12,340 files)"
+    );
+
+    // Active mutating transfer progress retains status-bar priority over dir-size progress.
+    let op_ctrl = crate::ops::TransferControl::new();
+    rt.update(|s, _| {
+        s.active_op = Some(crate::app::ActiveOp::for_archive(
+            77,
+            op_ctrl,
+            crate::app::LiveOpProgress {
+                kind: crate::app::OpProgressKind::Compress,
+                entry_name: "movie.mov".to_owned(),
+                current_item: 1,
+                total_items: 1,
+                bytes_done: 500_000,
+                bytes_total: Some(1_000_000),
+                files_done: 0,
+            },
+            true,
+        ));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("op-progress-track").is_some());
+    assert!(rt.find("dir-size-cancel-btn").is_none());
+
+    // Clearing active_op restores dir-size cancel button; clicking it cancels cleanly with zero idle redraws.
+    rt.update(|s, _| {
+        s.active_op = None;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("dir-size-cancel-btn").is_some());
+    rt.click("dir-size-cancel-btn");
+    rt.frame(0.0);
+    assert!(ctrl.is_cancelled());
+    assert!(rt.state.active_pane_size_job().is_none());
+    assert!(rt.find("dir-size-cancel-btn").is_none());
+    assert!(rt.find("status-shortcuts").is_some());
+
+    let mut polled_changed = true;
+    rt.update(|s, tx| {
+        polled_changed = s.poll(1.0, tx);
+    });
+    assert!(
+        !polled_changed,
+        "settled window must produce zero idle poll redraws"
+    );
+
+    // 3. Quick Look metadata card renders Size row for Calculating/Ready/Partial and omits it for `..`.
+    let dir_entry = rt.state.left.entries[1].clone();
+    let partial_meta = MetadataPreview {
+        kind_label: "Folder".to_owned(),
+        size_label: "--".to_owned(),
+        dir_size: DirSizeDisplay::Ready(DirSizeResult {
+            bytes: 1_200_000_000,
+            file_count: 4_321,
+            skipped_dirs: 2,
+        }),
+        modified_label: "2m ago".to_owned(),
+        permissions_label: "rwxr-xr-x (0755)".to_owned(),
+        item_count_label: Some("12 items".to_owned()),
+        display_path: "~/Projects/zeropane/src".to_owned(),
+        note: None,
+    };
+    rt.update(|s, _| {
+        s.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &dir_entry,
+            "Folder",
+            PreviewContent::Metadata(partial_meta),
+        ));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("quick-look-metadata-size").is_some());
+    assert!(rt.find("quick-look-metadata-note").is_some());
+
+    // Parent (`..`) metadata card omits `quick-look-metadata-size`.
+    let parent_entry = rt.state.left.entries[0].clone();
+    let parent_meta = MetadataPreview {
+        kind_label: "Parent folder".to_owned(),
+        size_label: "--".to_owned(),
+        dir_size: DirSizeDisplay::None,
+        modified_label: "2m ago".to_owned(),
+        permissions_label: "rwxr-xr-x (0755)".to_owned(),
+        item_count_label: Some("8 items".to_owned()),
+        display_path: "~/Projects".to_owned(),
+        note: None,
+    };
+    rt.update(|s, _| {
+        s.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &parent_entry,
+            "Parent folder",
+            PreviewContent::Metadata(parent_meta),
+        ));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("quick-look-metadata-size").is_none());
 }

@@ -107,6 +107,7 @@ impl AppState {
         }
         *self.filter_edit_mut(side) = TextEdit::default();
         self.status_notice = None;
+        let _ = self.cancel_pane_size_job(side);
         if record_history {
             self.pane_mut(side).record_history(&target_dir);
         }
@@ -329,6 +330,7 @@ impl AppState {
         force_preview_refresh: bool,
         tx: &mut Tx,
     ) {
+        let _ = self.cancel_pane_size_job(side);
         let target_dir = self.pane(side).cwd.clone();
         let fallback_index = self.pane(side).selected;
         let generation = self

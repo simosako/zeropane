@@ -3,6 +3,7 @@
 mod app;
 mod archive;
 mod branding;
+mod dir_size;
 mod finder;
 mod fs;
 mod macos_clone;
@@ -35,6 +36,7 @@ use crate::app::{
     ExternalDropState, FileDragPayload, HoveredDropTarget, LiveOpProgress, NewFolderMeta,
     OpProgressKind, PathJumpMeta, QueuedTransfer, QuickAccessItem, QuickAccessKind, RenameMeta,
 };
+use crate::dir_size::{DirSizeResult, PaneDirSizeResult};
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
 use crate::ops::{ConflictInfo, TransferControl, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
@@ -278,6 +280,7 @@ fn demo_file_meta(
     MetadataPreview {
         kind_label: kind_label.to_owned(),
         size_label: size_label.to_owned(),
+        dir_size: crate::preview::DirSizeDisplay::None,
         modified_label: modified_label.to_owned(),
         permissions_label: "rw-r--r-- (0644)".to_owned(),
         item_count_label: None,
@@ -722,6 +725,7 @@ fn scene_preview_metadata(state: &mut AppState) {
         let meta = MetadataPreview {
             kind_label: "macOS Disk Image".to_owned(),
             size_label: "4.8 MB (4800000 bytes)".to_owned(),
+            dir_size: crate::preview::DirSizeDisplay::None,
             modified_label: "2026-12-10".to_owned(),
             permissions_label: "rw-r--r-- (0644)".to_owned(),
             item_count_label: None,
@@ -1043,6 +1047,61 @@ fn scene_terminal_picker(state: &mut AppState) {
     ]);
 }
 
+fn scene_dir_size(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let base = PathBuf::from("/Users/demo/Projects/zeropane");
+    let src_size = DirSizeResult {
+        bytes: 684_200,
+        file_count: 48,
+        skipped_dirs: 0,
+    };
+    state.left.apply_pane_dir_size(PaneDirSizeResult {
+        total: DirSizeResult {
+            bytes: 2_925_542,
+            file_count: 142,
+            skipped_dirs: 0,
+        },
+        child_sizes: vec![
+            (
+                base.join("assets"),
+                DirSizeResult {
+                    bytes: 1_800_000,
+                    file_count: 16,
+                    skipped_dirs: 0,
+                },
+            ),
+            (
+                base.join("design"),
+                DirSizeResult {
+                    bytes: 420_000,
+                    file_count: 8,
+                    skipped_dirs: 1,
+                },
+            ),
+            (base.join("src"), src_size),
+        ],
+    });
+    state.left.select_index(3); // `src`
+    if let Some(entry) = state.left.selected_entry().cloned() {
+        let meta = MetadataPreview {
+            kind_label: "Folder".to_owned(),
+            size_label: "--".to_owned(),
+            dir_size: crate::preview::DirSizeDisplay::Ready(src_size),
+            modified_label: "2m ago".to_owned(),
+            permissions_label: "rwxr-xr-x (0755)".to_owned(),
+            item_count_label: Some("24 items".to_owned()),
+            display_path: "~/Projects/zeropane/src".to_owned(),
+            note: None,
+        };
+        state.preview = Some(PreviewState::ready(
+            PaneSide::Right,
+            &entry,
+            "Folder",
+            PreviewContent::Metadata(meta),
+        ));
+    }
+}
+
 fn is_headless_cli_run() -> bool {
     std::env::args().skip(1).any(|arg| {
         let flag = arg.split_once('=').map_or(arg.as_str(), |(f, _)| f);
@@ -1120,6 +1179,7 @@ fn main() {
             ("drag-drop", scene_drag_drop),
             ("external-drop", scene_external_drop),
             ("op-progress", scene_op_progress),
+            ("dir-size", scene_dir_size),
         ],
         ..AppSpec::new("zeropane", initial_window_size, fallback_state, ui::view)
     };
@@ -1152,6 +1212,7 @@ fn main() {
             state.handle_window_close();
         })
         .on_quit(|state, _| {
+            state.cancel_all_dir_size_jobs();
             state.stop_directory_watcher();
             state.flush_persisted_state();
         });

@@ -31,6 +31,9 @@ pub(super) const CTX_CLEAR_SELECTION: &str = "clear-selection";
 pub(super) const CTX_NEW_FOLDER: &str = "new-folder";
 pub(super) const CTX_OPEN_TERMINAL_PANE: &str = "open-terminal-pane";
 pub(super) const CTX_OPEN_TERMINAL_ENTRY: &str = "open-terminal-entry";
+pub(super) const CTX_CALC_SIZE: &str = "calculate-size";
+pub(super) const CTX_CALC_SIZES: &str = "calculate-sizes";
+pub(super) const CTX_CALC_FOLDER_SIZE: &str = "calculate-folder-size";
 pub(super) const CTX_PASTE_COPY: &str = "paste-copy";
 pub(super) const CTX_PASTE_MOVE: &str = "paste-move";
 pub(super) const CTX_REFRESH: &str = "refresh";
@@ -174,6 +177,9 @@ impl AppState {
                 None,
             ));
         }
+        if matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle) {
+            menu = menu.item(popup_item(CTX_CALC_SIZE, "Calculate Size", None));
+        }
         let mut menu = menu
             .item(popup_item(
                 CTX_REVEAL_IN_FINDER,
@@ -212,13 +218,20 @@ impl AppState {
     #[must_use]
     pub fn build_batch_context_menu(&self, count: usize) -> PopupMenu {
         let can_mutate = self.can_mutate();
-        PopupMenu::new()
-            .item(popup_item(
-                CTX_REVEAL_IN_FINDER,
-                "Reveal in Finder",
-                Some("alt+cmd+r"),
-            ))
-            .separator()
+        let has_dir_or_app = self
+            .active_pane()
+            .action_targets()
+            .iter()
+            .any(|entry| matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle));
+        let mut menu = PopupMenu::new().item(popup_item(
+            CTX_REVEAL_IN_FINDER,
+            "Reveal in Finder",
+            Some("alt+cmd+r"),
+        ));
+        if has_dir_or_app {
+            menu = menu.item(popup_item(CTX_CALC_SIZES, "Calculate Sizes", None));
+        }
+        menu.separator()
             .item(
                 popup_item(
                     CTX_COPY_OPPOSITE,
@@ -334,6 +347,14 @@ impl AppState {
             )
             .item(popup_item(CTX_OPEN_FINDER_PANE, "Open in Finder", None).enabled(readable))
             .item(popup_item(CTX_COPY_PANE_PATH, "Copy Folder Path", None))
+            .item(
+                popup_item(
+                    CTX_CALC_FOLDER_SIZE,
+                    "Calculate Folder Size",
+                    Some("ctrl+cmd+s"),
+                )
+                .enabled(readable),
+            )
             .separator()
             .item(popup_item(CTX_PASTE_COPY, paste_title, Some("cmd+v")).enabled(can_paste))
             .item(popup_item(CTX_PASTE_MOVE, move_here_title, Some("alt+cmd+v")).enabled(can_paste))
@@ -473,6 +494,12 @@ impl AppState {
                 {
                     let _ = self.open_directory_in_terminal(entry.path, tx);
                 }
+            }
+            CTX_CALC_SIZE | CTX_CALC_SIZES => {
+                let _ = self.calculate_selected_dir_sizes(side, tx);
+            }
+            CTX_CALC_FOLDER_SIZE => {
+                let _ = self.calculate_pane_size(side, tx);
             }
             CTX_PASTE_COPY => {
                 self.paste_from_clipboard(TransferKind::Copy, tx);
@@ -669,7 +696,10 @@ impl AppState {
         cmd_ctrl_only: bool,
         tx: &mut Tx,
     ) -> bool {
-        if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 't') {
+        if cmd_ctrl_only
+            && (is_letter_key(&ev.key, tx.key_base(), 't')
+                || is_letter_key(&ev.key, tx.key_base(), 's'))
+        {
             return true;
         }
         if ev.mods.cmd {
@@ -706,7 +736,10 @@ impl AppState {
         let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
         let cmd_ctrl_only = ev.mods.cmd && ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
 
-        if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 't') {
+        if cmd_ctrl_only
+            && (is_letter_key(&ev.key, tx.key_base(), 't')
+                || is_letter_key(&ev.key, tx.key_base(), 's'))
+        {
             return true;
         }
         if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'b') {
@@ -841,6 +874,10 @@ impl AppState {
             self.open_active_pane_in_terminal(tx);
             return true;
         }
+        if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 's') {
+            let _ = self.calculate_active_pane_size(tx);
+            return true;
+        }
         if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'b') {
             self.toggle_bookmarks_popover(tx);
             return true;
@@ -928,6 +965,8 @@ impl AppState {
                 let had_type_ahead = self.type_ahead.take().is_some();
                 if self.preview.is_some() {
                     self.close_preview(tx);
+                    true
+                } else if self.cancel_pane_size_job(self.active) {
                     true
                 } else if self.active_pane_mut().clear_selection()
                     || self.clear_quick_filter(self.active, tx)

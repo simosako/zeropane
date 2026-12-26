@@ -6,12 +6,13 @@ use std::time::SystemTime;
 use rune::{ImageCache, ImageLimits, Player, PlayerState, Tx};
 use rune_kit_core::diff::DiffMode;
 
+use crate::fs::EntryKind;
 use crate::pane::PaneSide;
 use crate::preview::{
-    self, AnsiLogPreviewMeta, DiffPreviewMeta, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus,
-    MarkdownPreview, MarkdownViewMode, MediaKind, MediaPreview, MermaidPreview, MermaidViewMode,
-    PdfDocumentPreview, PdfPageOutcome, PdfPageStatus, PreviewContent, PreviewOutcome,
-    PreviewPayload, PreviewState,
+    self, AnsiLogPreviewMeta, DiffPreviewMeta, DirSizeDisplay, IMAGE_PREVIEW_MAX_PT, ImagePreview,
+    ImageStatus, MarkdownPreview, MarkdownViewMode, MediaKind, MediaPreview, MermaidPreview,
+    MermaidViewMode, PdfDocumentPreview, PdfPageOutcome, PdfPageStatus, PreviewContent,
+    PreviewOutcome, PreviewPayload, PreviewState,
 };
 
 use super::{AppState, IMAGE_DECODE_SCALE, MEDIA_PROGRESS_POLL_INTERVAL};
@@ -26,6 +27,7 @@ impl AppState {
     pub(super) fn teardown_preview_resources(&mut self) {
         self.preview_loader.cancel();
         self.pdf_page_loader.cancel();
+        let _ = self.cancel_preview_size_job();
         self.stop_active_media();
         self.clear_aux_preview_states();
     }
@@ -538,8 +540,19 @@ impl AppState {
         }
 
         let scroll_key = preview.scroll_key();
+        let entry_kind = preview.entry_kind;
+        let outcome_path = outcome.path.clone();
+        let cached_dir_size = if matches!(entry_kind, EntryKind::Directory | EntryKind::AppBundle) {
+            self.active_pane().calculated_dir_size(&outcome_path)
+        } else {
+            None
+        };
+        let mut start_dir_size_calc = false;
+        let mut resolved_file_size = outcome.file_size;
+
         self.stop_active_media();
         self.clear_aux_preview_states();
+        let _ = self.cancel_preview_size_job();
         let content =
             match outcome.payload {
                 PreviewPayload::Text(text) => PreviewContent::Text(text),
@@ -623,7 +636,21 @@ impl AppState {
                     PreviewContent::Media(Box::new(MediaPreview::from_player(*loaded, player)))
                 }
                 PreviewPayload::Archive(archive) => PreviewContent::Archive(archive),
-                PreviewPayload::Metadata(meta) => PreviewContent::Metadata(meta),
+                PreviewPayload::Metadata(mut meta) => {
+                    if matches!(entry_kind, EntryKind::Directory | EntryKind::AppBundle) {
+                        if let Some(cached) = cached_dir_size {
+                            meta.dir_size = DirSizeDisplay::Ready(cached);
+                            resolved_file_size = Some(cached.bytes);
+                        } else {
+                            meta.dir_size = DirSizeDisplay::Calculating {
+                                bytes_so_far: 0,
+                                files_so_far: 0,
+                            };
+                            start_dir_size_calc = true;
+                        }
+                    }
+                    PreviewContent::Metadata(meta)
+                }
                 PreviewPayload::Error(msg) => PreviewContent::Error(msg),
                 PreviewPayload::StartImage { fallback_meta } => {
                     let cache = self.ensure_image_cache();
@@ -652,13 +679,18 @@ impl AppState {
         let rev = self.next_preview_rev();
         if let Some(preview_mut) = self.preview.as_mut() {
             preview_mut.kind_label = outcome.kind_label;
-            if outcome.file_size.is_some() {
-                preview_mut.file_size = outcome.file_size;
+            if resolved_file_size.is_some() {
+                preview_mut.file_size = resolved_file_size;
             }
             preview_mut.content = content;
             preview_mut.revision = rev;
         }
         tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+        if start_dir_size_calc {
+            let active_side = self.active;
+            let active_load_gen = self.pane(active_side).load_gen;
+            self.start_preview_dir_size(active_side, active_load_gen, outcome_path, tx);
+        }
         true
     }
 

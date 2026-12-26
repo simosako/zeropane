@@ -26,6 +26,7 @@ use rune_highlights::Lang;
 use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{DiffMode, FileDiff};
 
+use crate::dir_size::DirSizeResult;
 use crate::fs::{self as zfs, DirEntry, EntryKind};
 use crate::pane::PaneSide;
 
@@ -161,11 +162,80 @@ pub struct ImagePreview {
     pub fallback_meta: MetadataPreview,
 }
 
+/// On-demand recursive directory size display state inside a Quick Look metadata card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DirSizeDisplay {
+    /// Regular files, binaries, and synthetic `..` parent rows (uses `MetadataPreview::size_label`).
+    #[default]
+    None,
+    /// Recursive size calculation is currently running off the UI thread.
+    Calculating {
+        bytes_so_far: u64,
+        files_so_far: u64,
+    },
+    /// Recursive size calculation completed.
+    Ready(DirSizeResult),
+}
+
+impl DirSizeDisplay {
+    /// Formats the `Size` value shown inside the Quick Look metadata card, if applicable.
+    #[must_use]
+    pub fn format_row_label(self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Calculating {
+                bytes_so_far: 0,
+                files_so_far: 0,
+            } => Some("Calculating…".to_owned()),
+            Self::Calculating {
+                bytes_so_far,
+                files_so_far,
+            } => {
+                let noun = if files_so_far == 1 { "file" } else { "files" };
+                Some(format!(
+                    "Calculating… ({}, {} {noun})",
+                    zfs::format_bytes(bytes_so_far),
+                    format_thousands(files_so_far),
+                ))
+            }
+            Self::Ready(res) => {
+                let noun = if res.file_count == 1 { "file" } else { "files" };
+                Some(format!(
+                    "{} ({} bytes • {} {noun})",
+                    zfs::format_calculated_size(res.bytes, res.is_partial()),
+                    format_thousands(res.bytes),
+                    format_thousands(res.file_count),
+                ))
+            }
+        }
+    }
+
+    /// Formats a concise partial-result notice when unreadable subdirectories were skipped.
+    #[must_use]
+    pub fn partial_note(self) -> Option<String> {
+        match self {
+            Self::Ready(res) if res.skipped_dirs > 0 => {
+                let noun = if res.skipped_dirs == 1 {
+                    "folder"
+                } else {
+                    "folders"
+                };
+                Some(format!(
+                    "{} unreadable {noun} skipped",
+                    format_thousands(res.skipped_dirs)
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Structured metadata view used for directories, `.app` bundles, binaries, and unsupported files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetadataPreview {
     pub kind_label: String,
     pub size_label: String,
+    pub dir_size: DirSizeDisplay,
     pub modified_label: String,
     pub permissions_label: String,
     pub item_count_label: Option<String>,
@@ -681,7 +751,11 @@ impl PreviewState {
                 out.push_str(" • ");
             }
         };
-        if let Some(bytes) = self.file_size {
+        if let PreviewContent::Metadata(meta) = &self.content
+            && let DirSizeDisplay::Ready(res) = meta.dir_size
+        {
+            out.push_str(&zfs::format_calculated_size(res.bytes, res.is_partial()));
+        } else if let Some(bytes) = self.file_size {
             out.push_str(&zfs::format_bytes(bytes));
         }
         if !self.kind_label.is_empty() {
@@ -942,6 +1016,7 @@ fn load_file_metadata(
         MetadataPreview {
             kind_label: kind_label.to_owned(),
             size_label,
+            dir_size: DirSizeDisplay::None,
             modified_label,
             permissions_label,
             item_count_label,

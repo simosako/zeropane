@@ -134,9 +134,11 @@ pub struct DirEntry {
     pub path: PathBuf,
     /// Entry classification.
     pub kind: EntryKind,
-    /// Byte size for regular files (`None` for directories, `.app` bundles, and `..`).
+    /// Byte size for regular files, or on-demand calculated logical size for directories / `.app` bundles.
     pub size_bytes: Option<u64>,
-    /// Pre-formatted size label (e.g., `2.6 KB`, `--`).
+    /// Whether `size_bytes` came from a partial directory scan that skipped unreadable subdirectories.
+    pub size_partial: bool,
+    /// Pre-formatted size label (e.g., `2.6 KB`, `~1.2 GB`, `--`).
     pub size_label: String,
     /// Raw modification timestamp used for accurate `Date Modified` sorting.
     pub modified_at: Option<SystemTime>,
@@ -155,6 +157,7 @@ impl DirEntry {
             path: parent_path,
             kind: EntryKind::Parent,
             size_bytes: None,
+            size_partial: false,
             size_label: String::new(),
             modified_at: None,
             modified_label: String::new(),
@@ -181,11 +184,29 @@ impl DirEntry {
             path,
             kind,
             size_bytes: effective_size,
+            size_partial: false,
             size_label,
             modified_at: None,
             modified_label,
             dev_id: None,
         }
+    }
+
+    /// Applies an on-demand calculated logical size to a directory or `.app` bundle entry.
+    pub fn apply_calculated_size(&mut self, bytes: u64, partial: bool) {
+        if matches!(self.kind, EntryKind::Directory | EntryKind::AppBundle) {
+            self.size_bytes = Some(bytes);
+            self.size_partial = partial;
+            self.size_label = format_calculated_size(bytes, partial);
+        }
+    }
+
+    /// Builder helper attaching a calculated directory or `.app` bundle size (useful for tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_calculated_size(mut self, bytes: u64, partial: bool) -> Self {
+        self.apply_calculated_size(bytes, partial);
+        self
     }
 
     /// Attaches a raw modification timestamp for `Date Modified` sorting.
@@ -230,14 +251,31 @@ fn compare_entries_with_spec(a: &DirEntry, b: &DirEntry, spec: SortSpec) -> Orde
         return group_ord;
     }
 
-    let primary = match spec.column {
-        SortColumn::Name => compare_names_case_insensitive(&a.name, &b.name),
-        SortColumn::Size => a.size_bytes.cmp(&b.size_bytes),
-        SortColumn::Modified => a.modified_at.cmp(&b.modified_at),
-    };
-    let directed = match spec.direction {
-        SortDirection::Ascending => primary,
-        SortDirection::Descending => primary.reverse(),
+    let directed = match spec.column {
+        SortColumn::Name => {
+            let ord = compare_names_case_insensitive(&a.name, &b.name);
+            match spec.direction {
+                SortDirection::Ascending => ord,
+                SortDirection::Descending => ord.reverse(),
+            }
+        }
+        SortColumn::Size => match (a.size_bytes, b.size_bytes) {
+            (Some(sa), Some(sb)) => match spec.direction {
+                SortDirection::Ascending => sa.cmp(&sb),
+                SortDirection::Descending => sb.cmp(&sa),
+            },
+            // Always place entries with known sizes ahead of uncalculated (`--`) entries.
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        },
+        SortColumn::Modified => {
+            let ord = a.modified_at.cmp(&b.modified_at);
+            match spec.direction {
+                SortDirection::Ascending => ord,
+                SortDirection::Descending => ord.reverse(),
+            }
+        }
     };
     if directed != Ordering::Equal {
         return directed;
@@ -511,6 +549,17 @@ pub fn format_size(kind: EntryKind, size_bytes: Option<u64>) -> String {
             Some(bytes) => format_bytes(bytes),
             None => "--".to_owned(),
         },
+    }
+}
+
+/// Formats an on-demand calculated directory or `.app` bundle size, prefixing `~` when unreadable
+/// subdirectories were skipped.
+#[must_use]
+pub fn format_calculated_size(bytes: u64, partial: bool) -> String {
+    if partial {
+        format!("~{}", format_bytes(bytes))
+    } else {
+        format_bytes(bytes)
     }
 }
 
@@ -939,7 +988,7 @@ mod tests {
             vec!["..", "Alpha", "zeta", "big.bin", "small.txt", "Notes.app"]
         );
 
-        // Size ascending: None first among files/apps, then smallest to largest.
+        // Size ascending: smallest known size first, uncalculated (`None`) last within each group.
         sort_entries(
             &mut entries,
             SortSpec::new(SortColumn::Size, SortDirection::Ascending),
@@ -947,7 +996,7 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["..", "Alpha", "zeta", "Notes.app", "small.txt", "big.bin"]
+            vec!["..", "Alpha", "zeta", "small.txt", "big.bin", "Notes.app"]
         );
 
         // Modified descending: newest directories first, newest files/apps first.
@@ -1046,5 +1095,114 @@ mod tests {
         );
         assert_eq!(synthetic.dev_id, None);
         assert_eq!(synthetic.with_dev_id(Some(42)).dev_id, Some(42));
+    }
+
+    #[test]
+    fn calculated_dir_sizes_format_and_sort_ahead_of_uncalculated_entries() {
+        assert_eq!(format_calculated_size(4_800_000_000, false), "4.8 GB");
+        assert_eq!(format_calculated_size(1_200_000_000, true), "~1.2 GB");
+
+        let mut entries = vec![
+            DirEntry::parent_row(PathBuf::from("/")),
+            DirEntry::from_parts(
+                "unknown_a".to_owned(),
+                PathBuf::from("/w/unknown_a"),
+                EntryKind::Directory,
+                None,
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "small_dir".to_owned(),
+                PathBuf::from("/w/small_dir"),
+                EntryKind::Directory,
+                None,
+                "1m ago".to_owned(),
+            )
+            .with_calculated_size(2_000, false),
+            DirEntry::from_parts(
+                "big_dir".to_owned(),
+                PathBuf::from("/w/big_dir"),
+                EntryKind::Directory,
+                None,
+                "1m ago".to_owned(),
+            )
+            .with_calculated_size(50_000, true),
+            DirEntry::from_parts(
+                "unknown_b".to_owned(),
+                PathBuf::from("/w/unknown_b"),
+                EntryKind::Directory,
+                None,
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "Calc.app".to_owned(),
+                PathBuf::from("/w/Calc.app"),
+                EntryKind::AppBundle,
+                None,
+                "1m ago".to_owned(),
+            )
+            .with_calculated_size(8_000, false),
+            DirEntry::from_parts(
+                "Uncalc.app".to_owned(),
+                PathBuf::from("/w/Uncalc.app"),
+                EntryKind::AppBundle,
+                None,
+                "1m ago".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "file.bin".to_owned(),
+                PathBuf::from("/w/file.bin"),
+                EntryKind::File,
+                Some(3_000),
+                "1m ago".to_owned(),
+            ),
+        ];
+
+        assert_eq!(entries[3].size_label, "~50.0 KB");
+        assert!(entries[3].size_partial);
+        assert_eq!(entries[5].size_label, "8.0 KB");
+        assert!(!entries[5].size_partial);
+
+        // Size descending: calculated dirs largest first, then uncalculated dirs by name;
+        // files + calculated apps largest first, then uncalculated apps last.
+        sort_entries(
+            &mut entries,
+            SortSpec::new(SortColumn::Size, SortDirection::Descending),
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "..",
+                "big_dir",
+                "small_dir",
+                "unknown_a",
+                "unknown_b",
+                "Calc.app",
+                "file.bin",
+                "Uncalc.app",
+            ]
+        );
+
+        // Size ascending: calculated dirs smallest first, uncalculated dirs STILL last;
+        // files + calculated apps smallest first, uncalculated apps STILL last.
+        sort_entries(
+            &mut entries,
+            SortSpec::new(SortColumn::Size, SortDirection::Ascending),
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "..",
+                "small_dir",
+                "big_dir",
+                "unknown_a",
+                "unknown_b",
+                "file.bin",
+                "Calc.app",
+                "Uncalc.app",
+            ]
+        );
     }
 }

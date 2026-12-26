@@ -1,13 +1,12 @@
 //! Per-pane directory state, cursor navigation, and viewport scroll math.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-#[cfg(test)]
-use crate::fs::SortColumn;
-use crate::fs::{self, DirEntry, EntryKind, SortSpec};
+use crate::dir_size::{DirSizeResult, PaneDirSizeResult};
+use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
 
 /// Fixed row height in logical points for virtualized pane listings.
 pub const ROW_HEIGHT: f32 = 28.0;
@@ -70,6 +69,19 @@ impl PaneSide {
     }
 }
 
+/// Aggregated summary of the active selection within a pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectionSummary {
+    /// Total number of selected non-parent entries.
+    pub count: usize,
+    /// Combined byte size of selected entries with known sizes (regular files + calculated dirs/apps).
+    pub known_bytes: u64,
+    /// Number of selected entries contributing to `known_bytes`.
+    pub known_count: usize,
+    /// Whether any included calculated directory/bundle size was partial.
+    pub any_partial: bool,
+}
+
 /// Loading lifecycle of a pane's directory read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneLoadState {
@@ -119,6 +131,11 @@ pub struct PaneState {
     pub pending_fallback_index: Option<usize>,
     /// Bumped whenever entry rows or selection styling change so virtual rows stay fresh.
     pub revision: u64,
+    /// On-demand calculated total size for `cwd` (in-memory only; cleared on navigate/refresh).
+    pub dir_total_size: Option<DirSizeResult>,
+    /// In-memory map of on-demand calculated sizes for immediate child directories/`.app` bundles
+    /// in `cwd` (cleared on navigate/refresh; enables instant Quick Look reuse).
+    calculated_dir_sizes: HashMap<PathBuf, DirSizeResult>,
 }
 
 impl PaneState {
@@ -147,6 +164,8 @@ impl PaneState {
             pending_select_name: None,
             pending_fallback_index: None,
             revision: 1,
+            dir_total_size: None,
+            calculated_dir_sizes: HashMap::new(),
         }
     }
 
@@ -267,6 +286,8 @@ impl PaneState {
         self.pending_fallback_index = None;
         self.selected_paths.clear();
         self.selection_anchor = None;
+        self.dir_total_size = None;
+        self.calculated_dir_sizes.clear();
         self.load_state = PaneLoadState::Loading;
         self.bump_revision();
         self.load_gen
@@ -280,6 +301,8 @@ impl PaneState {
         self.load_gen = self.load_gen.wrapping_add(1).max(1);
         self.pending_select_name = select_name;
         self.pending_fallback_index = Some(fallback_index);
+        self.dir_total_size = None;
+        self.calculated_dir_sizes.clear();
         self.load_gen
     }
 
@@ -297,6 +320,8 @@ impl PaneState {
         if generation != self.load_gen {
             return false;
         }
+        self.dir_total_size = None;
+        self.calculated_dir_sizes.clear();
         let fallback_index = self.pending_fallback_index.take();
         match result {
             Ok(listing) => {
@@ -831,38 +856,124 @@ impl PaneState {
             .collect()
     }
 
-    /// Summarizes the active selection without allocating:
-    /// `(selected_count, total_regular_file_bytes, selected_regular_file_count)`.
+    /// Returns a cached on-demand calculated size for `path` in this pane's current directory, if any.
     #[must_use]
-    pub fn selected_summary(&self) -> (usize, u64, usize) {
-        if !self.selected_paths.is_empty() {
-            let mut count = 0usize;
-            let mut total_bytes = 0u64;
-            let mut file_count = 0usize;
-            for entry in &self.entries {
-                if self.is_selected_non_parent(entry) {
-                    count += 1;
-                    if entry.kind == EntryKind::File
-                        && let Some(bytes) = entry.size_bytes
+    pub fn calculated_dir_size(&self, path: &Path) -> Option<DirSizeResult> {
+        self.calculated_dir_sizes.get(path).copied()
+    }
+
+    /// Applies an on-demand calculated size to a matching directory or `.app` bundle entry in this
+    /// pane (updating both visible and stashed entries), re-sorting in place when sorted by `Size`.
+    pub fn apply_calculated_entry_size(&mut self, path: &Path, result: DirSizeResult) -> bool {
+        self.apply_calculated_entries_sizes(&[(path.to_path_buf(), result)])
+    }
+
+    /// Applies a batch of on-demand calculated sizes to matching entries in this pane (both visible
+    /// and stashed), re-sorting once in place when sorted by `Size`.
+    pub fn apply_calculated_entries_sizes(&mut self, updates: &[(PathBuf, DirSizeResult)]) -> bool {
+        if updates.is_empty() {
+            return false;
+        }
+        let mut visible_changed = false;
+        let mut any_changed = false;
+
+        for (path, result) in updates {
+            let mut matched = false;
+            for entry in &mut self.entries {
+                if entry.path == *path
+                    && matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
+                {
+                    entry.apply_calculated_size(result.bytes, result.is_partial());
+                    visible_changed = true;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                for entry in &mut self.stashed_entries {
+                    if entry.path == *path
+                        && matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
                     {
-                        total_bytes = total_bytes.saturating_add(bytes);
-                        file_count += 1;
+                        entry.apply_calculated_size(result.bytes, result.is_partial());
+                        matched = true;
+                        break;
                     }
                 }
             }
-            return (count, total_bytes, file_count);
+            if matched {
+                self.calculated_dir_sizes.insert(path.clone(), *result);
+                any_changed = true;
+            }
+        }
+
+        if visible_changed {
+            if self.sort.column == SortColumn::Size {
+                let selected_name = self.selected_entry().map(|entry| entry.name.clone());
+                let anchor_path = self
+                    .selection_anchor
+                    .and_then(|idx| self.entries.get(idx))
+                    .map(|entry| entry.path.clone());
+                let prev_index = self.selected;
+                fs::sort_entries(&mut self.entries, self.sort);
+                self.restore_selection_after_transform(selected_name.as_deref(), prev_index);
+                self.restore_anchor_by_path(anchor_path.as_deref());
+                self.prune_selection_to_visible();
+                self.clamp_scroll_to_bounds();
+            }
+            self.bump_revision();
+        }
+
+        any_changed
+    }
+
+    /// Applies a completed single-pass pane directory size calculation, storing `total` for the
+    /// status bar and populating all matching immediate child directory / `.app` bundle `Size` cells.
+    pub fn apply_pane_dir_size(&mut self, result: PaneDirSizeResult) -> bool {
+        self.dir_total_size = Some(result.total);
+        let entries_updated = self.apply_calculated_entries_sizes(&result.child_sizes);
+        if !entries_updated {
+            self.bump_revision();
+        }
+        true
+    }
+
+    /// Summarizes the active selection without allocating, including regular files and any
+    /// directories or `.app` bundles whose sizes have been calculated on demand.
+    #[must_use]
+    pub fn selected_summary(&self) -> SelectionSummary {
+        if !self.selected_paths.is_empty() {
+            let mut summary = SelectionSummary::default();
+            for entry in &self.entries {
+                if self.is_selected_non_parent(entry) {
+                    summary.count += 1;
+                    if let Some(bytes) = entry.size_bytes {
+                        summary.known_bytes = summary.known_bytes.saturating_add(bytes);
+                        summary.known_count += 1;
+                        summary.any_partial |= entry.size_partial;
+                    }
+                }
+            }
+            return summary;
         }
         match self.selected_entry() {
             Some(entry) if entry.kind != EntryKind::Parent => {
-                if entry.kind == EntryKind::File
-                    && let Some(bytes) = entry.size_bytes
-                {
-                    (1, bytes, 1)
+                if let Some(bytes) = entry.size_bytes {
+                    SelectionSummary {
+                        count: 1,
+                        known_bytes: bytes,
+                        known_count: 1,
+                        any_partial: entry.size_partial,
+                    }
                 } else {
-                    (1, 0, 0)
+                    SelectionSummary {
+                        count: 1,
+                        known_bytes: 0,
+                        known_count: 0,
+                        any_partial: false,
+                    }
                 }
             }
-            _ => (0, 0, 0),
+            _ => SelectionSummary::default(),
         }
     }
 
@@ -1363,7 +1474,15 @@ mod tests {
             target_names(&pane),
             vec!["alpha.txt", "beta.txt", "gamma.txt"]
         );
-        assert_eq!(pane.selected_summary(), (3, 384, 3));
+        assert_eq!(
+            pane.selected_summary(),
+            SelectionSummary {
+                count: 3,
+                known_bytes: 384,
+                known_count: 3,
+                any_partial: false,
+            }
+        );
 
         // Contract upward back to beta.
         assert!(pane.extend_selection_up());
@@ -1431,7 +1550,15 @@ mod tests {
         // Cmd+A selects all 4 real entries, skips `..`, and reports directory + file summary.
         assert!(pane.select_all());
         assert!(!pane.is_row_selected(0));
-        assert_eq!(pane.selected_summary(), (4, 5_264, 3));
+        assert_eq!(
+            pane.selected_summary(),
+            SelectionSummary {
+                count: 4,
+                known_bytes: 5_264,
+                known_count: 3,
+                any_partial: false,
+            }
+        );
 
         // Re-sorting by Size preserves all 4 selected paths in the new display order.
         assert!(pane.toggle_sort_column(SortColumn::Size));
@@ -1443,7 +1570,15 @@ mod tests {
         // Hiding dotfiles prunes `.env` cleanly from selection.
         assert!(pane.set_show_hidden(false));
         assert_eq!(target_names(&pane), vec!["docs", "zeta.bin", "alpha.txt"]);
-        assert_eq!(pane.selected_summary(), (3, 5_200, 2));
+        assert_eq!(
+            pane.selected_summary(),
+            SelectionSummary {
+                count: 3,
+                known_bytes: 5_200,
+                known_count: 2,
+                any_partial: false,
+            }
+        );
 
         // In-place refresh prunes externally deleted `zeta.bin` while keeping surviving selections.
         let gen_id = pane.begin_refresh(None, 1);
@@ -1458,6 +1593,104 @@ mod tests {
         // Full directory navigation clears multi-selection.
         let _ = pane.begin_navigation(PathBuf::from("/other"), None);
         assert!(!pane.has_multi_selection());
+    }
+
+    #[test]
+    fn calculated_sizes_update_visible_and_stashed_entries_resort_and_clear_on_reload() {
+        let entries = vec![
+            DirEntry::parent_row(PathBuf::from("/")),
+            dir_entry(".hidden_dir"),
+            dir_entry("alpha"),
+            dir_entry("beta"),
+            file_entry("readme.txt", 100),
+        ];
+        let mut pane = PaneState::with_entries(PathBuf::from("/work"), entries, 2);
+
+        // Hide dotfiles and sort by Size descending before applying calculated sizes.
+        assert!(pane.set_show_hidden(false));
+        assert!(pane.toggle_sort_column(SortColumn::Size));
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("alpha")
+        );
+
+        let pane_result = PaneDirSizeResult {
+            total: DirSizeResult {
+                bytes: 9_100,
+                file_count: 10,
+                skipped_dirs: 1,
+            },
+            child_sizes: vec![
+                (
+                    PathBuf::from("/work/.hidden_dir"),
+                    DirSizeResult {
+                        bytes: 5_000,
+                        file_count: 4,
+                        skipped_dirs: 0,
+                    },
+                ),
+                (
+                    PathBuf::from("/work/alpha"),
+                    DirSizeResult {
+                        bytes: 1_000,
+                        file_count: 2,
+                        skipped_dirs: 0,
+                    },
+                ),
+                (
+                    PathBuf::from("/work/beta"),
+                    DirSizeResult {
+                        bytes: 3_000,
+                        file_count: 3,
+                        skipped_dirs: 1,
+                    },
+                ),
+            ],
+        };
+
+        assert!(pane.apply_pane_dir_size(pane_result));
+        assert_eq!(pane.dir_total_size.map(|r| r.bytes), Some(9_100));
+        // Sorted by Size descending: beta (3 KB) moves ahead of alpha (1 KB), selection stays on alpha!
+        let visible_names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(visible_names, vec!["..", "beta", "alpha", "readme.txt"]);
+        assert_eq!(
+            pane.selected_entry().map(|e| e.name.as_str()),
+            Some("alpha")
+        );
+        assert_eq!(pane.entries[1].size_label, "~3.0 KB");
+        assert_eq!(pane.entries[2].size_label, "1.0 KB");
+
+        // Multi-selection summary includes calculated dirs and propagates partial flag.
+        assert!(pane.select_all());
+        assert_eq!(
+            pane.selected_summary(),
+            SelectionSummary {
+                count: 3,
+                known_bytes: 4_100,
+                known_count: 3,
+                any_partial: true,
+            }
+        );
+
+        // Revealing hidden files keeps `.hidden_dir`'s calculated size intact and sorts it first!
+        assert!(pane.set_show_hidden(true));
+        let revealed_names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            revealed_names,
+            vec!["..", ".hidden_dir", "beta", "alpha", "readme.txt"]
+        );
+        assert_eq!(
+            pane.calculated_dir_size(Path::new("/work/.hidden_dir"))
+                .map(|r| r.bytes),
+            Some(5_000)
+        );
+
+        // Refresh or navigation clears dir_total_size and cached entry sizes.
+        let gen_id = pane.begin_refresh(None, 1);
+        assert!(pane.dir_total_size.is_none());
+        assert!(pane.calculated_dir_size(Path::new("/work/alpha")).is_none());
+        let _ = pane.apply_load_result(gen_id, Ok(vec![dir_entry("alpha")]), true);
+        assert_eq!(pane.entries[0].size_label, "--");
     }
 
     #[test]
