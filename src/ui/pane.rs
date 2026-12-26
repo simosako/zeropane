@@ -24,7 +24,7 @@ use crate::theme::{self, Palette};
 use super::overlays::drag_preview_pill;
 use super::{StackKey, entry_icon};
 
-fn pane_path_jump(p: Palette, state: &AppState, jump: &PathJumpMeta) -> El {
+fn pane_path_jump(p: &'static Palette, state: &AppState, jump: &PathJumpMeta) -> El {
     let border_color = if jump.error.is_some() {
         p.error_border
     } else {
@@ -73,7 +73,7 @@ fn pane_path_jump(p: Palette, state: &AppState, jump: &PathJumpMeta) -> El {
         )
 }
 
-pub(super) fn pane_header(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
+pub(super) fn pane_header(p: &'static Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
     let is_active = state.active == side;
     let pane = state.pane(side);
     let can_back = pane.can_go_back();
@@ -220,12 +220,9 @@ pub(super) fn pane_header(p: Palette, state: &AppState, side: PaneSide, hair: f3
         .child(path_area)
 }
 
-/// Renders the pane's interior body.
-///
-/// Separated from `pane_shell` so Change 2 (`quick-look-preview`) can swap the opposite pane
-/// body into a Quick Look preview without disturbing pane chrome or retained directory state.
+/// Renders the pane's interior directory listing, column headers, and inline filter/new-folder bars.
 pub(super) fn pane_body(
-    p: Palette,
+    p: &'static Palette,
     state: &AppState,
     side: PaneSide,
     is_active: bool,
@@ -254,7 +251,7 @@ pub(super) fn pane_body(
 }
 
 fn quick_filter_bar(
-    p: Palette,
+    p: &'static Palette,
     state: &AppState,
     side: PaneSide,
     is_active: bool,
@@ -360,7 +357,7 @@ fn quick_filter_bar(
         .child(input_box)
 }
 
-fn column_headers(p: Palette, side: PaneSide, sort: SortSpec, hair: f32) -> El {
+fn column_headers(p: &'static Palette, side: PaneSide, sort: SortSpec, hair: f32) -> El {
     let (columns_key, indicator_key, name_key, size_key, date_key) = match side {
         PaneSide::Left => (
             "pane-left-columns",
@@ -457,7 +454,7 @@ fn column_headers(p: Palette, side: PaneSide, sort: SortSpec, hair: f32) -> El {
         ))
 }
 
-fn new_folder_bar(p: Palette, state: &AppState, meta: &NewFolderMeta, hair: f32) -> El {
+fn new_folder_bar(p: &'static Palette, state: &AppState, meta: &NewFolderMeta, hair: f32) -> El {
     let border_color = if meta.error.is_some() {
         p.error_border
     } else {
@@ -533,7 +530,7 @@ fn new_folder_bar(p: Palette, state: &AppState, meta: &NewFolderMeta, hair: f32)
         .child(input_box)
 }
 
-fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -> El {
+fn pane_content(p: &'static Palette, state: &AppState, side: PaneSide, is_active: bool) -> El {
     let pane = state.pane(side);
     let content = match &pane.load_state {
         PaneLoadState::Error(message) => return error_state(p, side, message),
@@ -641,14 +638,19 @@ fn pane_content(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -
     drop_container
 }
 
-fn virtual_entry_list(p: Palette, state: &AppState, side: PaneSide, is_active: bool) -> El {
+fn virtual_entry_list(
+    p: &'static Palette,
+    state: &AppState,
+    side: PaneSide,
+    is_active: bool,
+) -> El {
     let pane = state.pane(side);
     let count = pane.entries.len();
     let rename_ver = state
         .rename
         .as_ref()
         .filter(|r| r.side == side)
-        .map(|r| (r.index, r.error.is_some(), &state.rename_edit));
+        .map(|r| (&r.src_path, r.error.is_some(), &state.rename_edit));
     let version = (pane.revision, is_active, pane.selected, rename_ver);
     let scroll_tracker = Arc::clone(&pane.scroll_y);
 
@@ -704,7 +706,7 @@ fn virtual_entry_list(p: Palette, state: &AppState, side: PaneSide, is_active: b
                         let renaming = s
                             .rename
                             .as_ref()
-                            .filter(|r| r.side == side && r.index == index);
+                            .filter(|r| r.side == side && r.src_path == entry.path);
                         entry_row(
                             p,
                             s,
@@ -755,7 +757,7 @@ fn row_drop_info(
     reason = "virtual row renderer takes explicit precomputed row state flags"
 )]
 fn entry_row(
-    p: Palette,
+    p: &'static Palette,
     state: &AppState,
     side: PaneSide,
     index: usize,
@@ -1041,7 +1043,7 @@ fn entry_row(
     )
 }
 
-fn error_state(p: Palette, side: PaneSide, message: &str) -> El {
+fn error_state(p: &'static Palette, side: PaneSide, message: &str) -> El {
     let err_key = match side {
         PaneSide::Left => "pane-left-error",
         PaneSide::Right => "pane-right-error",
@@ -1116,7 +1118,12 @@ fn error_state(p: Palette, side: PaneSide, message: &str) -> El {
         )
 }
 
-fn empty_or_loading_state(p: Palette, side: PaneSide, label: &str, key: &'static str) -> El {
+fn empty_or_loading_state(
+    p: &'static Palette,
+    side: PaneSide,
+    label: &str,
+    key: &'static str,
+) -> El {
     col()
         .key(key)
         .role("status")

@@ -51,6 +51,7 @@ pub struct Palette {
     pub btn_danger_text: Color,
     pub drag_copy_badge_bg: Color,
     pub drag_copy_badge_text: Color,
+    pub video_stage_bg: Color,
 }
 
 /// Syntax-highlighting token colors tuned for dark Quick Look code previews (`design/mock.jpg`).
@@ -117,6 +118,7 @@ static DARK_PALETTE: LazyLock<Palette> = LazyLock::new(|| Palette {
     btn_danger_text: Color::srgb(0xFAD2D6),
     drag_copy_badge_bg: Color::srgb(0x1E8E4E),
     drag_copy_badge_text: Color::srgb(0xFFFFFF),
+    video_stage_bg: Color::srgb(0x101319),
 });
 
 static DARK_SYNTAX_PALETTE: LazyLock<SyntaxPalette> = LazyLock::new(|| SyntaxPalette {
@@ -138,8 +140,8 @@ static DARK_SYNTAX_PALETTE: LazyLock<SyntaxPalette> = LazyLock::new(|| SyntaxPal
 
 /// Returns the default dark palette aligned with `design/mock.jpg`.
 #[must_use]
-pub fn dark_palette() -> Palette {
-    *DARK_PALETTE
+pub fn dark_palette() -> &'static Palette {
+    &DARK_PALETTE
 }
 
 /// Returns the dark syntax-highlighting palette aligned with `design/mock.jpg`.

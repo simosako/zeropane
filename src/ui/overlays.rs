@@ -11,7 +11,7 @@ use crate::theme::{self, Palette};
 
 use super::entry_icon;
 
-fn popover_empty_row(p: Palette, key: &'static str, message: &'static str) -> El {
+fn popover_empty_row(p: &'static Palette, key: &'static str, message: &'static str) -> El {
     row()
         .key(key)
         .w_full()
@@ -25,7 +25,7 @@ fn popover_empty_row(p: Palette, key: &'static str, message: &'static str) -> El
     reason = "private popover footer builder taking explicit palette/key/a11y/action fields"
 )]
 fn popover_footer_button(
-    p: Palette,
+    p: &'static Palette,
     footer_key: &'static str,
     btn_key: &'static str,
     label: &'static str,
@@ -76,7 +76,7 @@ pub(super) fn bookmarks_backdrop() -> El {
 }
 
 pub(super) fn bookmarks_popover_card(
-    p: Palette,
+    p: &'static Palette,
     state: &AppState,
     popover: &BookmarksPopoverState,
     hair: f32,
@@ -421,7 +421,7 @@ pub(super) fn terminal_picker_backdrop() -> El {
 }
 
 pub(super) fn terminal_picker_card(
-    p: Palette,
+    p: &'static Palette,
     state: &AppState,
     picker: &TerminalPickerState,
     hair: f32,
@@ -639,7 +639,7 @@ pub(super) fn terminal_picker_card(
         .child(footer)
 }
 
-fn popover_section_label(p: Palette, label: &'static str) -> El {
+fn popover_section_label(p: &'static Palette, label: &'static str) -> El {
     row().w_full().px(14.0).pt(4.0).pb(2.0).child(
         text(label)
             .font(theme::FONT_HEADER)
@@ -648,7 +648,7 @@ fn popover_section_label(p: Palette, label: &'static str) -> El {
     )
 }
 
-fn popover_digit_badge(p: Palette, digit: &str, is_selected: bool) -> El {
+fn popover_digit_badge(p: &'static Palette, digit: &str, is_selected: bool) -> El {
     el().w(18.0)
         .h(18.0)
         .center()
@@ -678,7 +678,7 @@ fn popover_digit_badge(p: Palette, digit: &str, is_selected: bool) -> El {
         )
 }
 
-pub(super) fn drag_preview_pill(p: Palette, state: &AppState) -> El {
+pub(super) fn drag_preview_pill(p: &'static Palette, state: &AppState) -> El {
     let Some(drag) = &state.active_drag else {
         return el();
     };
@@ -749,7 +749,7 @@ pub(super) fn drag_preview_pill(p: Palette, state: &AppState) -> El {
 }
 
 pub(super) fn conflict_banner(
-    p: Palette,
+    p: &'static Palette,
     state: &AppState,
     conflict: &ConflictPrompt,
     hair: f32,

@@ -80,7 +80,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     root
 }
 
-fn titlebar(p: Palette, state: &AppState, insets: rune::ChromeInsets, hair: f32) -> El {
+fn titlebar(p: &'static Palette, state: &AppState, insets: rune::ChromeInsets, hair: f32) -> El {
     let leading = if insets.leading > 0.0 {
         insets.leading + 16.0
     } else {
@@ -194,7 +194,7 @@ fn titlebar(p: Palette, state: &AppState, insets: rune::ChromeInsets, hair: f32)
         .child(controls)
 }
 
-pub(super) fn entry_icon(p: Palette, kind: EntryKind, on_accent: bool) -> El {
+pub(super) fn entry_icon(p: &'static Palette, kind: EntryKind, on_accent: bool) -> El {
     match kind {
         EntryKind::Parent | EntryKind::Directory => theme::folder_icon(if on_accent {
             p.text_on_accent
@@ -215,7 +215,7 @@ pub(super) fn entry_icon(p: Palette, kind: EntryKind, on_accent: bool) -> El {
 }
 
 pub(super) fn toggle_pill_button(
-    p: Palette,
+    p: &'static Palette,
     key: &'static str,
     caption: &'static str,
     label: &'static str,
@@ -261,7 +261,7 @@ pub(super) fn toggle_pill_button(
     reason = "private widget builder taking explicit palette/key/a11y/action fields"
 )]
 pub(super) fn badge_action_button(
-    p: Palette,
+    p: &'static Palette,
     key: &'static str,
     caption: &'static str,
     label: &'static str,
@@ -296,7 +296,7 @@ pub(super) fn badge_action_button(
     btn
 }
 
-fn dual_panes(p: Palette, state: &AppState, hair: f32) -> El {
+fn dual_panes(p: &'static Palette, state: &AppState, hair: f32) -> El {
     row()
         .key("dual-panes")
         .w_full()
@@ -313,7 +313,7 @@ fn dual_panes(p: Palette, state: &AppState, hair: f32) -> El {
         .child(pane_shell(p, state, PaneSide::Right, hair))
 }
 
-fn pane_shell(p: Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
+fn pane_shell(p: &'static Palette, state: &AppState, side: PaneSide, hair: f32) -> El {
     if let Some(preview) = state.preview_for(side) {
         return preview_pane_shell(p, state, preview, side, hair);
     }
@@ -355,7 +355,7 @@ fn status_shortcut_hints(state: &AppState) -> &'static str {
     }
 }
 
-fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
+fn status_bar(p: &'static Palette, state: &AppState, hair: f32) -> El {
     let summary = format_status_summary(state);
     let has_error = state.rename.as_ref().is_some_and(|r| r.error.is_some())
         || state.path_jump.as_ref().is_some_and(|j| j.error.is_some());
@@ -407,7 +407,12 @@ fn status_bar(p: Palette, state: &AppState, hair: f32) -> El {
         .child(trailing)
 }
 
-fn op_progress_controls(p: Palette, op: &ActiveOp, live: &LiveOpProgress, hair: f32) -> El {
+fn op_progress_controls(
+    p: &'static Palette,
+    op: &ActiveOp,
+    live: &LiveOpProgress,
+    hair: f32,
+) -> El {
     let track = if let Some(frac) = live.fraction() {
         let fill_w =
             (OP_PROGRESS_TRACK_WIDTH * frac.clamp(0.0, 1.0)).clamp(0.0, OP_PROGRESS_TRACK_WIDTH);
@@ -485,7 +490,7 @@ fn op_progress_controls(p: Palette, op: &ActiveOp, live: &LiveOpProgress, hair: 
         .child(cancel_btn)
 }
 
-fn dir_size_cancel_control(p: Palette, hair: f32) -> El {
+fn dir_size_cancel_control(p: &'static Palette, hair: f32) -> El {
     el().key("dir-size-cancel-btn")
         .role("button")
         .label("Cancel directory size calculation (Escape)")
@@ -610,16 +615,16 @@ fn format_status_summary(state: &AppState) -> String {
     }
 }
 
-/// Tiny stack-allocated UTF-8 buffer for zero-allocation virtual row keys (`<= 22` bytes).
+/// Tiny stack-allocated UTF-8 buffer for zero-allocation virtual row keys (`<= 32` bytes).
 pub(super) struct StackKey {
-    buf: [u8; 22],
+    buf: [u8; 32],
     len: usize,
 }
 
 impl StackKey {
     const fn new() -> Self {
         Self {
-            buf: [0; 22],
+            buf: [0; 32],
             len: 0,
         }
     }
@@ -631,11 +636,17 @@ impl StackKey {
 
 impl std::fmt::Write for StackKey {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let bytes = s.as_bytes();
         let avail = self.buf.len().saturating_sub(self.len);
-        let n = bytes.len().min(avail);
-        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
-        self.len += n;
-        Ok(())
+        let bytes = s.as_bytes();
+        if bytes.len() <= avail {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            Ok(())
+        } else {
+            let cut = s.floor_char_boundary(avail);
+            self.buf[self.len..self.len + cut].copy_from_slice(&bytes[..cut]);
+            self.len += cut;
+            Err(std::fmt::Error)
+        }
     }
 }

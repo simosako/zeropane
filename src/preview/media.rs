@@ -18,7 +18,7 @@ use super::{
 /// Synthesizes a valid minimal 16-bit mono PCM WAV buffer in memory (used by headless scenes and tests).
 #[must_use]
 pub fn synth_pcm_wav_bytes(sample_rate: u32, frame_count: usize) -> Vec<u8> {
-    let data_len = (frame_count.saturating_mul(2)) as u32;
+    let data_len = u32::try_from(frame_count.saturating_mul(2)).unwrap_or(u32::MAX);
     let riff_size = 36u32.saturating_add(data_len);
     let byte_rate = sample_rate.saturating_mul(2);
     let mut out = Vec::with_capacity(44 + data_len as usize);

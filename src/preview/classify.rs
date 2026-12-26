@@ -40,18 +40,26 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {
         return kind;
     }
 
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-
-    let Some(ext) = ext else {
+    let Some(raw_ext) = path.extension().and_then(|e| e.to_str()) else {
         return PreviewKind::PlainText {
             kind_label: "Plain text",
         };
     };
 
-    if let Some(kind_label) = classify_image_extension(&ext) {
+    // Lowercase ASCII extensions onto the stack (zero heap allocations for all known extensions).
+    let mut ext_buf = [0u8; 16];
+    let ext: &str = if raw_ext.len() <= ext_buf.len() && raw_ext.is_ascii() {
+        for (dst, &byte) in ext_buf.iter_mut().zip(raw_ext.as_bytes()) {
+            *dst = byte.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&ext_buf[..raw_ext.len()]).unwrap_or_default()
+    } else {
+        return PreviewKind::PlainText {
+            kind_label: "Plain text",
+        };
+    };
+
+    if let Some(kind_label) = classify_image_extension(ext) {
         return PreviewKind::Image { kind_label };
     }
 
@@ -61,41 +69,41 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {
         };
     }
 
-    if let Some(kind_label) = classify_video_extension(&ext) {
+    if let Some(kind_label) = classify_video_extension(ext) {
         return PreviewKind::Video { kind_label };
     }
 
-    if let Some(kind_label) = classify_audio_extension(&ext) {
+    if let Some(kind_label) = classify_audio_extension(ext) {
         return PreviewKind::Audio { kind_label };
     }
 
-    if let Some(kind_label) = classify_archive_extension(&ext) {
+    if let Some(kind_label) = classify_archive_extension(ext) {
         return PreviewKind::Archive { kind_label };
     }
 
-    if let Some(kind_label) = classify_unsupported_binary_extension(&ext) {
+    if let Some(kind_label) = classify_unsupported_binary_extension(ext) {
         return PreviewKind::Metadata { kind_label };
     }
 
-    if matches!(ext.as_str(), "md" | "markdown") {
+    if matches!(ext, "md" | "markdown") {
         return PreviewKind::Markdown {
             kind_label: "Markdown document",
         };
     }
 
-    if matches!(ext.as_str(), "mmd" | "mermaid") {
+    if matches!(ext, "mmd" | "mermaid") {
         return PreviewKind::Mermaid {
             kind_label: "Mermaid diagram",
         };
     }
 
-    if matches!(ext.as_str(), "diff" | "patch") {
+    if matches!(ext, "diff" | "patch") {
         return PreviewKind::Diff {
             kind_label: "Diff patch",
         };
     }
 
-    if matches!(ext.as_str(), "ansi" | "ans") {
+    if matches!(ext, "ansi" | "ans") {
         return PreviewKind::AnsiLog {
             kind_label: "ANSI log",
         };
@@ -110,11 +118,11 @@ pub fn classify_path(path: &Path, entry_kind: EntryKind) -> PreviewKind {
         };
     }
 
-    if let Some((lang, kind_label)) = classify_code_extension(&ext) {
+    if let Some((lang, kind_label)) = classify_code_extension(ext) {
         return PreviewKind::Code { lang, kind_label };
     }
 
-    if let Some(lang) = Lang::from_name(&ext)
+    if let Some(lang) = Lang::from_name(ext)
         && lang != Lang::PLAIN
     {
         return PreviewKind::Code {

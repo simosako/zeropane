@@ -90,11 +90,10 @@ fn read_bounded_utf8_text(
     };
 
     let meta_len = file.metadata().ok().map(|m| m.len());
-    let mut buf = Vec::with_capacity(
-        meta_len
-            .map_or(8 * 1024, |n| n.min(TEXT_PREVIEW_MAX_BYTES as u64) as usize)
-            .min(TEXT_PREVIEW_MAX_BYTES + 1),
-    );
+    let cap = meta_len.map_or(8 * 1024, |n| {
+        n.min((TEXT_PREVIEW_MAX_BYTES + 1) as u64) as usize
+    });
+    let mut buf = Vec::with_capacity(cap);
 
     if let Err(err) = file
         .by_ref()
@@ -609,7 +608,7 @@ fn build_highlighted_line(
         .is_some_and(|(range, _)| range.start < line_start + raw_line.len());
     if has_tokens {
         byte_map.clear();
-        byte_map.resize(raw_line.len() + 1, 0);
+        byte_map.resize(raw_line.len().min(MAX_LINE_BYTES) + 1, 0);
     }
     let mut raw_prefix_end = 0usize;
     let mut line_truncated = false;

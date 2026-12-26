@@ -22,7 +22,7 @@ use crate::theme::{self, Palette};
 use super::{StackKey, badge_action_button, entry_icon, toggle_pill_button};
 
 pub(super) fn preview_pane_shell(
-    p: Palette,
+    p: &'static Palette,
     state: &AppState,
     preview: &PreviewState,
     side: PaneSide,
@@ -42,7 +42,12 @@ pub(super) fn preview_pane_shell(
         .child(preview_body(p, state, preview, hair))
 }
 
-fn preview_header(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: f32) -> El {
+fn preview_header(
+    p: &'static Palette,
+    preview: &PreviewState,
+    preview_wrap: bool,
+    hair: f32,
+) -> El {
     let icon = entry_icon(p, preview.entry_kind, false);
     let title = format!("Quick Look: {}", preview.entry_name);
     let subtitle = preview.subtitle();
@@ -194,7 +199,7 @@ fn preview_header(p: Palette, preview: &PreviewState, preview_wrap: bool, hair: 
         .child(actions)
 }
 
-fn preview_body(p: Palette, state: &AppState, preview: &PreviewState, hair: f32) -> El {
+fn preview_body(p: &'static Palette, state: &AppState, preview: &PreviewState, hair: f32) -> El {
     let preview_wrap = state.preview_wrap;
     match &preview.content {
         PreviewContent::Loading => {
@@ -225,7 +230,7 @@ fn preview_body(p: Palette, state: &AppState, preview: &PreviewState, hair: f32)
     }
 }
 
-fn preview_status_placeholder(p: Palette, key: &'static str, label: &'static str) -> El {
+fn preview_status_placeholder(p: &'static Palette, key: &'static str, label: &'static str) -> El {
     col()
         .key(key)
         .role("status")
@@ -242,7 +247,7 @@ fn preview_status_placeholder(p: Palette, key: &'static str, label: &'static str
         )
 }
 
-fn preview_error_body(p: Palette, message: &str) -> El {
+fn preview_error_body(p: &'static Palette, message: &str) -> El {
     col()
         .key("quick-look-error")
         .role("alert")
@@ -277,7 +282,7 @@ fn preview_error_body(p: Palette, message: &str) -> El {
 }
 
 fn preview_text_body(
-    p: Palette,
+    p: &'static Palette,
     preview: &PreviewState,
     text_preview: &TextPreview,
     preview_wrap: bool,
@@ -305,55 +310,57 @@ fn preview_text_body(
     if preview_wrap {
         list = list.w_full();
     }
-    let list = list.virtual_rows_version(revision).virtual_rows_key_with(
-        line_count,
-        theme::CODE_LINE_HEIGHT,
-        move |_: &AppState, index: usize, emit: &mut dyn FnMut(&str)| {
-            let mut buf = StackKey::new();
-            let _ = write!(&mut buf, "ql-{index}");
-            emit(buf.as_str());
-        },
-        move |s: &AppState, index: usize| {
-            let tp = match s.preview.as_ref().map(|pr| &pr.content) {
-                Some(PreviewContent::Text(tp)) => tp,
-                Some(PreviewContent::Markdown(md)) => match md.source_cache.as_ref() {
-                    Some(tp) => tp,
-                    None => return el().h(theme::CODE_LINE_HEIGHT),
-                },
-                Some(PreviewContent::Mermaid(mmd)) => match mmd.source_cache.as_ref() {
-                    Some(tp) => tp,
-                    None => return el().h(theme::CODE_LINE_HEIGHT),
-                },
-                _ => return el().h(theme::CODE_LINE_HEIGHT),
-            };
-            let Some(line) = tp.lines.get(index) else {
-                return el().h(theme::CODE_LINE_HEIGHT);
-            };
-            if line.text.is_empty() {
-                return el().w_full().h(theme::CODE_LINE_HEIGHT);
-            }
-            let base_el = if line.spans.is_empty() {
-                text(line.text.as_str())
-                    .font(theme::FONT_CODE)
-                    .color(p.code_text)
-            } else {
-                rich(line.text.as_str(), line.spans.clone())
-                    .font(theme::FONT_CODE)
-                    .color(p.code_text)
-            };
-            if s.preview_wrap {
-                row()
-                    .w_full()
-                    .min_h(theme::CODE_LINE_HEIGHT)
-                    .child(base_el.w_full().min_w(0.0).wrap_anywhere())
-            } else {
-                row()
-                    .h(theme::CODE_LINE_HEIGHT)
-                    .center_y()
-                    .child(base_el.nowrap())
-            }
-        },
-    );
+    let list = list
+        .virtual_rows_version((revision, preview_wrap))
+        .virtual_rows_key_with(
+            line_count,
+            theme::CODE_LINE_HEIGHT,
+            move |_: &AppState, index: usize, emit: &mut dyn FnMut(&str)| {
+                let mut buf = StackKey::new();
+                let _ = write!(&mut buf, "ql-{index}");
+                emit(buf.as_str());
+            },
+            move |s: &AppState, index: usize| {
+                let tp = match s.preview.as_ref().map(|pr| &pr.content) {
+                    Some(PreviewContent::Text(tp)) => tp,
+                    Some(PreviewContent::Markdown(md)) => match md.source_cache.as_ref() {
+                        Some(tp) => tp,
+                        None => return el().h(theme::CODE_LINE_HEIGHT),
+                    },
+                    Some(PreviewContent::Mermaid(mmd)) => match mmd.source_cache.as_ref() {
+                        Some(tp) => tp,
+                        None => return el().h(theme::CODE_LINE_HEIGHT),
+                    },
+                    _ => return el().h(theme::CODE_LINE_HEIGHT),
+                };
+                let Some(line) = tp.lines.get(index) else {
+                    return el().h(theme::CODE_LINE_HEIGHT);
+                };
+                if line.text.is_empty() {
+                    return el().w_full().h(theme::CODE_LINE_HEIGHT);
+                }
+                let base_el = if line.spans.is_empty() {
+                    text(line.text.as_str())
+                        .font(theme::FONT_CODE)
+                        .color(p.code_text)
+                } else {
+                    rich(line.text.as_str(), line.spans.clone())
+                        .font(theme::FONT_CODE)
+                        .color(p.code_text)
+                };
+                if s.preview_wrap {
+                    row()
+                        .w_full()
+                        .min_h(theme::CODE_LINE_HEIGHT)
+                        .child(base_el.w_full().min_w(0.0).wrap_anywhere())
+                } else {
+                    row()
+                        .h(theme::CODE_LINE_HEIGHT)
+                        .center_y()
+                        .child(base_el.nowrap())
+                }
+            },
+        );
 
     let mut viewport = col()
         .key(preview.scroll_key())
@@ -373,7 +380,7 @@ fn preview_text_body(
     container.child(viewport.child(list))
 }
 
-fn zeropane_markdown_style(p: Palette) -> MarkdownStyle {
+fn zeropane_markdown_style(p: &'static Palette) -> MarkdownStyle {
     MarkdownStyle::neutral(true)
         .text(p.text_primary)
         .muted(p.text_secondary)
@@ -397,7 +404,7 @@ fn zeropane_markdown_style(p: Palette) -> MarkdownStyle {
 }
 
 fn preview_markdown_body(
-    p: Palette,
+    p: &'static Palette,
     preview: &PreviewState,
     md: &MarkdownPreview,
     preview_wrap: bool,
@@ -458,7 +465,7 @@ fn preview_markdown_body(
     container.child(viewport)
 }
 
-fn preview_info_banner(p: Palette, key: &'static str, message: String, hair: f32) -> El {
+fn preview_info_banner(p: &'static Palette, key: &'static str, message: String, hair: f32) -> El {
     row()
         .key(key)
         .role("status")
@@ -475,7 +482,12 @@ fn preview_info_banner(p: Palette, key: &'static str, message: String, hair: f32
         )
 }
 
-fn preview_truncated_banner(p: Palette, shown_bytes: usize, total_bytes: u64, hair: f32) -> El {
+fn preview_truncated_banner(
+    p: &'static Palette,
+    shown_bytes: usize,
+    total_bytes: u64,
+    hair: f32,
+) -> El {
     let shown = fs::format_bytes(shown_bytes as u64);
     let total = fs::format_bytes(total_bytes);
     preview_info_banner(
@@ -487,7 +499,7 @@ fn preview_truncated_banner(p: Palette, shown_bytes: usize, total_bytes: u64, ha
 }
 
 fn preview_mermaid_body(
-    p: Palette,
+    p: &'static Palette,
     preview: &PreviewState,
     mmd: &MermaidPreview,
     preview_wrap: bool,
@@ -589,7 +601,7 @@ fn preview_mermaid_body(
 }
 
 fn preview_diff_body(
-    p: Palette,
+    p: &'static Palette,
     state: &AppState,
     preview: &PreviewState,
     diff_meta: DiffPreviewMeta,
@@ -622,7 +634,7 @@ fn preview_diff_body(
 }
 
 fn preview_ansi_log_body(
-    p: Palette,
+    p: &'static Palette,
     state: &AppState,
     preview: &PreviewState,
     log_meta: AnsiLogPreviewMeta,
@@ -660,7 +672,7 @@ fn preview_ansi_log_body(
 }
 
 fn preview_image_body(
-    p: Palette,
+    p: &'static Palette,
     preview: &PreviewState,
     img_preview: &ImagePreview,
     hair: f32,
@@ -705,7 +717,12 @@ fn preview_image_body(
     }
 }
 
-fn preview_pdf_body(p: Palette, preview: &PreviewState, pdf: &PdfDocumentPreview, hair: f32) -> El {
+fn preview_pdf_body(
+    p: &'static Palette,
+    preview: &PreviewState,
+    pdf: &PdfDocumentPreview,
+    hair: f32,
+) -> El {
     if let PdfPageStatus::Error(err) = &pdf.status {
         return preview_metadata_body(
             p,
@@ -815,7 +832,12 @@ fn preview_pdf_body(p: Palette, preview: &PreviewState, pdf: &PdfDocumentPreview
     container
 }
 
-fn preview_media_body(p: Palette, preview: &PreviewState, media: &MediaPreview, hair: f32) -> El {
+fn preview_media_body(
+    p: &'static Palette,
+    preview: &PreviewState,
+    media: &MediaPreview,
+    hair: f32,
+) -> El {
     let state = media.state();
     if let PlayerState::Failed(err) = state {
         return preview_metadata_body(
@@ -850,7 +872,7 @@ fn preview_media_body(p: Palette, preview: &PreviewState, media: &MediaPreview, 
                 .min_h(0.0)
                 .radius(6.0)
                 .clip_rounded(6.0)
-                .fill(Color::srgb(0x101319))
+                .fill(p.video_stage_bg)
                 .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     let _ = s.media_toggle_play(tx);
                 });
@@ -946,9 +968,13 @@ fn preview_media_body(p: Palette, preview: &PreviewState, media: &MediaPreview, 
     };
 
     let kit = Kit::neutral(true);
-    let shown_str = preview::format_media_duration(shown_time);
-    let total_str = preview::format_media_duration(duration);
-    let time_label = format!("{shown_str} / {total_str}");
+    let mut time_label = String::with_capacity(20);
+    let _ = write!(
+        &mut time_label,
+        "{} / {}",
+        preview::format_media_duration(shown_time),
+        preview::format_media_duration(duration)
+    );
 
     let scrubber = Slider::new("quick-look-media-scrubber", shown_time as f32)
         .range(0.0..=(duration.max(1.0) as f32))
@@ -1031,51 +1057,25 @@ fn preview_media_body(p: Palette, preview: &PreviewState, media: &MediaPreview, 
                 .a11y_hidden(),
         );
 
-    let make_seek_btn =
-        |key: &'static str, caption: &'static str, a11y: &'static str, delta: f64| {
-            let mut btn = el()
-                .key(key)
-                .role("button")
-                .label(a11y)
-                .focusable(can_seek)
-                .h(26.0)
-                .px(10.0)
-                .center()
-                .radius(5.0)
-                .fill(p.preview_badge_bg)
-                .border_sides([hair, hair, hair, hair], p.border)
-                .child(
-                    text(caption)
-                        .font(theme::FONT_META)
-                        .color(if can_seek {
-                            p.text_primary
-                        } else {
-                            p.text_muted
-                        })
-                        .a11y_hidden(),
-                );
-            if can_seek {
-                btn = btn
-                    .hover(p.preview_badge_hover)
-                    .press(p.preview_badge_press)
-                    .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                        let _ = s.media_seek_relative(delta, tx);
-                    });
-            }
-            btn
-        };
-
-    let back_btn = make_seek_btn(
+    let back_btn = badge_action_button(
+        p,
         "quick-look-media-back",
         "-5s",
         "Seek back 5 seconds (Left Arrow)",
-        -MEDIA_SEEK_STEP_SECS,
+        can_seek,
+        p.text_primary,
+        hair,
+        media_seek_back_action,
     );
-    let forward_btn = make_seek_btn(
+    let forward_btn = badge_action_button(
+        p,
         "quick-look-media-forward",
         "+5s",
         "Seek forward 5 seconds (Right Arrow)",
-        MEDIA_SEEK_STEP_SECS,
+        can_seek,
+        p.text_primary,
+        hair,
+        media_seek_forward_action,
     );
 
     let mute_btn = if has_sound {
@@ -1159,7 +1159,7 @@ fn preview_media_body(p: Palette, preview: &PreviewState, media: &MediaPreview, 
         .child(controls)
 }
 
-fn format_archive_summary(archive: &ArchivePreview) -> String {
+pub(super) fn format_archive_summary(archive: &ArchivePreview) -> String {
     let mut out = preview::format_item_count(archive.total_entries);
     let _ = write!(
         &mut out,
@@ -1167,8 +1167,8 @@ fn format_archive_summary(archive: &ArchivePreview) -> String {
         fs::format_bytes(archive.total_uncompressed)
     );
     if archive.total_uncompressed > 0 && archive.total_compressed < archive.total_uncompressed {
-        let saved_pct = ((archive.total_uncompressed - archive.total_compressed) * 100)
-            / archive.total_uncompressed;
+        let saved_pct = (u128::from(archive.total_uncompressed - archive.total_compressed) * 100)
+            / u128::from(archive.total_uncompressed);
         if saved_pct > 0 {
             let _ = write!(&mut out, " • {saved_pct}% saved");
         }
@@ -1177,7 +1177,7 @@ fn format_archive_summary(archive: &ArchivePreview) -> String {
 }
 
 fn preview_archive_body(
-    p: Palette,
+    p: &'static Palette,
     preview: &PreviewState,
     archive: &ArchivePreview,
     hair: f32,
@@ -1389,7 +1389,7 @@ fn preview_archive_body(
 }
 
 fn preview_metadata_body(
-    p: Palette,
+    p: &'static Palette,
     preview: &PreviewState,
     meta: &MetadataPreview,
     error_note: Option<String>,
@@ -1428,38 +1428,43 @@ fn preview_metadata_body(
             ),
         )
         .child(el().w_full().h(hair.max(1.0)).fill(p.border_subtle))
-        .child(metadata_row(p, "Kind", &meta.kind_label));
+        .child(metadata_row(p, "Kind", &meta.kind_label, None));
 
     if let Some(items) = &meta.item_count_label {
-        card = card.child(metadata_row(p, "Contents", items));
+        card = card.child(metadata_row(p, "Contents", items, None));
     }
 
     if let Some(dir_size_label) = meta.dir_size.format_row_label() {
-        card = card.child(metadata_row_with_key(
+        card = card.child(metadata_row(
             p,
             "Size",
             &dir_size_label,
-            "quick-look-metadata-size",
+            Some("quick-look-metadata-size"),
         ));
     } else if meta.item_count_label.is_none() {
-        card = card.child(metadata_row_with_key(
+        card = card.child(metadata_row(
             p,
             "Size",
             &meta.size_label,
-            "quick-look-metadata-size",
+            Some("quick-look-metadata-size"),
         ));
     }
 
     card = card
-        .child(metadata_row(p, "Modified", &meta.modified_label))
-        .child(metadata_row(p, "Permissions", &meta.permissions_label))
-        .child(metadata_row(p, "Location", &meta.display_path));
+        .child(metadata_row(p, "Modified", &meta.modified_label, None))
+        .child(metadata_row(
+            p,
+            "Permissions",
+            &meta.permissions_label,
+            None,
+        ))
+        .child(metadata_row(p, "Location", &meta.display_path, None));
 
     let partial_note = meta.dir_size.partial_note();
-    let combined_note = match (&partial_note, &meta.note) {
-        (Some(partial), Some(note)) => Some(format!("{partial}. {note}")),
-        (Some(partial), None) => Some(partial.clone()),
-        (None, Some(note)) => Some(note.clone()),
+    let combined_note: Option<Cow<'_, str>> = match (partial_note, meta.note.as_deref()) {
+        (Some(partial), Some(note)) => Some(Cow::Owned(format!("{partial}. {note}"))),
+        (Some(partial), None) => Some(Cow::Owned(partial)),
+        (None, Some(note)) => Some(Cow::Borrowed(note)),
         (None, None) => None,
     };
 
@@ -1491,7 +1496,7 @@ fn preview_metadata_body(
                 .radius(6.0)
                 .fill(p.preview_banner_bg)
                 .child(
-                    text(note)
+                    text(note.as_ref())
                         .w_full()
                         .min_w(0.0)
                         .font(theme::FONT_META)
@@ -1512,33 +1517,29 @@ fn preview_metadata_body(
         .child(card)
 }
 
-fn metadata_row(p: Palette, label: &'static str, value: &str) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .gap(12.0)
-        .child(
-            text(label)
-                .w(88.0)
-                .font(theme::FONT_META)
-                .color(p.text_muted),
-        )
-        .child(
-            text(value)
-                .grow(1.0)
-                .min_w(0.0)
-                .font(theme::FONT_META)
-                .color(p.text_primary)
-                .truncate(),
-        )
+fn media_seek_back_action(s: &mut AppState, tx: &mut rune::Tx) {
+    let _ = s.media_seek_relative(-MEDIA_SEEK_STEP_SECS, tx);
 }
 
-fn metadata_row_with_key(
-    p: Palette,
+fn media_seek_forward_action(s: &mut AppState, tx: &mut rune::Tx) {
+    let _ = s.media_seek_relative(MEDIA_SEEK_STEP_SECS, tx);
+}
+
+fn metadata_row(
+    p: &'static Palette,
     label: &'static str,
     value: &str,
-    value_key: &'static str,
+    value_key: Option<&'static str>,
 ) -> El {
+    let mut val = text(value)
+        .grow(1.0)
+        .min_w(0.0)
+        .font(theme::FONT_META)
+        .color(p.text_primary)
+        .truncate();
+    if let Some(key) = value_key {
+        val = val.key(key);
+    }
     row()
         .w_full()
         .center_y()
@@ -1549,13 +1550,5 @@ fn metadata_row_with_key(
                 .font(theme::FONT_META)
                 .color(p.text_muted),
         )
-        .child(
-            text(value)
-                .key(value_key)
-                .grow(1.0)
-                .min_w(0.0)
-                .font(theme::FONT_META)
-                .color(p.text_primary)
-                .truncate(),
-        )
+        .child(val)
 }
