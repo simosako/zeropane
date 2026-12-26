@@ -61,7 +61,7 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 
 - **Dual-Pane Browsing** — Browse two independent directories side by side and copy or move files directly across panes.
 - **Opposite-Pane Quick Look** — Preview syntax-highlighted source code and plain text (with toggleable line wrapping), scaled images, or file metadata in the opposite pane without losing its directory state.
-- **Native File Operations** — Copy (using APFS Copy-on-Write `clonefile` on the same volume with transparent fallback across volumes or non-APFS filesystems), move, drag-and-drop (single or multi-selected items in-app and bidirectionally with macOS Finder and other apps using native volume and `⌥`/`⌘`/`⌥⌘` rules with live cursor feedback, keeping screenshots and staged promises Copy-only), inline rename (including APFS case-only renames), create folders, resolve destination conflicts inline, use Finder-compatible clipboard copy/paste/move, and delete safely to the macOS Trash.
+- **Native File Operations** — Copy (using APFS Copy-on-Write `clonefile` on the same volume with transparent fallback across volumes or non-APFS filesystems), move, drag-and-drop (single or multi-selected items in-app and bidirectionally with macOS Finder and other apps using native volume and `⌥`/`⌘`/`⌥⌘` rules with live cursor feedback, keeping screenshots and staged promises Copy-only), inline rename (including APFS case-only renames), create folders, bounded in-memory Undo/Redo (`⌘Z` / `⇧⌘Z`) for recent moves, renames, and empty new folders, resolve destination conflicts inline, use Finder-compatible clipboard copy/paste/move, and delete safely to the macOS Trash.
 - **Multi-Selection & Context Menus** — Select multiple items per pane for batch operations and use native macOS right-click context menus (including **Open in Terminal** for pane backgrounds and folder rows with a zero-startup-scan `zeropane > Terminal App…` selector supporting macOS Terminal, iTerm2, Ghostty, Warp, WezTerm, kitty, Alacritty, Rio, Hyper, Tabby, or any custom `.app`).
 - **Fast Navigation & Organization** — Navigate with per-pane Back/Forward history, an in-memory quick filter, type-ahead filename jump, Go to Folder path entry, independent per-pane sorting, dotfiles toggle, a Bookmarks & Quick Access popover, and a macOS Dock right-click bookmarks menu that opens folders directly in the left pane.
 - **Live Directory Updates** — Automatically refreshes panes and open Quick Look previews on external file changes via native macOS FSEvents.
@@ -114,6 +114,7 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 | `⌘C` | Copy selected item(s) to the macOS clipboard |
 | `⌘V` | Paste-copy clipboard files into the active pane |
 | `⌥⌘V` | Paste-move clipboard files into the active pane |
+| `⌘Z` / `⇧⌘Z` | Undo / Redo recent move, rename, or empty new-folder operations |
 | `K` / `O` / `S` / `A` / `Esc` *(in conflict banner)* | Keep Both / Overwrite / Skip (batch) / Apply to All (batch) / Cancel |
 
 ### View & Window

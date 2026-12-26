@@ -10,13 +10,17 @@ use rune::{
     AppHandle, ClipboardContent, DragItem, DragOperation, DragOperations, DragOutcome,
     DropFeedback, DropInfo, FileDialogOptions, FileDialogResult, FileDragId, ImageCache,
     ImageLimits, Key, KeyEvent, Latest, Mods, PayloadDragOutcome, PayloadHoverPhase, Player,
-    PlayerState, PointerPress, PopupItem, PopupMenu, Shortcut, TextEdit, Tx, Waker, WindowGeometry,
+    PlayerState, PointerPress, PopupItem, PopupMenu, Shortcut, StandardUndoItem, StandardUndoState,
+    TextEdit, Tx, Waker, WindowGeometry,
 };
 use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{DiffMode, DiffState};
 
 use crate::fs::{self, DirEntry, EntryKind, JumpTarget, SortColumn, SortDirection, SortSpec};
-use crate::ops::{self, ConflictInfo, ConflictResolution, OpOutcome, TransferItem, TransferKind};
+use crate::ops::{
+    self, ConflictInfo, ConflictResolution, HistoryFailure, HistoryFailureKind, HistoryOutcome,
+    MoveRecord, OpOutcome, TransferItem, TransferKind, UndoDirection, UndoEntry,
+};
 use crate::pane::{PaneLoadState, PaneSide, PaneState};
 use crate::preview::{
     self, AnsiLogPreviewMeta, DiffPreviewMeta, IMAGE_PREVIEW_MAX_PT, ImagePreview, ImageStatus,
@@ -45,6 +49,9 @@ const IMAGE_DECODE_SCALE: f32 = 2.0;
 
 /// Idle window after which the type-ahead filename query resets lazily on the next keystroke.
 pub const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// Maximum number of in-memory file-operation undo entries retained per session.
+pub const MAX_UNDO_HISTORY: usize = 50;
 
 /// Stable element key for the inline pane-header direct path navigation text input.
 pub const PATH_JUMP_INPUT_KEY: &str = "path-jump-input";
@@ -140,6 +147,8 @@ pub struct BatchProgress {
     pub errors: Vec<String>,
     pub apply_all: Option<BatchConflictAction>,
     pub source_pane: Option<PaneSide>,
+    /// Non-overwritten moves completed so far in this batch, committed as one `UndoEntry::Move`.
+    pub recorded_moves: Vec<MoveRecord>,
 }
 
 impl BatchProgress {
@@ -154,6 +163,7 @@ impl BatchProgress {
             errors: Vec::new(),
             apply_all: None,
             source_pane: None,
+            recorded_moves: Vec::new(),
         }
     }
 
@@ -168,6 +178,7 @@ impl BatchProgress {
             errors: Vec::new(),
             apply_all: None,
             source_pane,
+            recorded_moves: Vec::new(),
         }
     }
 
@@ -671,6 +682,10 @@ pub struct AppState {
     pub active_op: Option<ActiveOp>,
     /// Pending destination name conflict awaiting user resolution (if any).
     pub pending_conflict: Option<ConflictPrompt>,
+    /// Bounded in-memory undo stack for recent reversible file operations (`MAX_UNDO_HISTORY`).
+    pub undo_stack: VecDeque<UndoEntry>,
+    /// In-memory redo stack populated by undo and cleared on any new mutating file operation.
+    pub redo_stack: Vec<UndoEntry>,
     /// Active in-app file drag-and-drop session state (if any).
     pub active_drag: Option<ActiveDragState>,
     /// Active external macOS file drag-in hover state (if any).
@@ -787,6 +802,8 @@ impl AppState {
             preview: None,
             active_op: None,
             pending_conflict: None,
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
             active_drag: None,
             external_drop: None,
             external_drag_out: None,
@@ -1745,6 +1762,7 @@ impl AppState {
     pub fn start_initial_loads(&mut self) {
         let left_dir = self.left.cwd.clone();
         let right_dir = self.right.cwd.clone();
+        self.sync_standard_undo_menu();
         self.ensure_directory_watcher();
         self.navigate_pane(PaneSide::Left, left_dir, None);
         self.navigate_pane(PaneSide::Right, right_dir, None);
@@ -1827,6 +1845,46 @@ impl AppState {
             &self.terminal_app,
         );
         let _ = handle.set_menu(items);
+        self.sync_standard_undo_menu();
+    }
+
+    /// Computes the current app-level macOS `Edit -> Undo` and `Edit -> Redo` menu item state
+    /// (used when no editable text field has keyboard focus).
+    #[must_use]
+    pub fn standard_undo_state(&self) -> StandardUndoState {
+        if self.active_op.is_some()
+            || self.pending_conflict.is_some()
+            || self.terminal_picker.is_some()
+            || self.bookmarks_popover.is_some()
+        {
+            return StandardUndoState {
+                undo: StandardUndoItem::disabled(),
+                redo: StandardUndoItem::disabled(),
+            };
+        }
+
+        let undo = match self.undo_stack.back() {
+            Some(entry) => {
+                StandardUndoItem::enabled_with_title(entry.menu_title(UndoDirection::Undo))
+            }
+            None => StandardUndoItem::disabled(),
+        };
+        let redo = match self.redo_stack.last() {
+            Some(entry) => {
+                StandardUndoItem::enabled_with_title(entry.menu_title(UndoDirection::Redo))
+            }
+            None => StandardUndoItem::disabled(),
+        };
+
+        StandardUndoState { undo, redo }
+    }
+
+    /// Synchronizes macOS standard `Edit -> Undo` / `Edit -> Redo` enablement and Finder-style
+    /// titles with the current history, busy, and modal state.
+    pub fn sync_standard_undo_menu(&self) {
+        if let Some(handle) = self.app_handle.as_ref() {
+            handle.set_standard_undo_state(Some(self.standard_undo_state()));
+        }
     }
 
     /// Opens a directory selected from the macOS Dock right-click menu in the left pane,
@@ -1854,6 +1912,7 @@ impl AppState {
 
         self.bookmarks_popover = None;
         self.terminal_picker = None;
+        self.sync_standard_undo_menu();
         self.clear_type_ahead();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
@@ -2458,6 +2517,7 @@ impl AppState {
 
         self.status_notice = Some(format!("Renaming \"{original_name}\"…"));
         self.active_op = Some(ActiveOp::single());
+        self.sync_standard_undo_menu();
 
         let Some(handle) = self.app_handle.clone() else {
             let outcome = ops::execute_rename(&src_path, &trimmed);
@@ -2764,6 +2824,7 @@ impl AppState {
             selected: 0,
             quick_access,
         });
+        self.sync_standard_undo_menu();
         true
     }
 
@@ -2773,11 +2834,16 @@ impl AppState {
             selected: 0,
             quick_access,
         });
+        self.sync_standard_undo_menu();
     }
 
     /// Closes the Bookmarks popover if currently open.
     pub fn close_bookmarks_popover(&mut self) -> bool {
-        self.bookmarks_popover.take().is_some()
+        let closed = self.bookmarks_popover.take().is_some();
+        if closed {
+            self.sync_standard_undo_menu();
+        }
+        closed
     }
 
     /// Opens the on-demand Terminal App picker popover (`zeropane > Terminal App…`), scanning
@@ -2845,6 +2911,7 @@ impl AppState {
                 scan_generation: generation,
             });
         }
+        self.sync_standard_undo_menu();
         true
     }
 
@@ -2861,6 +2928,7 @@ impl AppState {
             selected,
             scan_generation: self.terminal_scan_gen,
         });
+        self.sync_standard_undo_menu();
     }
 
     /// Applies an off-thread terminal scan result when `generation` matches the open picker.
@@ -2882,7 +2950,11 @@ impl AppState {
 
     /// Closes the Terminal App picker popover and discards transient scan results from memory.
     pub fn close_terminal_picker(&mut self) -> bool {
-        self.terminal_picker.take().is_some()
+        let closed = self.terminal_picker.take().is_some();
+        if closed {
+            self.sync_standard_undo_menu();
+        }
+        closed
     }
 
     /// Moves selection down inside the open Terminal App picker popover.
@@ -3097,6 +3169,7 @@ impl AppState {
             return false;
         };
         self.bookmarks_popover = None;
+        self.sync_standard_undo_menu();
         self.clear_type_ahead();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
@@ -3167,6 +3240,7 @@ impl AppState {
             return false;
         }
         self.bookmarks_popover = None;
+        self.sync_standard_undo_menu();
         self.clear_type_ahead();
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
@@ -3261,6 +3335,7 @@ impl AppState {
 
         self.status_notice = Some(format!("Creating folder \"{trimmed}\"…"));
         self.active_op = Some(ActiveOp::single());
+        self.sync_standard_undo_menu();
 
         let Some(handle) = self.app_handle.clone() else {
             let outcome = ops::execute_create_folder(&parent_dir, &trimmed);
@@ -3331,6 +3406,7 @@ impl AppState {
             let entry = &targets[0];
             self.status_notice = Some(format!("Moving \"{}\" to Trash…", entry.name));
             self.active_op = Some(ActiveOp::single());
+            self.sync_standard_undo_menu();
 
             let Some(handle) = self.app_handle.clone() else {
                 return;
@@ -3350,6 +3426,7 @@ impl AppState {
         let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
         self.status_notice = Some(format!("Moving {} items to Trash…", paths.len()));
         self.active_op = Some(ActiveOp::single());
+        self.sync_standard_undo_menu();
 
         let Some(handle) = self.app_handle.clone() else {
             return;
@@ -3493,6 +3570,9 @@ impl AppState {
     /// Dismisses the active conflict banner without mutating remaining queued items.
     pub fn cancel_conflict(&mut self) {
         if let Some(prompt) = self.pending_conflict.take() {
+            if !prompt.progress.recorded_moves.is_empty() {
+                self.push_undo_entry(UndoEntry::Move(prompt.progress.recorded_moves));
+            }
             if prompt.progress.completed > 0 {
                 let verb = prompt.progress.kind.past_tense().to_lowercase();
                 let count = prompt.progress.completed;
@@ -3502,6 +3582,215 @@ impl AppState {
                 ));
             } else {
                 self.status_notice = Some("Operation cancelled".to_owned());
+            }
+            self.sync_standard_undo_menu();
+        }
+    }
+
+    fn push_undo_entry(&mut self, entry: UndoEntry) {
+        self.redo_stack.clear();
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(entry);
+        self.sync_standard_undo_menu();
+    }
+
+    fn clear_redo_history(&mut self) {
+        self.redo_stack.clear();
+        self.sync_standard_undo_menu();
+    }
+
+    fn push_opposite_history(&mut self, direction: UndoDirection, entry: UndoEntry) {
+        match direction {
+            UndoDirection::Undo => self.redo_stack.push(entry),
+            UndoDirection::Redo => {
+                if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+                    self.undo_stack.pop_front();
+                }
+                self.undo_stack.push_back(entry);
+            }
+        }
+        self.sync_standard_undo_menu();
+    }
+
+    fn restore_source_history(&mut self, direction: UndoDirection, entry: UndoEntry) {
+        match direction {
+            UndoDirection::Undo => self.undo_stack.push_back(entry),
+            UndoDirection::Redo => self.redo_stack.push(entry),
+        }
+        self.sync_standard_undo_menu();
+    }
+
+    /// Undoes the most recent reversible file operation off the UI thread (`⌘Z`).
+    pub fn trigger_undo(&mut self, tx: &mut Tx) {
+        self.trigger_history(UndoDirection::Undo, tx);
+    }
+
+    /// Redoes the most recently undone file operation off the UI thread (`⇧⌘Z`).
+    pub fn trigger_redo(&mut self, tx: &mut Tx) {
+        self.trigger_history(UndoDirection::Redo, tx);
+    }
+
+    fn trigger_history(&mut self, direction: UndoDirection, tx: &mut Tx) {
+        self.clear_type_ahead();
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let next_entry = match direction {
+            UndoDirection::Undo => self.undo_stack.pop_back(),
+            UndoDirection::Redo => self.redo_stack.pop(),
+        };
+        let Some(entry) = next_entry else {
+            self.status_notice = Some(
+                match direction {
+                    UndoDirection::Undo => "Nothing to undo",
+                    UndoDirection::Redo => "Nothing to redo",
+                }
+                .to_owned(),
+            );
+            return;
+        };
+
+        self.status_notice = Some(format_history_busy_notice(direction, &entry));
+        self.active_op = Some(ActiveOp::single());
+        self.sync_standard_undo_menu();
+
+        let Some(handle) = self.app_handle.clone() else {
+            let outcome = ops::execute_history_entry(direction, &entry);
+            self.finish_history_outcome(direction, entry, outcome, tx);
+            return;
+        };
+
+        let task_name = match direction {
+            UndoDirection::Undo => "zeropane undo",
+            UndoDirection::Redo => "zeropane redo",
+        };
+        let _ = rune::task::spawn(task_name, move || {
+            let outcome = ops::execute_history_entry(direction, &entry);
+            handle.update_if(move |state, tx| {
+                state.finish_history_outcome(direction, entry, outcome, tx);
+                true
+            });
+        });
+    }
+
+    /// Applies the outcome of an off-thread undo or redo operation, updating stacks, refreshing
+    /// affected panes and Quick Look, and reporting concise status bar feedback.
+    pub fn finish_history_outcome(
+        &mut self,
+        direction: UndoDirection,
+        entry: UndoEntry,
+        outcome: HistoryOutcome,
+        tx: &mut Tx,
+    ) {
+        self.active_op = None;
+        let past = direction.past_tense();
+
+        match outcome {
+            HistoryOutcome::Moved { moved, failures } => {
+                if moved.is_empty() {
+                    if failures
+                        .iter()
+                        .any(|failure| failure.kind == HistoryFailureKind::Retryable)
+                    {
+                        self.restore_source_history(direction, entry);
+                    }
+                    self.status_notice = Some(format_history_move_failure(direction, &failures));
+                    self.sync_standard_undo_menu();
+                    return;
+                }
+
+                self.refresh_panes_after_history_moves(direction, &moved, tx);
+                let moved_count = moved.len();
+                let single_name = (moved_count == 1).then(|| {
+                    let target = match direction {
+                        UndoDirection::Undo => &moved[0].src,
+                        UndoDirection::Redo => &moved[0].dst,
+                    };
+                    path_display_name(target)
+                });
+                self.push_opposite_history(direction, UndoEntry::Move(moved));
+
+                self.status_notice = Some(if failures.is_empty() {
+                    if let Some(name) = single_name {
+                        format!("{past} move of \"{name}\"")
+                    } else {
+                        format!("{past} move of {moved_count} items")
+                    }
+                } else {
+                    format_partial_history_move_summary(direction, moved_count, &failures)
+                });
+            }
+            HistoryOutcome::Renamed { from, to } => {
+                let to_name = path_display_name(&to);
+                self.refresh_panes_after_rename(&from, &to, &to_name, tx);
+                self.push_opposite_history(direction, entry);
+                self.status_notice = Some(format!("{past} rename to \"{to_name}\""));
+            }
+            HistoryOutcome::RemovedFolder { path } => {
+                let name = path_display_name(&path);
+                for side in [PaneSide::Left, PaneSide::Right] {
+                    let cwd = self.pane(side).cwd.clone();
+                    if path.parent().is_some_and(|dir| same_directory(&cwd, dir))
+                        || path_is_same_or_descendant(&cwd, &path)
+                    {
+                        self.pane_mut(side).clear_selection();
+                    }
+                }
+                self.refresh_panes_after_removal(&path, tx);
+                self.push_opposite_history(direction, entry);
+                self.status_notice = Some(format!("{past} new folder \"{name}\""));
+            }
+            HistoryOutcome::RecreatedFolder { path } => {
+                let name = path_display_name(&path);
+                self.refresh_panes_after_create(&path, &name, tx);
+                self.push_opposite_history(direction, entry);
+                self.status_notice = Some(format!("{past} new folder \"{name}\""));
+            }
+            HistoryOutcome::Failed(failure) => {
+                if failure.kind == HistoryFailureKind::Retryable {
+                    self.restore_source_history(direction, entry);
+                }
+                self.status_notice = Some(failure.message);
+            }
+        }
+        self.sync_standard_undo_menu();
+    }
+
+    fn refresh_panes_after_history_moves(
+        &mut self,
+        direction: UndoDirection,
+        moved: &[MoveRecord],
+        tx: &mut Tx,
+    ) {
+        for side in [PaneSide::Left, PaneSide::Right] {
+            let cwd = self.pane(side).cwd.clone();
+            let mut select_name: Option<String> = None;
+            let mut in_src_or_inside = false;
+
+            for record in moved {
+                let (from, to) = match direction {
+                    UndoDirection::Undo => (record.dst.as_path(), record.src.as_path()),
+                    UndoDirection::Redo => (record.src.as_path(), record.dst.as_path()),
+                };
+                if to.parent().is_some_and(|dir| same_directory(&cwd, dir)) {
+                    select_name = to.file_name().map(|n| n.to_string_lossy().into_owned());
+                }
+                if from.parent().is_some_and(|dir| same_directory(&cwd, dir))
+                    || path_is_same_or_descendant(&cwd, from)
+                {
+                    in_src_or_inside = true;
+                }
+            }
+
+            if in_src_or_inside {
+                self.pane_mut(side).clear_selection();
+            }
+            if select_name.is_some() {
+                self.refresh_pane(side, select_name, tx);
+            } else if in_src_or_inside {
+                self.refresh_pane(side, None, tx);
             }
         }
     }
@@ -3573,14 +3862,24 @@ impl AppState {
                 });
                 self.status_notice = None;
             }
-            OpOutcome::Transferred { kind, src, dst } => {
+            OpOutcome::Transferred {
+                kind,
+                src,
+                dst,
+                overwritten,
+            } => {
+                self.clear_redo_history();
                 let dst_name = path_display_name(&dst);
                 self.refresh_panes_after_transfer(kind, &src, &dst, tx);
                 let mut progress = progress.unwrap_or_else(|| BatchProgress::single(kind));
                 progress.completed += 1;
+                if kind == TransferKind::Move && !overwritten {
+                    progress.recorded_moves.push(MoveRecord { src, dst });
+                }
                 self.advance_or_finish_batch(remaining, progress, Some(&dst_name), tx);
             }
             OpOutcome::Trashed { path } => {
+                self.clear_redo_history();
                 let name = path_display_name(&path);
                 self.active_pane_mut().clear_selection();
                 self.refresh_panes_after_removal(&path, tx);
@@ -3589,6 +3888,7 @@ impl AppState {
             OpOutcome::TrashedBatch { trashed, errors } => {
                 self.active_pane_mut().clear_selection();
                 if !trashed.is_empty() {
+                    self.clear_redo_history();
                     self.refresh_panes_after_batch_removal(&trashed, tx);
                 }
                 self.status_notice = Some(format_trash_batch_summary(&trashed, &errors));
@@ -3596,11 +3896,13 @@ impl AppState {
             OpOutcome::Renamed { old_path, new_path } => {
                 let new_name = path_display_name(&new_path);
                 self.refresh_panes_after_rename(&old_path, &new_path, &new_name, tx);
+                self.push_undo_entry(UndoEntry::Rename { old_path, new_path });
                 self.status_notice = Some(format!("Renamed to \"{new_name}\""));
             }
             OpOutcome::CreatedFolder { path } => {
                 let folder_name = path_display_name(&path);
                 self.refresh_panes_after_create(&path, &folder_name, tx);
+                self.push_undo_entry(UndoEntry::CreateFolder { path });
                 if folder_name.starts_with('.') && !self.show_hidden {
                     self.status_notice = Some(format!(
                         "Created \"{folder_name}\" (hidden — press ⇧⌘. to show)"
@@ -3630,6 +3932,7 @@ impl AppState {
                 }
             }
         }
+        self.sync_standard_undo_menu();
     }
 
     fn ensure_not_busy(&mut self) -> bool {
@@ -3668,7 +3971,11 @@ impl AppState {
         if let Some(source_side) = progress.source_pane {
             self.pane_mut(source_side).clear_selection();
         }
-        self.status_notice = Some(format_batch_transfer_summary(&progress, last_dst_name));
+        let summary = format_batch_transfer_summary(&progress, last_dst_name);
+        if !progress.recorded_moves.is_empty() {
+            self.push_undo_entry(UndoEntry::Move(progress.recorded_moves));
+        }
+        self.status_notice = Some(summary);
     }
 
     fn run_transfer_step(
@@ -3696,6 +4003,7 @@ impl AppState {
             remaining,
             progress: Some(progress),
         });
+        self.sync_standard_undo_menu();
 
         let kind = step.kind;
         let src = step.item.src;
@@ -5323,6 +5631,10 @@ impl AppState {
             self.jump_quick_access(kind, tx);
             return true;
         }
+        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'z') {
+            self.trigger_redo(tx);
+            return true;
+        }
         if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'r') {
             self.refresh_both_panes(tx);
             return true;
@@ -5385,6 +5697,10 @@ impl AppState {
         }
         if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'l') {
             self.open_path_jump(tx);
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'z') {
+            self.trigger_undo(tx);
             return true;
         }
         if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'a') {
@@ -5567,6 +5883,61 @@ fn popup_item(id: &str, title: impl Into<String>, shortcut: Option<&str>) -> Pop
         item = item.key_equivalent(parsed);
     }
     item
+}
+
+fn format_history_busy_notice(direction: UndoDirection, entry: &UndoEntry) -> String {
+    let verb = direction.progressive();
+    match entry {
+        UndoEntry::Move(records) => match records.as_slice() {
+            [only] => {
+                let path = match direction {
+                    UndoDirection::Undo => &only.dst,
+                    UndoDirection::Redo => &only.src,
+                };
+                format!("{verb} move of \"{}\"…", path_display_name(path))
+            }
+            many => format!("{verb} move of {} items…", many.len()),
+        },
+        UndoEntry::Rename { old_path, new_path } => {
+            let path = match direction {
+                UndoDirection::Undo => new_path,
+                UndoDirection::Redo => old_path,
+            };
+            format!("{verb} rename of \"{}\"…", path_display_name(path))
+        }
+        UndoEntry::CreateFolder { path } => {
+            format!("{verb} new folder \"{}\"…", path_display_name(path))
+        }
+    }
+}
+
+fn format_history_move_failure(direction: UndoDirection, failures: &[HistoryFailure]) -> String {
+    match failures {
+        [] => format!("Could not {} move", direction.infinitive()),
+        [single] => single.message.clone(),
+        [first, ..] => format!(
+            "Could not {} move ({} failed: {})",
+            direction.infinitive(),
+            failures.len(),
+            first.message
+        ),
+    }
+}
+
+fn format_partial_history_move_summary(
+    direction: UndoDirection,
+    moved_count: usize,
+    failures: &[HistoryFailure],
+) -> String {
+    let past = direction.past_tense();
+    let noun = if moved_count == 1 { "item" } else { "items" };
+    let first_err = failures
+        .first()
+        .map_or("unknown error", |f| f.message.as_str());
+    format!(
+        "{past} move of {moved_count} {noun} ({} failed: {first_err})",
+        failures.len()
+    )
 }
 
 fn format_batch_transfer_summary(progress: &BatchProgress, last_dst_name: Option<&str>) -> String {
@@ -10528,6 +10899,512 @@ mod tests {
         assert_eq!(
             state_store::load_from_path(&state_file).terminal_app,
             TerminalPreference::Custom(custom_app)
+        );
+    }
+
+    #[test]
+    fn undo_history_enforces_cap_records_safe_mixed_batch_moves_and_clears_redo_on_mutations() {
+        let (_root, left, right) = temp_workspace("undo-recording");
+        let a = left.join("a.txt");
+        let b = left.join("b.txt");
+        let c = left.join("c.txt");
+        std::fs::write(&a, b"a").expect("write a");
+        std::fs::write(&b, b"b").expect("write b");
+        std::fs::write(&c, b"c").expect("write c");
+        // Pre-populate b.txt in right so batch move triggers a conflict on b.
+        std::fs::write(right.join("b.txt"), b"old b").expect("write old b");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+        rt.state.left.select_all();
+        rt.update(|s, tx| s.trigger_cross_pane_transfer(TransferKind::Move, tx));
+        assert!(rt.state.pending_conflict.is_some());
+        // Overwrite b.txt -> c.txt moves cleanly -> recorded batch should contain only a and c.
+        rt.update(|s, tx| s.resolve_conflict(ConflictResolution::Overwrite, tx));
+        assert!(rt.state.pending_conflict.is_none());
+        assert_eq!(rt.state.undo_stack.len(), 1);
+        assert_eq!(
+            rt.state.undo_stack.back(),
+            Some(&UndoEntry::Move(vec![
+                MoveRecord {
+                    src: a.clone(),
+                    dst: right.join("a.txt"),
+                },
+                MoveRecord {
+                    src: c.clone(),
+                    dst: right.join("c.txt"),
+                },
+            ]))
+        );
+
+        // Mid-batch cancel after a safe move still records the completed move.
+        let d = left.join("d.txt");
+        let e = left.join("e.txt");
+        std::fs::write(&d, b"d").expect("write d");
+        std::fs::write(&e, b"e").expect("write e");
+        std::fs::write(right.join("e.txt"), b"old e").expect("write old e");
+        rt.update(|s, tx| s.refresh_pane(PaneSide::Left, None, tx));
+        rt.state.left.select_all();
+        rt.update(|s, tx| s.trigger_cross_pane_transfer(TransferKind::Move, tx));
+        assert!(rt.state.pending_conflict.is_some());
+        rt.state.cancel_conflict();
+        assert_eq!(rt.state.undo_stack.len(), 2);
+        assert_eq!(
+            rt.state.undo_stack.back(),
+            Some(&UndoEntry::Move(vec![MoveRecord {
+                src: d.clone(),
+                dst: right.join("d.txt"),
+            }]))
+        );
+
+        // Copy and Trash clear redo_stack without adding to undo_stack.
+        rt.state.redo_stack.push(UndoEntry::CreateFolder {
+            path: left.join("ghost"),
+        });
+        rt.update(|s, tx| {
+            s.finish_op_outcome(
+                OpOutcome::Transferred {
+                    kind: TransferKind::Copy,
+                    src: e.clone(),
+                    dst: right.join("e 2.txt"),
+                    overwritten: false,
+                },
+                tx,
+            )
+        });
+        assert!(rt.state.redo_stack.is_empty());
+        assert_eq!(rt.state.undo_stack.len(), 2);
+
+        rt.state.redo_stack.push(UndoEntry::CreateFolder {
+            path: left.join("ghost2"),
+        });
+        // Empty TrashedBatch does not clear redo_stack; non-empty TrashedBatch does.
+        rt.update(|s, tx| {
+            s.finish_op_outcome(
+                OpOutcome::TrashedBatch {
+                    trashed: Vec::new(),
+                    errors: vec!["not found".to_owned()],
+                },
+                tx,
+            )
+        });
+        assert_eq!(rt.state.redo_stack.len(), 1);
+        rt.update(|s, tx| {
+            s.finish_op_outcome(
+                OpOutcome::TrashedBatch {
+                    trashed: vec![e.clone()],
+                    errors: Vec::new(),
+                },
+                tx,
+            )
+        });
+        assert!(rt.state.redo_stack.is_empty());
+
+        // Stack cap evicts oldest entry beyond MAX_UNDO_HISTORY.
+        rt.state.undo_stack.clear();
+        for i in 0..(MAX_UNDO_HISTORY + 5) {
+            rt.state.push_undo_entry(UndoEntry::CreateFolder {
+                path: left.join(format!("dir-{i}")),
+            });
+        }
+        assert_eq!(rt.state.undo_stack.len(), MAX_UNDO_HISTORY);
+        assert_eq!(
+            rt.state.undo_stack.front(),
+            Some(&UndoEntry::CreateFolder {
+                path: left.join("dir-5"),
+            })
+        );
+        assert_eq!(
+            rt.state.undo_stack.back(),
+            Some(&UndoEntry::CreateFolder {
+                path: left.join(format!("dir-{}", MAX_UNDO_HISTORY + 4)),
+            })
+        );
+    }
+
+    #[test]
+    fn trigger_undo_and_redo_handle_move_keep_both_batch_rename_and_new_folder() {
+        let (_root, left, right) = temp_workspace("undo-redo-roundtrip");
+        let report = left.join("report.txt");
+        let existing = right.join("report.txt");
+        std::fs::write(&report, b"new report").expect("write report");
+        std::fs::write(&existing, b"existing report").expect("write existing");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+
+        // Empty stacks report concise notices without mutating anything.
+        rt.update(|s, tx| s.trigger_undo(tx));
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Nothing to undo"));
+        rt.update(|s, tx| s.trigger_redo(tx));
+        assert_eq!(rt.state.status_notice.as_deref(), Some("Nothing to redo"));
+
+        // 1. Keep Both move -> Undo restores original name, Redo restores Keep Both destination.
+        rt.state.left.selected = entry_index(&rt.state.left, "report.txt");
+        rt.update(|s, tx| s.trigger_cross_pane_transfer(TransferKind::Move, tx));
+        assert!(rt.state.pending_conflict.is_some());
+        rt.update(|s, tx| s.resolve_conflict(ConflictResolution::KeepBoth, tx));
+        let kept_dst = right.join("report 2.txt");
+        assert!(kept_dst.exists() && !report.exists());
+
+        rt.update(|s, tx| s.trigger_undo(tx));
+        assert!(report.exists() && !kept_dst.exists());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("report.txt")
+        );
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Undid move of \"report.txt\"")
+        );
+
+        rt.update(|s, tx| s.trigger_redo(tx));
+        assert!(!report.exists() && kept_dst.exists());
+        assert_eq!(
+            rt.state.right.selected_entry().map(|e| e.name.as_str()),
+            Some("report 2.txt")
+        );
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Redid move of \"report 2.txt\"")
+        );
+
+        // 2. Batch move -> Undo & Redo as a single step.
+        let one = left.join("one.txt");
+        let two = left.join("two.txt");
+        std::fs::write(&one, b"1").expect("write one");
+        std::fs::write(&two, b"2").expect("write two");
+        rt.update(|s, tx| s.refresh_pane(PaneSide::Left, None, tx));
+        rt.state.left.select_all();
+        rt.update(|s, tx| s.trigger_cross_pane_transfer(TransferKind::Move, tx));
+        assert!(right.join("one.txt").exists() && right.join("two.txt").exists());
+
+        rt.update(|s, tx| s.trigger_undo(tx));
+        assert!(one.exists() && two.exists());
+        assert!(!right.join("one.txt").exists() && !right.join("two.txt").exists());
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Undid move of 2 items")
+        );
+
+        rt.update(|s, tx| s.trigger_redo(tx));
+        assert!(right.join("one.txt").exists() && right.join("two.txt").exists());
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Redid move of 2 items")
+        );
+
+        // 3. Inline rename (including APFS case-only rename) -> Undo & Redo.
+        let note = left.join("notes.md");
+        std::fs::write(&note, b"hello").expect("write notes");
+        rt.update(|s, tx| s.refresh_pane(PaneSide::Left, Some("notes.md".to_owned()), tx));
+        rt.update(|s, tx| {
+            let outcome = ops::execute_rename(&note, "NOTES.md");
+            s.finish_op_outcome(outcome, tx);
+        });
+        rt.update(|s, tx| s.trigger_undo(tx));
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Undid rename to \"notes.md\"")
+        );
+        rt.update(|s, tx| s.trigger_redo(tx));
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Redid rename to \"NOTES.md\"")
+        );
+
+        // 4. New folder -> Undo removes empty dir, Redo recreates and selects it.
+        rt.update(|s, tx| {
+            let outcome = ops::execute_create_folder(&left, "scratch");
+            s.finish_op_outcome(outcome, tx);
+        });
+        let scratch = left.join("scratch");
+        assert!(scratch.is_dir());
+
+        rt.update(|s, tx| s.trigger_undo(tx));
+        assert!(!scratch.exists());
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Undid new folder \"scratch\"")
+        );
+
+        rt.update(|s, tx| s.trigger_redo(tx));
+        assert!(scratch.is_dir());
+        assert_eq!(
+            rt.state.left.selected_entry().map(|e| e.name.as_str()),
+            Some("scratch")
+        );
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Redid new folder \"scratch\"")
+        );
+    }
+
+    #[test]
+    fn trigger_undo_retention_policy_handles_collision_retry_stale_drop_partial_batch_and_guards() {
+        let (_root, left, right) = temp_workspace("undo-retention");
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+
+        // Push an earlier valid entry (folder1), then a newer entry (folder2) that gets externally deleted.
+        let folder1 = left.join("folder1");
+        let folder2 = left.join("folder2");
+        rt.update(|s, tx| {
+            let o1 = ops::execute_create_folder(&left, "folder1");
+            s.finish_op_outcome(o1, tx);
+            let o2 = ops::execute_create_folder(&left, "folder2");
+            s.finish_op_outcome(o2, tx);
+        });
+        assert_eq!(rt.state.undo_stack.len(), 2);
+
+        // Externally remove folder2 -> Undo drops stale folder2 (Unrecoverable), leaving folder1 reachable.
+        std::fs::remove_dir(&folder2).expect("externally remove folder2");
+        rt.update(|s, tx| s.trigger_undo(tx));
+        assert_eq!(rt.state.undo_stack.len(), 1);
+        assert!(rt.state.redo_stack.is_empty());
+
+        // Put a file inside folder1 -> Undo refuses as Retryable and retains folder1 on undo_stack.
+        let child = folder1.join("inside.txt");
+        std::fs::write(&child, b"keep").expect("write child");
+        rt.update(|s, tx| s.trigger_undo(tx));
+        assert!(folder1.is_dir() && child.exists());
+        assert_eq!(rt.state.undo_stack.len(), 1);
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("not empty"))
+        );
+
+        // Remove child and retry Undo -> succeeds cleanly now!
+        std::fs::remove_file(&child).expect("remove child");
+        rt.update(|s, tx| s.trigger_undo(tx));
+        assert!(!folder1.exists());
+        assert!(rt.state.undo_stack.is_empty());
+        assert_eq!(rt.state.redo_stack.len(), 1);
+
+        // Collision on Redo retains entry; clearing collision lets retry succeed.
+        std::fs::write(&folder1, b"blocker").expect("create blocker");
+        rt.update(|s, tx| s.trigger_redo(tx));
+        assert_eq!(rt.state.redo_stack.len(), 1);
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("already exists"))
+        );
+        std::fs::remove_file(&folder1).expect("clear blocker");
+        rt.update(|s, tx| s.trigger_redo(tx));
+        assert!(folder1.is_dir());
+        assert!(rt.state.redo_stack.is_empty());
+
+        // Partial batch move Undo pushes only the actually moved subset onto redo_stack.
+        let p1_src = left.join("p1.txt");
+        let p2_src = left.join("p2.txt");
+        let p1_dst = right.join("p1.txt");
+        let p2_dst = right.join("p2.txt");
+        std::fs::write(&p1_dst, b"1").expect("write p1_dst");
+        std::fs::write(&p2_dst, b"2").expect("write p2_dst");
+        std::fs::write(&p1_src, b"collision").expect("write p1 collision");
+        rt.state.undo_stack.push_back(UndoEntry::Move(vec![
+            MoveRecord {
+                src: p1_src.clone(),
+                dst: p1_dst.clone(),
+            },
+            MoveRecord {
+                src: p2_src.clone(),
+                dst: p2_dst.clone(),
+            },
+        ]));
+        rt.update(|s, tx| s.trigger_undo(tx));
+        assert!(p2_src.exists() && !p2_dst.exists());
+        assert!(p1_dst.exists());
+        assert_eq!(
+            rt.state.redo_stack.last(),
+            Some(&UndoEntry::Move(vec![MoveRecord {
+                src: p2_src,
+                dst: p2_dst,
+            }]))
+        );
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("1 item") && n.contains("1 failed"))
+        );
+
+        // Busy guard and active conflict guard prevent overlapping Undo/Redo.
+        rt.state.active_op = Some(ActiveOp::single());
+        let before_undo = rt.state.undo_stack.len();
+        rt.update(|s, tx| s.trigger_undo(tx));
+        assert_eq!(rt.state.undo_stack.len(), before_undo);
+        assert_eq!(
+            rt.state.status_notice.as_deref(),
+            Some("Another file operation is in progress")
+        );
+        rt.state.active_op = None;
+
+        rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
+            kind: TransferKind::Copy,
+            src: left.join("x"),
+            dst_dir: right.clone(),
+            target_name: "x".to_owned(),
+            allow_overwrite: true,
+        }));
+        let before_redo = rt.state.redo_stack.len();
+        rt.update(|s, tx| s.trigger_redo(tx));
+        assert_eq!(rt.state.redo_stack.len(), before_redo);
+    }
+
+    #[test]
+    fn cmd_z_and_shift_cmd_z_invoke_undo_redo_and_yield_to_focused_text_inputs() {
+        let (_root, left, right) = temp_workspace("undo-shortcuts");
+        let file = left.join("alpha.txt");
+        std::fs::write(&file, b"hello").expect("write alpha");
+
+        let mut rt = runtime_with_view(real_dir_state(&left, &right));
+        rt.state.left.selected = entry_index(&rt.state.left, "alpha.txt");
+
+        // Move via F6 -> Undo via Cmd+Z -> Redo via Shift+Cmd+Z.
+        send_key(&mut rt, Key::Function(6), Mods::default());
+        assert!(!file.exists() && right.join("alpha.txt").exists());
+        assert_eq!(rt.state.undo_stack.len(), 1);
+
+        send_key(&mut rt, Key::Command('z'), Mods::CMD);
+        assert!(file.exists() && !right.join("alpha.txt").exists());
+        assert_eq!(rt.state.undo_stack.len(), 0);
+        assert_eq!(rt.state.redo_stack.len(), 1);
+
+        send_key(&mut rt, Key::Command('z'), Mods::CMD | Mods::SHIFT);
+        assert!(!file.exists() && right.join("alpha.txt").exists());
+        assert_eq!(rt.state.undo_stack.len(), 1);
+        assert_eq!(rt.state.redo_stack.len(), 0);
+
+        // Open inline rename on the moved file (in right pane) -> focused text input must receive
+        // Cmd+Z / Shift+Cmd+Z instead of triggering file-operation Undo/Redo.
+        send_key(&mut rt, Key::Tab, Mods::default());
+        rt.state.right.selected = entry_index(&rt.state.right, "alpha.txt");
+        send_key(&mut rt, Key::Function(2), Mods::default());
+        assert!(rt.state.rename.is_some());
+        send_key(&mut rt, Key::Command('z'), Mods::CMD);
+        send_key(&mut rt, Key::Command('z'), Mods::CMD | Mods::SHIFT);
+        assert!(!file.exists() && right.join("alpha.txt").exists());
+        assert_eq!(rt.state.undo_stack.len(), 1);
+        send_key(&mut rt, Key::Escape, Mods::default());
+        assert!(rt.state.rename.is_none());
+
+        // Open path jump (Cmd+L) -> focused text input isolates Cmd+Z.
+        send_key(&mut rt, Key::Command('l'), Mods::CMD);
+        assert!(rt.state.path_jump.is_some());
+        send_key(&mut rt, Key::Command('z'), Mods::CMD);
+        assert!(!file.exists() && right.join("alpha.txt").exists());
+        assert_eq!(rt.state.undo_stack.len(), 1);
+        send_key(&mut rt, Key::Escape, Mods::default());
+        assert!(rt.state.path_jump.is_none());
+
+        // Open quick filter (Cmd+F) -> focused text input isolates Cmd+Z.
+        send_key(&mut rt, Key::Command('f'), Mods::CMD);
+        assert!(rt.state.right.filter_open);
+        send_key(&mut rt, Key::Command('z'), Mods::CMD);
+        assert!(!file.exists() && right.join("alpha.txt").exists());
+        assert_eq!(rt.state.undo_stack.len(), 1);
+        send_key(&mut rt, Key::Escape, Mods::default());
+
+        // Closing filter restores normal capture so Cmd+Z undoes the move again.
+        send_key(&mut rt, Key::Command('z'), Mods::CMD);
+        assert!(file.exists() && !right.join("alpha.txt").exists());
+        assert_eq!(rt.state.redo_stack.len(), 1);
+    }
+
+    #[test]
+    fn standard_undo_state_tracks_history_titles_and_disables_when_empty_busy_or_modal() {
+        let (_guard, left, right) = temp_workspace("undo_menu_state");
+        let file = left.join("notes.md");
+        std::fs::write(&file, b"hello").expect("write notes.md");
+
+        let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+
+        // Initially both Undo and Redo are disabled with default titles.
+        assert_eq!(
+            rt.state.standard_undo_state(),
+            StandardUndoState {
+                undo: StandardUndoItem::disabled(),
+                redo: StandardUndoItem::disabled(),
+            }
+        );
+
+        // After moving notes.md, Undo shows Finder-style title and Redo stays disabled.
+        send_key(&mut rt, Key::Function(6), Mods::default());
+        assert_eq!(
+            rt.state.standard_undo_state(),
+            StandardUndoState {
+                undo: StandardUndoItem::enabled_with_title("Undo Move \"notes.md\""),
+                redo: StandardUndoItem::disabled(),
+            }
+        );
+
+        // While busy or displaying modals, both Undo and Redo are disabled.
+        rt.state.active_op = Some(ActiveOp::single());
+        assert_eq!(
+            rt.state.standard_undo_state(),
+            StandardUndoState {
+                undo: StandardUndoItem::disabled(),
+                redo: StandardUndoItem::disabled(),
+            }
+        );
+        rt.state.active_op = None;
+
+        rt.state.open_bookmarks_popover_with_items(Vec::new());
+        assert_eq!(
+            rt.state.standard_undo_state(),
+            StandardUndoState {
+                undo: StandardUndoItem::disabled(),
+                redo: StandardUndoItem::disabled(),
+            }
+        );
+        rt.state.close_bookmarks_popover();
+
+        rt.state.open_terminal_picker_with_items(Vec::new());
+        assert_eq!(
+            rt.state.standard_undo_state(),
+            StandardUndoState {
+                undo: StandardUndoItem::disabled(),
+                redo: StandardUndoItem::disabled(),
+            }
+        );
+        rt.state.close_terminal_picker();
+
+        rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
+            kind: TransferKind::Move,
+            src: right.join("notes.md"),
+            dst_dir: left.clone(),
+            target_name: "notes.md".to_owned(),
+            allow_overwrite: true,
+        }));
+        assert_eq!(
+            rt.state.standard_undo_state(),
+            StandardUndoState {
+                undo: StandardUndoItem::disabled(),
+                redo: StandardUndoItem::disabled(),
+            }
+        );
+        rt.state.pending_conflict = None;
+
+        // After Undo, Undo is disabled and Redo shows Finder-style title.
+        send_key(&mut rt, Key::Command('z'), Mods::CMD);
+        assert_eq!(
+            rt.state.standard_undo_state(),
+            StandardUndoState {
+                undo: StandardUndoItem::disabled(),
+                redo: StandardUndoItem::enabled_with_title("Redo Move \"notes.md\""),
+            }
+        );
+
+        // After Redo, Undo is enabled again and Redo is disabled.
+        send_key(&mut rt, Key::Command('z'), Mods::CMD | Mods::SHIFT);
+        assert_eq!(
+            rt.state.standard_undo_state(),
+            StandardUndoState {
+                undo: StandardUndoItem::enabled_with_title("Undo Move \"notes.md\""),
+                redo: StandardUndoItem::disabled(),
+            }
         );
     }
 }

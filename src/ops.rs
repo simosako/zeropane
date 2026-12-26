@@ -90,6 +90,150 @@ pub enum TransferPlan {
     Invalid(String),
 }
 
+/// A completed non-overwritten move pairing original source and actual destination paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveRecord {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+}
+
+/// Maximum visible character count for an item name embedded in an `Edit -> Undo` / `Redo` title.
+const MAX_MENU_ENTRY_NAME_CHARS: usize = 40;
+
+/// Truncates `name` to at most `max_chars` Unicode scalar values, appending `…` when truncated.
+fn truncate_menu_name(name: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = name.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_none() {
+        prefix
+    } else {
+        let shortened: String = name.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{shortened}…")
+    }
+}
+
+/// Reversible file operation recorded in the in-memory undo/redo history stacks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UndoEntry {
+    /// One or more non-overwritten move transfers in forward execution order.
+    Move(Vec<MoveRecord>),
+    /// An in-place rename from `old_path` to `new_path`.
+    Rename {
+        old_path: PathBuf,
+        new_path: PathBuf,
+    },
+    /// A newly created directory at `path`.
+    CreateFolder { path: PathBuf },
+}
+
+impl UndoEntry {
+    /// Formats a Finder-style native macOS `Edit -> Undo` / `Edit -> Redo` menu item title
+    /// (for example, `Undo Move "notes.md"`, `Undo Move 3 items`, `Undo Rename "report.md"`,
+    /// or `Undo New Folder "Archive"`).
+    #[must_use]
+    pub fn menu_title(&self, direction: UndoDirection) -> String {
+        let verb = match direction {
+            UndoDirection::Undo => "Undo",
+            UndoDirection::Redo => "Redo",
+        };
+        match self {
+            Self::Move(items) => match items.as_slice() {
+                [] => verb.to_owned(),
+                [only] => {
+                    let name = truncate_menu_name(
+                        &entry_display_name(&only.dst),
+                        MAX_MENU_ENTRY_NAME_CHARS,
+                    );
+                    format!("{verb} Move \"{name}\"")
+                }
+                many => format!("{verb} Move {} items", many.len()),
+            },
+            Self::Rename { new_path, .. } => {
+                let name =
+                    truncate_menu_name(&entry_display_name(new_path), MAX_MENU_ENTRY_NAME_CHARS);
+                format!("{verb} Rename \"{name}\"")
+            }
+            Self::CreateFolder { path } => {
+                let name = truncate_menu_name(&entry_display_name(path), MAX_MENU_ENTRY_NAME_CHARS);
+                format!("{verb} New Folder \"{name}\"")
+            }
+        }
+    }
+}
+
+/// Direction in which a history entry is applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndoDirection {
+    Undo,
+    Redo,
+}
+
+impl UndoDirection {
+    /// Progressive verb for busy status notices (`"Undoing"` / `"Redoing"`).
+    #[must_use]
+    pub const fn progressive(self) -> &'static str {
+        match self {
+            Self::Undo => "Undoing",
+            Self::Redo => "Redoing",
+        }
+    }
+
+    /// Past-tense verb for completion notices (`"Undid"` / `"Redid"`).
+    #[must_use]
+    pub const fn past_tense(self) -> &'static str {
+        match self {
+            Self::Undo => "Undid",
+            Self::Redo => "Redid",
+        }
+    }
+
+    /// Lowercase infinitive verb for error messages (`"undo"` / `"redo"`).
+    #[must_use]
+    pub const fn infinitive(self) -> &'static str {
+        match self {
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+        }
+    }
+}
+
+/// Classification of an undo/redo failure determining stack retention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryFailureKind {
+    /// Blocker can be resolved by the user (e.g., destination collision or non-empty folder).
+    Retryable,
+    /// Entry is permanently stale (e.g., source or required parent directory no longer exists).
+    Unrecoverable,
+}
+
+/// A single failure encountered while executing an undo/redo history entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryFailure {
+    pub kind: HistoryFailureKind,
+    pub message: String,
+}
+
+/// Outcome returned from an off-thread undo or redo execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryOutcome {
+    /// Move undo/redo result with successfully moved items in forward order and any item failures.
+    Moved {
+        moved: Vec<MoveRecord>,
+        failures: Vec<HistoryFailure>,
+    },
+    /// Rename undo/redo completed cleanly from `from` to `to`.
+    Renamed { from: PathBuf, to: PathBuf },
+    /// Empty folder was removed (Undo of `CreateFolder`).
+    RemovedFolder { path: PathBuf },
+    /// Folder was recreated (Redo of `CreateFolder`).
+    RecreatedFolder { path: PathBuf },
+    /// Single-item history operation failed without mutating the filesystem.
+    Failed(HistoryFailure),
+}
+
 /// Outcome returned from an off-thread file operation worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpOutcome {
@@ -98,6 +242,8 @@ pub enum OpOutcome {
         kind: TransferKind,
         src: PathBuf,
         dst: PathBuf,
+        /// `true` when this transfer replaced a pre-existing destination via `Overwrite`.
+        overwritten: bool,
     },
     /// Entry was moved to the macOS Trash cleanly.
     Trashed { path: PathBuf },
@@ -408,6 +554,294 @@ pub fn execute_transfer(
     }
 }
 
+/// Executes a recorded undo or redo history entry off the UI thread with strict non-destructive
+/// safety guards (no overwrites, no auto-renaming, no missing-parent creation, and no recursive
+/// directory deletion).
+#[must_use]
+pub fn execute_history_entry(direction: UndoDirection, entry: &UndoEntry) -> HistoryOutcome {
+    match entry {
+        UndoEntry::Move(records) => execute_history_moves(direction, records),
+        UndoEntry::Rename { old_path, new_path } => {
+            let (from, to) = match direction {
+                UndoDirection::Undo => (new_path.as_path(), old_path.as_path()),
+                UndoDirection::Redo => (old_path.as_path(), new_path.as_path()),
+            };
+            execute_history_rename(direction, from, to)
+        }
+        UndoEntry::CreateFolder { path } => match direction {
+            UndoDirection::Undo => execute_undo_create_folder(path),
+            UndoDirection::Redo => execute_redo_create_folder(path),
+        },
+    }
+}
+
+fn execute_history_moves(direction: UndoDirection, records: &[MoveRecord]) -> HistoryOutcome {
+    let mut moved = Vec::with_capacity(records.len());
+    let mut failures = Vec::new();
+
+    match direction {
+        UndoDirection::Undo => {
+            for record in records.iter().rev() {
+                match execute_history_move_step(direction, &record.dst, &record.src) {
+                    Ok(()) => moved.push(record.clone()),
+                    Err(failure) => failures.push(failure),
+                }
+            }
+            // Restore forward execution order so `moved` can be pushed directly onto `redo_stack`.
+            moved.reverse();
+        }
+        UndoDirection::Redo => {
+            for record in records {
+                match execute_history_move_step(direction, &record.src, &record.dst) {
+                    Ok(()) => moved.push(record.clone()),
+                    Err(failure) => failures.push(failure),
+                }
+            }
+        }
+    }
+
+    HistoryOutcome::Moved { moved, failures }
+}
+
+fn execute_history_move_step(
+    direction: UndoDirection,
+    from: &Path,
+    to: &Path,
+) -> Result<(), HistoryFailure> {
+    let verb = direction.infinitive();
+    let from_name = entry_display_name(from);
+    let from_meta = fs::symlink_metadata(from).map_err(|err| HistoryFailure {
+        kind: if err.kind() == io::ErrorKind::NotFound {
+            HistoryFailureKind::Unrecoverable
+        } else {
+            HistoryFailureKind::Retryable
+        },
+        message: format!(
+            "Cannot {verb} move of \"{from_name}\": {}",
+            concise_io_error(&err)
+        ),
+    })?;
+
+    let parent = to.parent().ok_or_else(|| HistoryFailure {
+        kind: HistoryFailureKind::Unrecoverable,
+        message: format!("Cannot {verb} move of \"{from_name}\": parent folder unavailable"),
+    })?;
+    verify_target_parent_dir(parent, verb, "move", &from_name)?;
+
+    if from_meta.file_type().is_dir() {
+        let canon_from = fs::canonicalize(from).unwrap_or_else(|_| from.to_path_buf());
+        let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        if canon_parent == canon_from || canon_parent.starts_with(&canon_from) {
+            return Err(HistoryFailure {
+                kind: HistoryFailureKind::Unrecoverable,
+                message: format!("Cannot {verb} move of \"{from_name}\" into itself"),
+            });
+        }
+    }
+
+    if is_distinct_existing_entry(&from_meta, to) {
+        return Err(HistoryFailure {
+            kind: HistoryFailureKind::Retryable,
+            message: format!("\"{}\" already exists", entry_display_name(to)),
+        });
+    }
+
+    move_entry(from, to).map_err(|err| HistoryFailure {
+        kind: if err.kind() == io::ErrorKind::NotFound {
+            HistoryFailureKind::Unrecoverable
+        } else {
+            HistoryFailureKind::Retryable
+        },
+        message: format!(
+            "Cannot {verb} move of \"{from_name}\": {}",
+            concise_io_error(&err)
+        ),
+    })
+}
+
+fn execute_history_rename(direction: UndoDirection, from: &Path, to: &Path) -> HistoryOutcome {
+    let verb = direction.infinitive();
+    let from_name = entry_display_name(from);
+    let from_meta = match fs::symlink_metadata(from) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return HistoryOutcome::Failed(HistoryFailure {
+                kind: if err.kind() == io::ErrorKind::NotFound {
+                    HistoryFailureKind::Unrecoverable
+                } else {
+                    HistoryFailureKind::Retryable
+                },
+                message: format!(
+                    "Cannot {verb} rename of \"{from_name}\": {}",
+                    concise_io_error(&err)
+                ),
+            });
+        }
+    };
+
+    let Some(parent) = to.parent() else {
+        return HistoryOutcome::Failed(HistoryFailure {
+            kind: HistoryFailureKind::Unrecoverable,
+            message: format!("Cannot {verb} rename of \"{from_name}\": parent folder unavailable"),
+        });
+    };
+    if let Err(failure) = verify_target_parent_dir(parent, verb, "rename", &from_name) {
+        return HistoryOutcome::Failed(failure);
+    }
+
+    if is_distinct_existing_entry(&from_meta, to) {
+        return HistoryOutcome::Failed(HistoryFailure {
+            kind: HistoryFailureKind::Retryable,
+            message: format!("\"{}\" already exists", entry_display_name(to)),
+        });
+    }
+
+    match fs::rename(from, to) {
+        Ok(()) => HistoryOutcome::Renamed {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        },
+        Err(err) => HistoryOutcome::Failed(HistoryFailure {
+            kind: if err.kind() == io::ErrorKind::NotFound {
+                HistoryFailureKind::Unrecoverable
+            } else {
+                HistoryFailureKind::Retryable
+            },
+            message: format!(
+                "Cannot {verb} rename of \"{from_name}\": {}",
+                concise_io_error(&err)
+            ),
+        }),
+    }
+}
+
+fn execute_undo_create_folder(path: &Path) -> HistoryOutcome {
+    let name = entry_display_name(path);
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Unrecoverable,
+                message: format!("Cannot undo new folder \"{name}\": no longer a folder"),
+            });
+        }
+        Err(err) => {
+            return HistoryOutcome::Failed(HistoryFailure {
+                kind: if err.kind() == io::ErrorKind::NotFound {
+                    HistoryFailureKind::Unrecoverable
+                } else {
+                    HistoryFailureKind::Retryable
+                },
+                message: format!(
+                    "Cannot undo new folder \"{name}\": {}",
+                    concise_io_error(&err)
+                ),
+            });
+        }
+    }
+
+    match fs::remove_dir(path) {
+        Ok(()) => HistoryOutcome::RemovedFolder {
+            path: path.to_path_buf(),
+        },
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
+            ) =>
+        {
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                message: format!("Cannot undo new folder \"{name}\": folder is not empty"),
+            })
+        }
+        Err(err) => HistoryOutcome::Failed(HistoryFailure {
+            kind: if err.kind() == io::ErrorKind::NotFound {
+                HistoryFailureKind::Unrecoverable
+            } else {
+                HistoryFailureKind::Retryable
+            },
+            message: format!(
+                "Cannot undo new folder \"{name}\": {}",
+                concise_io_error(&err)
+            ),
+        }),
+    }
+}
+
+fn execute_redo_create_folder(path: &Path) -> HistoryOutcome {
+    let name = entry_display_name(path);
+    let Some(parent) = path.parent() else {
+        return HistoryOutcome::Failed(HistoryFailure {
+            kind: HistoryFailureKind::Unrecoverable,
+            message: format!("Cannot redo new folder \"{name}\": parent folder unavailable"),
+        });
+    };
+    if let Err(failure) = verify_target_parent_dir(parent, "redo", "new folder", &name) {
+        return HistoryOutcome::Failed(failure);
+    }
+
+    if fs::symlink_metadata(path).is_ok() {
+        return HistoryOutcome::Failed(HistoryFailure {
+            kind: HistoryFailureKind::Retryable,
+            message: format!("\"{name}\" already exists"),
+        });
+    }
+
+    match fs::create_dir(path) {
+        Ok(()) => HistoryOutcome::RecreatedFolder {
+            path: path.to_path_buf(),
+        },
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                message: format!("\"{name}\" already exists"),
+            })
+        }
+        Err(err) => HistoryOutcome::Failed(HistoryFailure {
+            kind: if err.kind() == io::ErrorKind::NotFound {
+                HistoryFailureKind::Unrecoverable
+            } else {
+                HistoryFailureKind::Retryable
+            },
+            message: format!(
+                "Cannot redo new folder \"{name}\": {}",
+                concise_io_error(&err)
+            ),
+        }),
+    }
+}
+
+fn verify_target_parent_dir(
+    parent: &Path,
+    verb: &str,
+    noun: &str,
+    item_name: &str,
+) -> Result<(), HistoryFailure> {
+    match fs::metadata(parent) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(HistoryFailure {
+            kind: HistoryFailureKind::Unrecoverable,
+            message: format!(
+                "Cannot {verb} {noun} \"{item_name}\": parent folder is not a directory"
+            ),
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(HistoryFailure {
+            kind: HistoryFailureKind::Unrecoverable,
+            message: format!(
+                "Cannot {verb} {noun} \"{item_name}\": parent folder no longer exists"
+            ),
+        }),
+        Err(err) => Err(HistoryFailure {
+            kind: HistoryFailureKind::Retryable,
+            message: format!(
+                "Cannot {verb} {noun} \"{item_name}\": {}",
+                concise_io_error(&err)
+            ),
+        }),
+    }
+}
+
 /// Moves `path` to the macOS Trash via `NSFileManager` (`DeleteMethod::NsFileManager`).
 #[must_use]
 pub fn trash_entry(path: &Path) -> OpOutcome {
@@ -497,6 +931,7 @@ fn perform_fresh_transfer(kind: TransferKind, src: &Path, dst: &Path) -> OpOutco
             kind,
             src: src.to_path_buf(),
             dst: dst.to_path_buf(),
+            overwritten: false,
         },
         Err(err) => OpOutcome::Error(format!(
             "Could not {} {}: {}",
@@ -539,6 +974,7 @@ fn perform_overwrite_transfer(
             kind,
             src: src.to_path_buf(),
             dst: target.to_path_buf(),
+            overwritten: true,
         },
         Err(err) => OpOutcome::Error(format!(
             "Could not overwrite {}: {}",
@@ -719,6 +1155,7 @@ fn concise_io_error(err: &io::Error) -> String {
         io::ErrorKind::NotFound => "not found".to_owned(),
         io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
         io::ErrorKind::AlreadyExists => "already exists".to_owned(),
+        io::ErrorKind::DirectoryNotEmpty => "folder is not empty".to_owned(),
         _ => err.to_string(),
     }
 }
@@ -776,6 +1213,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 src: src.clone(),
                 dst: right.join("script.sh"),
+                overwritten: false,
             }
         );
         assert!(src.exists());
@@ -800,6 +1238,7 @@ mod tests {
                 kind: TransferKind::Move,
                 src: movable.clone(),
                 dst: right.join("notes.md"),
+                overwritten: false,
             }
         );
         assert!(!movable.exists());
@@ -853,6 +1292,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 src: bundle,
                 dst: right.join("Demo 2.app"),
+                overwritten: false,
             }
         );
         assert!(right.join("Demo 2.app/Contents/Frameworks/A/bin").exists());
@@ -894,6 +1334,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 src: src.clone(),
                 dst: right.join("README 2.md"),
+                overwritten: false,
             }
         );
         assert_eq!(fs::read(&dst).expect("read old"), b"old version");
@@ -915,6 +1356,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 src: src.clone(),
                 dst: dst.clone(),
+                overwritten: true,
             }
         );
         assert_eq!(fs::read(&dst).expect("read overwritten"), b"new version");
@@ -1318,5 +1760,340 @@ mod tests {
             b"important",
             "cleanup on AlreadyExists must never delete pre-existing destination"
         );
+    }
+
+    #[test]
+    fn execute_history_entry_undoes_and_redoes_single_and_keep_both_moves() {
+        let ws = TestWorkspace::new("ops-history-move");
+        let src = ws.left.join("report.txt");
+        let existing = ws.right.join("report.txt");
+        fs::write(&src, b"moved payload").expect("write src");
+        fs::write(&existing, b"existing dst").expect("write existing");
+
+        let moved_out = execute_transfer(
+            TransferKind::Move,
+            &src,
+            &ws.right,
+            Some(ConflictResolution::KeepBoth),
+        );
+        let kept_dst = ws.right.join("report 2.txt");
+        assert_eq!(
+            moved_out,
+            OpOutcome::Transferred {
+                kind: TransferKind::Move,
+                src: src.clone(),
+                dst: kept_dst.clone(),
+                overwritten: false,
+            }
+        );
+
+        let entry = UndoEntry::Move(vec![MoveRecord {
+            src: src.clone(),
+            dst: kept_dst.clone(),
+        }]);
+
+        // Undo moves `report 2.txt` back to original `report.txt` without touching existing dst.
+        assert_eq!(
+            execute_history_entry(UndoDirection::Undo, &entry),
+            HistoryOutcome::Moved {
+                moved: vec![MoveRecord {
+                    src: src.clone(),
+                    dst: kept_dst.clone(),
+                }],
+                failures: Vec::new(),
+            }
+        );
+        assert_eq!(fs::read(&src).expect("restored src"), b"moved payload");
+        assert!(!kept_dst.exists());
+        assert_eq!(
+            fs::read(&existing).expect("existing intact"),
+            b"existing dst"
+        );
+
+        // Redo moves it back to `report 2.txt`.
+        assert_eq!(
+            execute_history_entry(UndoDirection::Redo, &entry),
+            HistoryOutcome::Moved {
+                moved: vec![MoveRecord {
+                    src: src.clone(),
+                    dst: kept_dst.clone(),
+                }],
+                failures: Vec::new(),
+            }
+        );
+        assert!(!src.exists());
+        assert_eq!(fs::read(&kept_dst).expect("redone dst"), b"moved payload");
+    }
+
+    #[test]
+    fn execute_history_entry_undoes_batch_move_in_reverse_order_and_handles_partial_failures() {
+        let ws = TestWorkspace::new("ops-history-batch");
+        let a_src = ws.left.join("a.txt");
+        let b_src = ws.left.join("b.txt");
+        let c_src = ws.left.join("c.txt");
+        let a_dst = ws.right.join("a.txt");
+        let b_dst = ws.right.join("b.txt");
+        let c_dst = ws.right.join("c.txt");
+
+        fs::write(&a_dst, b"alpha").expect("write a_dst");
+        fs::write(&b_dst, b"beta").expect("write b_dst");
+        // c_dst is intentionally missing (externally deleted -> Unrecoverable)
+        // a_src is occupied by a collision (Retryable)
+        fs::write(&a_src, b"blocker").expect("write blocker");
+
+        let entry = UndoEntry::Move(vec![
+            MoveRecord {
+                src: a_src.clone(),
+                dst: a_dst.clone(),
+            },
+            MoveRecord {
+                src: b_src.clone(),
+                dst: b_dst.clone(),
+            },
+            MoveRecord {
+                src: c_src.clone(),
+                dst: c_dst.clone(),
+            },
+        ]);
+
+        let out = execute_history_entry(UndoDirection::Undo, &entry);
+        match out {
+            HistoryOutcome::Moved { moved, failures } => {
+                assert_eq!(
+                    moved,
+                    vec![MoveRecord {
+                        src: b_src.clone(),
+                        dst: b_dst.clone(),
+                    }]
+                );
+                assert_eq!(failures.len(), 2);
+                // Reverse iteration hits c (Unrecoverable) first, then a (Retryable).
+                assert_eq!(failures[0].kind, HistoryFailureKind::Unrecoverable);
+                assert_eq!(failures[1].kind, HistoryFailureKind::Retryable);
+            }
+            other => panic!("expected partial Moved outcome, got {other:?}"),
+        }
+
+        assert_eq!(fs::read(&b_src).expect("b restored"), b"beta");
+        assert!(!b_dst.exists());
+        assert_eq!(fs::read(&a_src).expect("blocker preserved"), b"blocker");
+        assert_eq!(fs::read(&a_dst).expect("a_dst preserved"), b"alpha");
+    }
+
+    #[test]
+    fn execute_history_entry_handles_rename_case_only_and_collision_and_missing_parent() {
+        let root = TestDir::new("ops-history-rename");
+        let lower = root.join("readme.md");
+        let upper = root.join("README.md");
+        fs::write(&lower, b"doc").expect("write lower");
+
+        // Case-only rename on macOS APFS: Undo and Redo must succeed without false collision.
+        assert!(matches!(
+            execute_rename(&lower, "README.md"),
+            OpOutcome::Renamed { .. }
+        ));
+        let case_entry = UndoEntry::Rename {
+            old_path: lower.clone(),
+            new_path: upper.clone(),
+        };
+        assert_eq!(
+            execute_history_entry(UndoDirection::Undo, &case_entry),
+            HistoryOutcome::Renamed {
+                from: upper.clone(),
+                to: lower.clone(),
+            }
+        );
+        assert_eq!(
+            execute_history_entry(UndoDirection::Redo, &case_entry),
+            HistoryOutcome::Renamed {
+                from: lower.clone(),
+                to: upper.clone(),
+            }
+        );
+
+        // Collision on rename undo is Retryable and never overwrites.
+        let renamed = root.join("guide.md");
+        assert!(matches!(
+            execute_rename(&upper, "guide.md"),
+            OpOutcome::Renamed { .. }
+        ));
+        fs::write(&upper, b"collision").expect("create collision");
+        let rename_entry = UndoEntry::Rename {
+            old_path: upper.clone(),
+            new_path: renamed.clone(),
+        };
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Undo, &rename_entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                ref message,
+            }) if message.contains("already exists")
+        ));
+        assert_eq!(fs::read(&upper).expect("collision intact"), b"collision");
+        assert_eq!(fs::read(&renamed).expect("renamed intact"), b"doc");
+
+        // Missing source on rename undo is Unrecoverable.
+        fs::remove_file(&renamed).expect("delete renamed");
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Undo, &rename_entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Unrecoverable,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn execute_history_entry_handles_create_folder_empty_non_empty_collision_and_missing_parent() {
+        let root = TestDir::new("ops-history-folder");
+        let sub = root.join("parent");
+        fs::create_dir(&sub).expect("create parent");
+        let folder = sub.join("drafts");
+        assert!(matches!(
+            execute_create_folder(&sub, "drafts"),
+            OpOutcome::CreatedFolder { .. }
+        ));
+        let entry = UndoEntry::CreateFolder {
+            path: folder.clone(),
+        };
+
+        // Non-empty folder refuses removal as Retryable and keeps contents intact.
+        let child = folder.join("keep.txt");
+        fs::write(&child, b"important").expect("write child");
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Undo, &entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                ref message,
+            }) if message.contains("not empty")
+        ));
+        assert!(child.exists());
+
+        // Once emptied, Undo removes the folder cleanly.
+        fs::remove_file(&child).expect("remove child");
+        assert_eq!(
+            execute_history_entry(UndoDirection::Undo, &entry),
+            HistoryOutcome::RemovedFolder {
+                path: folder.clone(),
+            }
+        );
+        assert!(!folder.exists());
+
+        // Collision on Redo is Retryable.
+        fs::write(&folder, b"file in the way").expect("create colliding file");
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Redo, &entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                ref message,
+            }) if message.contains("already exists")
+        ));
+        fs::remove_file(&folder).expect("clear collision");
+
+        // Redo recreates the folder cleanly.
+        assert_eq!(
+            execute_history_entry(UndoDirection::Redo, &entry),
+            HistoryOutcome::RecreatedFolder {
+                path: folder.clone(),
+            }
+        );
+        assert!(folder.is_dir());
+
+        // Missing parent on Redo is Unrecoverable.
+        fs::remove_dir_all(&sub).expect("remove parent");
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Redo, &entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Unrecoverable,
+                ref message,
+            }) if message.contains("parent folder")
+        ));
+
+        // Missing folder on Undo is Unrecoverable.
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Undo, &entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Unrecoverable,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn undo_entry_menu_title_formats_finder_style_labels_and_truncates_long_names() {
+        let single_move = UndoEntry::Move(vec![MoveRecord {
+            src: PathBuf::from("/left/notes.md"),
+            dst: PathBuf::from("/right/notes.md"),
+        }]);
+        assert_eq!(
+            single_move.menu_title(UndoDirection::Undo),
+            "Undo Move \"notes.md\""
+        );
+        assert_eq!(
+            single_move.menu_title(UndoDirection::Redo),
+            "Redo Move \"notes.md\""
+        );
+
+        let batch_move = UndoEntry::Move(vec![
+            MoveRecord {
+                src: PathBuf::from("/left/a.txt"),
+                dst: PathBuf::from("/right/a.txt"),
+            },
+            MoveRecord {
+                src: PathBuf::from("/left/b.txt"),
+                dst: PathBuf::from("/right/b.txt"),
+            },
+            MoveRecord {
+                src: PathBuf::from("/left/c.txt"),
+                dst: PathBuf::from("/right/c.txt"),
+            },
+        ]);
+        assert_eq!(
+            batch_move.menu_title(UndoDirection::Undo),
+            "Undo Move 3 items"
+        );
+        assert_eq!(
+            batch_move.menu_title(UndoDirection::Redo),
+            "Redo Move 3 items"
+        );
+
+        let rename = UndoEntry::Rename {
+            old_path: PathBuf::from("/left/old.rs"),
+            new_path: PathBuf::from("/left/new.rs"),
+        };
+        assert_eq!(
+            rename.menu_title(UndoDirection::Undo),
+            "Undo Rename \"new.rs\""
+        );
+        assert_eq!(
+            rename.menu_title(UndoDirection::Redo),
+            "Redo Rename \"new.rs\""
+        );
+
+        let folder = UndoEntry::CreateFolder {
+            path: PathBuf::from("/left/Archive"),
+        };
+        assert_eq!(
+            folder.menu_title(UndoDirection::Undo),
+            "Undo New Folder \"Archive\""
+        );
+        assert_eq!(
+            folder.menu_title(UndoDirection::Redo),
+            "Redo New Folder \"Archive\""
+        );
+
+        // Long multibyte names truncate cleanly on character boundaries.
+        let long_name = "あ".repeat(50);
+        let long_folder = UndoEntry::CreateFolder {
+            path: PathBuf::from(format!("/left/{long_name}")),
+        };
+        let title = long_folder.menu_title(UndoDirection::Undo);
+        assert!(title.starts_with("Undo New Folder \""));
+        assert!(title.ends_with("…\""));
+        let inner = title
+            .strip_prefix("Undo New Folder \"")
+            .and_then(|s| s.strip_suffix('"'))
+            .expect("quoted inner name");
+        assert_eq!(inner.chars().count(), MAX_MENU_ENTRY_NAME_CHARS);
     }
 }
