@@ -1,13 +1,13 @@
 //! Opposite-pane Quick Look preview lifecycle, media/PDF controls, and image cache polling.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
 
 use rune::{ImageCache, ImageLimits, Player, PlayerState, Tx};
 use rune_kit_core::diff::DiffMode;
 
-use crate::fs::EntryKind;
+use crate::fs::{DirEntry, EntryKind};
 use crate::macos_ql_thumb::{self, ThumbnailCancelHandle, ThumbnailPixels};
 use crate::pane::PaneSide;
 use crate::preview::{
@@ -392,7 +392,9 @@ impl AppState {
         let Some(preview) = self.preview.as_mut() else {
             return false;
         };
-        let path = preview.source_path.clone();
+        let Some(path) = preview.source_path.as_local_path().map(Path::to_path_buf) else {
+            return false;
+        };
         let PreviewContent::Pdf(pdf) = &mut preview.content else {
             return false;
         };
@@ -634,6 +636,26 @@ impl AppState {
         changed
     }
 
+    /// Opens immediate zero-download metadata-only Quick Look for a specific remote entry
+    /// (used after on-demand remote symlink `STAT` resolves to a regular file).
+    pub(super) fn open_remote_metadata_preview_for_entry(&mut self, entry: &DirEntry, tx: &mut Tx) {
+        let target = self.active.opposite();
+        self.teardown_preview_resources();
+        let was_markdown = self
+            .preview
+            .as_ref()
+            .is_some_and(|p| matches!(p.content, PreviewContent::Markdown(_)));
+        let rev = self.next_preview_rev();
+        let preview_state = PreviewState::remote_metadata(target, entry, rev);
+        let scroll_key = preview_state.scroll_key();
+        self.preview = Some(preview_state);
+        if was_markdown {
+            rune_kit_core::markdown::trim_unused();
+        }
+        tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+        tx.instant();
+    }
+
     /// Refreshes the open Quick Look preview to track the active pane's current selection.
     pub fn refresh_preview_for_active(&mut self, tx: &mut Tx) {
         if self.preview.is_none() {
@@ -655,6 +677,17 @@ impl AppState {
             return;
         };
 
+        if entry.is_remote() {
+            let preview_state = PreviewState::remote_metadata(target, &entry, rev);
+            let scroll_key = preview_state.scroll_key();
+            self.preview = Some(preview_state);
+            if was_markdown {
+                rune_kit_core::markdown::trim_unused();
+            }
+            tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+            return;
+        }
+
         let preview_state = PreviewState::loading_for_entry(target, &entry, rev);
         let scroll_key = preview_state.scroll_key();
         self.preview = Some(preview_state);
@@ -663,9 +696,10 @@ impl AppState {
         }
         tx.scroll_to_instant(scroll_key, 0.0, 0.0);
 
-        if self.waker.is_some() {
+        if self.waker.is_some()
+            && let Some(entry_path) = entry.as_local_path().map(Path::to_path_buf)
+        {
             let home_dir = self.home_dir.clone();
-            let entry_path = entry.path;
             let entry_kind = entry.kind;
             self.preview_loader.request(
                 (entry_path, entry_kind, home_dir),

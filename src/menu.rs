@@ -218,6 +218,16 @@ pub fn build_native_menu_items_with_quick_access(
         },
     ));
     items.push(menu_item_with_shortcut(
+        "Connect to Server…",
+        "go-connect-server",
+        "Go",
+        "cmd+k",
+        |state, tx| {
+            let _ = state.toggle_connect_server_popover(tx);
+            tx.instant();
+        },
+    ));
+    items.push(menu_item_with_shortcut(
         "Toggle Bookmark",
         "go-toggle-bookmark",
         "Go",
@@ -377,6 +387,7 @@ mod tests {
             ("go-back", "Go", "super+bracketleft"),
             ("go-forward", "Go", "super+bracketright"),
             ("go-bookmarks", "Go", "super+b"),
+            ("go-connect-server", "Go", "super+k"),
             ("go-toggle-bookmark", "Go", "super+d"),
             ("go-home", "Go", "shift+super+h"),
             ("go-desktop", "Go", "shift+super+d"),

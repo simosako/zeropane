@@ -1,8 +1,11 @@
 //! Floating popovers, conflict banner, and drag preview pill overlays.
 
-use rune::{Align, Color, El, ScrollSpec, Side, col, el, row, text};
+use rune::{Align, Color, El, ScrollSpec, Side, col, el, row, text, text_input};
 
-use crate::app::{AppState, BookmarksPopoverState, ConflictPrompt, TerminalPickerState};
+use crate::app::{
+    AppState, BookmarksPopoverState, CONNECT_SERVER_INPUT_KEY, ConflictPrompt,
+    ConnectServerPopoverState, TerminalPickerState,
+};
 use crate::fs::{self, EntryKind};
 use crate::ops::{ConflictResolution, TransferKind};
 use crate::pane::PaneSide;
@@ -952,4 +955,341 @@ pub(super) fn conflict_banner(
                 ),
         )
         .child(actions)
+}
+
+pub(super) fn connect_server_backdrop() -> El {
+    el().key("connect-server-backdrop")
+        .w_full()
+        .h_full()
+        .anchored_backdrop("ssh-trigger")
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+            let _ = s.close_connect_server_popover(Some(tx));
+        })
+}
+
+pub(super) fn connect_server_popover_card(
+    p: &'static Palette,
+    state: &AppState,
+    popover: &ConnectServerPopoverState,
+    hair: f32,
+) -> El {
+    let pane_target = match state.active {
+        PaneSide::Left => "Left Pane",
+        PaneSide::Right => "Right Pane",
+    };
+
+    let header = row()
+        .key("connect-server-header")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .center_y()
+        .justify_between()
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("Connect to Server")
+                        .font(theme::FONT_TITLE)
+                        .color(p.text_primary),
+                )
+                .child(text(pane_target).font(theme::FONT_META).color(p.text_muted)),
+        )
+        .child(
+            text("[Return] Connect  [Esc]")
+                .font(theme::FONT_META)
+                .color(p.text_muted),
+        );
+
+    let input_border = if popover.error.is_some() {
+        p.error_border
+    } else {
+        p.active_accent
+    };
+
+    let mut input_block = col()
+        .key("connect-server-input-section")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(5.0)
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .child(
+            row()
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(5.0)
+                .fill(p.pane_bg)
+                .border(1.0, input_border)
+                .child(
+                    text("ssh://")
+                        .font(theme::FONT_META)
+                        .color(p.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text_input(&state.connect_server_edit, theme::FONT_LABEL)
+                        .key(CONNECT_SERVER_INPUT_KEY)
+                        .label("SSH host or ssh:// URI")
+                        .single_line()
+                        .placeholder("Filter hosts or enter user@host/path", p.text_muted)
+                        .color(p.text_primary)
+                        .caret(p.active_accent, p.row_selected_active.alpha(0.45))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(|s: &mut AppState| &mut s.connect_server_edit)
+                        .on_input_change(|s: &mut AppState, _| {
+                            s.on_connect_server_input_changed();
+                        })
+                        .on_submit(|s: &mut AppState, tx| {
+                            let _ = s.submit_connect_server(tx);
+                        })
+                        .on_input_key(|s: &mut AppState, ev, tx| {
+                            s.handle_connect_server_key(ev, tx)
+                        }),
+                ),
+        );
+
+    if let Some(error) = &popover.error {
+        input_block = input_block.child(
+            text(error.as_str())
+                .key("connect-server-error")
+                .font(theme::FONT_META)
+                .color(p.error_text),
+        );
+    }
+
+    let active_targets = state.active_ssh_targets();
+    let filtered_hosts = state.connect_server_filtered_hosts();
+
+    let active_height = if active_targets.is_empty() {
+        0.0
+    } else {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "active SSH target count is tiny (at most 2 panes)"
+        )]
+        {
+            28.0 + (active_targets.len() as f32) * 32.0 + 10.0
+        }
+    };
+    let hosts_height = if popover.loading || filtered_hosts.is_empty() {
+        56.0
+    } else {
+        let rows_h: f32 = filtered_hosts
+            .iter()
+            .map(|h| if h.subtitle().is_empty() { 30.0 } else { 38.0 })
+            .sum();
+        26.0 + rows_h + 20.0
+    };
+    let list_height = (active_height + hosts_height).min(340.0);
+
+    let mut list = col()
+        .key("connect-server-scroll")
+        .w_full()
+        .h(list_height)
+        .shrink()
+        .min_h(0.0)
+        .py(6.0)
+        .gap(2.0)
+        .scroll(ScrollSpec::default());
+
+    if !active_targets.is_empty() {
+        list = list.child(popover_section_label(p, "ACTIVE CONNECTIONS"));
+        for (idx, target) in active_targets.iter().enumerate() {
+            let label = target.display_label();
+            let target_for_disconnect = target.clone();
+            let active_row = row()
+                .key(format!("ssh-active-{idx}"))
+                .w_full()
+                .h(30.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .radius(5.0)
+                .fill(p.pane_bg.alpha(0.55))
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            el().size(6.0, 6.0)
+                                .radius(3.0)
+                                .fill(p.active_accent)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(label.as_str())
+                                .font(theme::FONT_LABEL)
+                                .color(p.text_primary)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    el().key(format!("ssh-disconnect-{idx}"))
+                        .role("button")
+                        .label(format!("Disconnect {label}"))
+                        .focusable(true)
+                        .h(22.0)
+                        .px(8.0)
+                        .center()
+                        .radius(4.0)
+                        .fill(p.preview_badge_bg)
+                        .hover(p.preview_badge_hover)
+                        .press(p.preview_badge_press)
+                        .border_sides([hair, hair, hair, hair], p.border)
+                        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                            let _ = s.disconnect_ssh_target(&target_for_disconnect, tx);
+                        })
+                        .child(
+                            text("Disconnect")
+                                .font(theme::FONT_META)
+                                .color(p.text_secondary)
+                                .a11y_hidden(),
+                        ),
+                );
+            list = list.child(el().w_full().px(6.0).child(active_row));
+        }
+        list = list.child(
+            el().w_full()
+                .px(12.0)
+                .py(4.0)
+                .child(el().w_full().h(hair).fill(p.border_subtle))
+                .a11y_hidden(),
+        );
+    }
+
+    list = list.child(popover_section_label(p, "SSH CONFIG HOSTS"));
+
+    if popover.loading {
+        list = list.child(popover_empty_row(
+            p,
+            "connect-server-loading",
+            "Loading ~/.ssh/config…",
+        ));
+    } else if filtered_hosts.is_empty() {
+        let query = state.connect_server_edit.text.trim();
+        if query.is_empty() {
+            list = list.child(popover_empty_row(
+                p,
+                "connect-server-empty",
+                "No hosts in ~/.ssh/config — type host or ssh:// URI",
+            ));
+        } else {
+            list = list.child(
+                row()
+                    .key("connect-server-custom-hint")
+                    .w_full()
+                    .px(14.0)
+                    .py(8.0)
+                    .child(
+                        text(format!("Press Return to connect to \"{query}\""))
+                            .font(theme::FONT_META)
+                            .color(p.text_secondary)
+                            .truncate(),
+                    ),
+            );
+        }
+    } else {
+        for (idx, host) in filtered_hosts.iter().enumerate() {
+            let is_selected = popover.selected == idx;
+            let is_connected = active_targets
+                .iter()
+                .any(|t| t.host == host.alias && t.user.is_none() && t.port.is_none());
+            let subtitle = host.subtitle();
+            let row_bg = if is_selected {
+                p.row_selected_active
+            } else {
+                Color::TRANSPARENT
+            };
+            let title_color = if is_selected {
+                p.text_on_accent
+            } else {
+                p.text_primary
+            };
+            let sub_color = if is_selected {
+                p.text_on_accent.alpha(0.78)
+            } else {
+                p.text_muted
+            };
+            let alias = host.alias.clone();
+            let row_h = if subtitle.is_empty() { 28.0 } else { 36.0 };
+
+            let mut label_col = col().grow(1.0).min_w(0.0).gap(1.0).child(
+                text(host.alias.as_str())
+                    .font(theme::FONT_LABEL)
+                    .color(title_color)
+                    .truncate(),
+            );
+            if !subtitle.is_empty() {
+                label_col = label_col.child(
+                    text(subtitle)
+                        .font(theme::FONT_META)
+                        .color(sub_color)
+                        .truncate(),
+                );
+            }
+
+            let mut host_row = row()
+                .key(format!("ssh-host-{idx}"))
+                .role("button")
+                .label(format!("Connect to {}", host.alias))
+                .w_full()
+                .h(row_h)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .radius(5.0)
+                .fill(row_bg)
+                .hover(if is_selected {
+                    p.row_selected_active
+                } else {
+                    p.row_hover
+                })
+                .press(p.row_press)
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    let _ = s.activate_connect_server_host(&alias, tx);
+                })
+                .child(label_col);
+
+            if is_connected {
+                host_row = host_row.child(
+                    text("Connected")
+                        .font(theme::FONT_META)
+                        .color(if is_selected {
+                            p.text_on_accent
+                        } else {
+                            p.active_accent
+                        })
+                        .a11y_hidden(),
+                );
+            }
+
+            list = list.child(el().w_full().px(6.0).child(host_row));
+        }
+    }
+
+    col()
+        .key("connect-server-popover")
+        .role("dialog")
+        .label("Connect to Server")
+        .w(380.0)
+        .max_h(460.0)
+        .radius(8.0)
+        .fill(p.toolbar_bg)
+        .border(1.0, p.border)
+        .shadow(12.0, 28.0, Color::srgb(0x000000).alpha(0.45))
+        .anchored_fit("ssh-trigger", Side::Bottom, Align::End, 6.0)
+        .child(header)
+        .child(input_block)
+        .child(list)
 }

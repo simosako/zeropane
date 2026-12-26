@@ -27,6 +27,7 @@ use rune_kit_core::diff::{DiffMode, FileDiff};
 
 use crate::dir_size::DirSizeResult;
 use crate::fs::{self as zfs, DirEntry, EntryKind};
+use crate::location::Location;
 use crate::pane::PaneSide;
 
 use media::{load_image_handoff, load_media_preview, load_pdf_preview};
@@ -684,8 +685,8 @@ pub enum PreviewContent {
 pub struct PreviewState {
     /// Pane currently shadowed by the Quick Look preview (always opposite `AppState.active`).
     pub target_pane: PaneSide,
-    /// Full path of the previewed entry (empty when active pane has no selection).
-    pub source_path: PathBuf,
+    /// Full location of the previewed entry (empty local path when active pane has no selection).
+    pub source_path: Location,
     /// Display name shown in `Quick Look: <name>`.
     pub entry_name: String,
     /// Entry classification used to choose the header/fallback icon.
@@ -704,15 +705,80 @@ impl PreviewState {
     /// Creates a new loading Quick Look state targeting `target_pane` for `entry`.
     #[must_use]
     pub fn loading_for_entry(target_pane: PaneSide, entry: &DirEntry, revision: u64) -> Self {
-        let classified = classify_path(&entry.path, entry.kind);
+        let kind_label = match entry.as_local_path() {
+            Some(path) => classify_path(path, entry.kind).label().to_owned(),
+            None => classify_path(Path::new(&entry.name), entry.kind)
+                .label()
+                .to_owned(),
+        };
         Self {
             target_pane,
             source_path: entry.path.clone(),
             entry_name: entry.name.clone(),
             entry_kind: entry.kind,
             file_size: entry.size_bytes,
-            kind_label: classified.label().to_owned(),
+            kind_label,
             content: PreviewContent::Loading,
+            revision,
+        }
+    }
+
+    /// Builds a zero-download metadata-only Quick Look state for a remote SSH entry using only
+    /// in-memory `DirEntry` fields (zero SFTP content reads, zero recursive size jobs, and zero
+    /// macOS `QLThumbnailGenerator` requests).
+    #[must_use]
+    pub fn remote_metadata(target_pane: PaneSide, entry: &DirEntry, revision: u64) -> Self {
+        let kind_label = if entry.kind == EntryKind::Parent {
+            "Parent Folder".to_owned()
+        } else if entry.is_symlink {
+            "Remote Symbolic Link".to_owned()
+        } else if entry.kind == EntryKind::Directory {
+            "Remote Folder".to_owned()
+        } else {
+            let base = classify_path(Path::new(&entry.name), EntryKind::File).label();
+            format!("Remote {base}")
+        };
+        let size_label = match entry.size_bytes {
+            Some(bytes) => format!(
+                "{} ({} bytes)",
+                zfs::format_bytes(bytes),
+                format_thousands(bytes)
+            ),
+            None => "--".to_owned(),
+        };
+        let permissions_label = entry
+            .mode
+            .map(zfs::format_posix_permissions)
+            .unwrap_or_else(|| "--".to_owned());
+        let modified_label = if entry.modified_label.is_empty() {
+            "--".to_owned()
+        } else {
+            entry.modified_label.clone()
+        };
+        let display_path = entry.path.to_editor_string();
+        let note = Some(
+            "Remote SSH preview is metadata-only in read-only mode (no remote file bytes downloaded)."
+                .to_owned(),
+        );
+        Self {
+            target_pane,
+            source_path: entry.path.clone(),
+            entry_name: entry.name.clone(),
+            entry_kind: entry.kind,
+            file_size: entry.size_bytes,
+            kind_label: kind_label.clone(),
+            content: PreviewContent::Metadata(MetadataPreview {
+                kind_label,
+                size_label,
+                dir_size: DirSizeDisplay::None,
+                modified_label,
+                permissions_label,
+                item_count_label: None,
+                display_path,
+                note,
+                thumbnail_eligible: false,
+                thumbnail: None,
+            }),
             revision,
         }
     }
@@ -722,7 +788,7 @@ impl PreviewState {
     pub fn empty(target_pane: PaneSide, revision: u64) -> Self {
         Self {
             target_pane,
-            source_path: PathBuf::new(),
+            source_path: Location::Local(PathBuf::new()),
             entry_name: "No selection".to_owned(),
             entry_kind: EntryKind::File,
             file_size: None,

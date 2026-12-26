@@ -9,6 +9,7 @@ mod input;
 mod navigation;
 mod operations;
 mod preview;
+mod ssh;
 
 #[cfg(test)]
 mod tests;
@@ -35,9 +36,12 @@ pub use operations::{
 pub use preview::ActivePreviewThumbnailJob;
 #[cfg(test)]
 pub use preview::ThumbnailOutcome;
+pub use ssh::{CONNECT_SERVER_INPUT_KEY, ConnectServerPopoverState};
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{AppHandle, ImageCache, Latest, Mods, TextEdit, Tx, Waker, WindowGeometry};
@@ -48,6 +52,7 @@ use crate::fs::{self, EntryKind};
 use crate::ops::UndoEntry;
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{PdfPageOutcome, PreviewOutcome, PreviewState};
+use crate::ssh::session::{RemoteFsBackend, SshSessionManager};
 use crate::state_store::{self, PersistedState};
 use crate::terminal::TerminalPreference;
 use crate::watcher::DirWatcher;
@@ -142,6 +147,20 @@ pub struct AppState {
     /// Active on-demand Terminal App picker popover state (when open via `zeropane > Terminal App…`).
     pub terminal_picker: Option<TerminalPickerState>,
     terminal_scan_gen: u64,
+    /// Active on-demand Connect to Server popover state (when open via `⌘K` or titlebar `SSH`).
+    pub connect_server: Option<ConnectServerPopoverState>,
+    /// Owned single-line text editor state bound to `connect_server`.
+    pub connect_server_edit: TextEdit,
+    ssh_config_scan_gen: u64,
+    /// Thread-safe SSH/SFTP backend shared with off-thread directory load tasks.
+    pub ssh_backend: Arc<dyn RemoteFsBackend>,
+    #[cfg(test)]
+    sync_remote_backend: bool,
+    /// Cooperative cancellation flags for in-flight directory loads (`[Left, Right]`).
+    pane_load_cancel: [Option<Arc<AtomicBool>>; 2],
+    /// Last known local directory per pane (`[Left, Right]`), persisted to `state.conf` so app
+    /// startup never initiates automatic SSH network connections.
+    last_local_dirs: [PathBuf; 2],
     #[cfg(test)]
     pub last_terminal_launch: Option<(TerminalPreference, PathBuf)>,
     #[cfg(test)]
@@ -250,6 +269,7 @@ impl AppState {
             .cloned()
             .unwrap_or(default_dir);
 
+        let last_local_dirs = [left_dir.clone(), right_dir.clone()];
         let mut left = PaneState::new(left_dir);
         left.sort = persisted.left_sort;
         let mut right = PaneState::new(right_dir);
@@ -277,6 +297,14 @@ impl AppState {
             bookmarks_popover: None,
             terminal_picker: None,
             terminal_scan_gen: 0,
+            connect_server: None,
+            connect_server_edit: TextEdit::default(),
+            ssh_config_scan_gen: 0,
+            ssh_backend: Arc::new(SshSessionManager::new()),
+            #[cfg(test)]
+            sync_remote_backend: false,
+            pane_load_cancel: [None, None],
+            last_local_dirs,
             #[cfg(test)]
             last_terminal_launch: None,
             #[cfg(test)]
@@ -331,15 +359,30 @@ impl AppState {
         active: PaneSide,
         home_dir: Option<PathBuf>,
     ) -> Self {
+        let fallback_dir = left
+            .local_cwd()
+            .or_else(|| right.local_cwd())
+            .map(Path::to_path_buf)
+            .or_else(|| home_dir.clone())
+            .unwrap_or_else(|| PathBuf::from("/"));
         let mut state = Self::from_persisted(
-            left.cwd.clone(),
+            fallback_dir.clone(),
             home_dir,
             None,
             PersistedState::default(),
             None,
         );
+        let left_local = left
+            .local_cwd()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| fallback_dir.clone());
+        let right_local = right
+            .local_cwd()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| fallback_dir.clone());
         state.left = left;
         state.right = right;
+        state.last_local_dirs = [left_local, right_local];
         state.active = active;
         state
     }
@@ -355,9 +398,21 @@ impl AppState {
     ) {
         self.teardown_preview_resources();
         self.cancel_all_dir_size_jobs();
+        self.cancel_all_pane_loads();
+        self.disconnect_all_ssh_sessions();
+        let fallback_local = home_dir.clone().unwrap_or_else(|| PathBuf::from("/"));
+        let left_local = left
+            .local_cwd()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| fallback_local.clone());
+        let right_local = right
+            .local_cwd()
+            .map(Path::to_path_buf)
+            .unwrap_or(fallback_local);
         self.home_dir = home_dir;
         self.left = left;
         self.right = right;
+        self.last_local_dirs = [left_local, right_local];
         self.active = active;
         self.show_hidden = true;
         self.preview_wrap = true;
@@ -384,6 +439,8 @@ impl AppState {
         self.canonical_bookmarks.clear();
         self.bookmarks_popover = None;
         self.terminal_picker = None;
+        self.connect_server = None;
+        self.connect_server_edit = TextEdit::default();
         self.type_ahead = None;
         self.last_click = None;
         self.persistence_path = None;
@@ -497,6 +554,7 @@ impl AppState {
     fn dismiss_popovers(&mut self) {
         self.close_bookmarks_popover();
         self.close_terminal_picker();
+        let _ = self.close_connect_server_popover(None);
     }
 
     fn dismiss_transient_ui(&mut self, tx: &mut Tx) {
@@ -532,13 +590,13 @@ impl AppState {
         }
     }
 
-    /// Synchronizes macOS FSEvents subscriptions with the two currently open pane directories.
+    /// Synchronizes macOS FSEvents subscriptions with the two currently open local pane directories.
     fn sync_directory_watcher(&mut self) {
         if let Some(watcher) = self.dir_watcher.as_mut() {
             watcher.set_panes_with_canonical(
-                &self.left.cwd,
+                self.left.local_cwd(),
                 self.left.canonical_cwd.as_deref(),
-                &self.right.cwd,
+                self.right.local_cwd(),
                 self.right.canonical_cwd.as_deref(),
             );
         }
@@ -578,6 +636,8 @@ impl AppState {
         self.active_drag = None;
         self.external_drop = None;
         self.cancel_all_dir_size_jobs();
+        self.cancel_all_pane_loads();
+        self.disconnect_all_ssh_sessions();
         self.stop_directory_watcher();
         self.flush_persisted_state();
     }
@@ -693,14 +753,27 @@ impl AppState {
     }
 
     /// Builds a snapshot of lightweight persistent state from the current workspace.
+    ///
+    /// Always persists the last local directories (never remote SSH locations) so launching
+    /// zeropane never initiates automatic network connections at startup.
     #[must_use]
     pub fn persisted_snapshot(&self) -> PersistedState {
         PersistedState {
             show_hidden: self.show_hidden,
             preview_wrap: self.preview_wrap,
             terminal_app: self.terminal_app.clone(),
-            left_dir: Some(self.left.cwd.clone()),
-            right_dir: Some(self.right.cwd.clone()),
+            left_dir: Some(
+                self.left
+                    .local_cwd()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.last_local_dirs[0].clone()),
+            ),
+            right_dir: Some(
+                self.right
+                    .local_cwd()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.last_local_dirs[1].clone()),
+            ),
             left_sort: self.left.sort,
             right_sort: self.right.sort,
             window_size: self.window_size,

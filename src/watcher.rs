@@ -137,32 +137,41 @@ impl DirWatcher {
     /// Reconciles the watched macOS FSEvents directories to match `left_dir` and `right_dir`,
     /// reusing precomputed canonical paths when available to avoid redundant `canonicalize` calls.
     ///
-    /// Deduplicates when both panes view the same directory (including symlink aliases) and skips
-    /// unreadable/missing paths gracefully without failing navigation.
+    /// Deduplicates when both panes view the same directory (including symlink aliases), skips
+    /// remote/non-local panes (`None`), and ignores unreadable/missing paths gracefully.
     pub fn set_panes_with_canonical(
         &mut self,
-        left_dir: &Path,
+        left_dir: Option<&Path>,
         left_canonical: Option<&Path>,
-        right_dir: &Path,
+        right_dir: Option<&Path>,
         right_canonical: Option<&Path>,
     ) {
-        let left_target = WatchedDir::new(left_dir, left_canonical);
-        let right_target = WatchedDir::new(right_dir, right_canonical);
+        let left_target = left_dir.map(|dir| WatchedDir::new(dir, left_canonical));
+        let right_target = right_dir.map(|dir| WatchedDir::new(dir, right_canonical));
 
         let mut desired: Vec<PathBuf> = Vec::with_capacity(2);
-        let left_key = left_target.watch_key().to_path_buf();
-        let left_exists = left_key.is_dir();
-        if left_exists {
-            desired.push(left_key);
+        let mut left_exists = false;
+        if let Some(left) = &left_target {
+            let left_key = left.watch_key().to_path_buf();
+            if left_key.is_dir() {
+                left_exists = true;
+                desired.push(left_key);
+            }
         }
-        let right_key = right_target.watch_key().to_path_buf();
-        if right_key.is_dir() && !(left_exists && left_target.same_dir(&right_target)) {
-            desired.push(right_key);
+        if let Some(right) = &right_target {
+            let right_key = right.watch_key().to_path_buf();
+            let same_as_left = left_exists
+                && left_target
+                    .as_ref()
+                    .is_some_and(|left| left.same_dir(right));
+            if right_key.is_dir() && !same_as_left {
+                desired.push(right_key);
+            }
         }
 
         if let Ok(mut guard) = self.targets.lock() {
-            guard.left = Some(left_target);
-            guard.right = Some(right_target);
+            guard.left = left_target;
+            guard.right = right_target;
         }
 
         let Some(watcher) = self.watcher.as_mut() else {
@@ -194,7 +203,7 @@ impl DirWatcher {
 
     #[cfg(test)]
     pub fn set_panes(&mut self, left_dir: &Path, right_dir: &Path) {
-        self.set_panes_with_canonical(left_dir, None, right_dir, None);
+        self.set_panes_with_canonical(Some(left_dir), None, Some(right_dir), None);
     }
 
     /// Stops the macOS FSEvents stream and shuts down the coalescer worker thread cleanly.

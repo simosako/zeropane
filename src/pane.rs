@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::dir_size::{DirSizeResult, PaneDirSizeResult};
 use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortSpec};
+use crate::location::{Location, SshTarget};
 
 /// Fixed row height in logical points for virtualized pane listings.
 pub const ROW_HEIGHT: f32 = 28.0;
@@ -20,7 +21,7 @@ pub const MAX_HISTORY_LEN: usize = 64;
 /// A single directory navigation history snapshot preserving cursor proximity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
-    pub dir: PathBuf,
+    pub dir: Location,
     pub selected_name: Option<String>,
 }
 
@@ -93,13 +94,15 @@ pub enum PaneLoadState {
 /// Independent state for a single directory pane.
 #[derive(Clone, Debug)]
 pub struct PaneState {
-    pub cwd: PathBuf,
-    /// Cached canonical path of `cwd` resolved off the UI thread during directory loads.
+    pub cwd: Location,
+    /// Cached canonical path of `cwd` resolved off the UI thread during local directory loads.
     pub canonical_cwd: Option<PathBuf>,
-    /// Cached POSIX device ID (`st_dev`) of `cwd` captured off the UI thread during directory loads.
+    /// Cached POSIX device ID (`st_dev`) of `cwd` captured off the UI thread during local directory loads.
     pub dev_id: Option<u64>,
-    /// Cached POSIX device ID (`st_dev`) of `cwd.parent()` captured off the UI thread during loads.
+    /// Cached POSIX device ID (`st_dev`) of `cwd.parent()` captured off the UI thread during local loads.
     pub parent_dev_id: Option<u64>,
+    /// `true` when the latest remote directory listing stopped at the safety entry cap.
+    pub truncated: bool,
     pub entries: Vec<DirEntry>,
     /// Loaded entries currently excluded from `entries` by hidden-files toggle or quick filter
     /// (moved by value with zero entry cloning).
@@ -115,9 +118,9 @@ pub struct PaneState {
     /// Independent per-pane sort column and direction (defaults to `Name` ascending).
     pub sort: SortSpec,
     pub selected: usize,
-    /// Explicitly multi-selected entry paths (empty during standard single-item browsing; never
+    /// Explicitly multi-selected entry locations (empty during standard single-item browsing; never
     /// contains the synthetic `..` parent row).
-    selected_paths: HashSet<PathBuf>,
+    selected_paths: HashSet<Location>,
     /// Row anchor for `Shift+Arrow` and `Shift+Click` contiguous range selection.
     selection_anchor: Option<usize>,
     /// Latest vertical scroll offset shared lock-free with `El::on_scroll_offset` so manual
@@ -141,12 +144,13 @@ pub struct PaneState {
 impl PaneState {
     /// Creates a new pane initialized at `cwd` in the `Loading` state.
     #[must_use]
-    pub fn new(cwd: PathBuf) -> Self {
+    pub fn new(cwd: impl Into<Location>) -> Self {
         Self {
-            cwd,
+            cwd: cwd.into(),
             canonical_cwd: None,
             dev_id: None,
             parent_dev_id: None,
+            truncated: false,
             entries: Vec::new(),
             stashed_entries: Vec::new(),
             filter_query: String::new(),
@@ -171,7 +175,7 @@ impl PaneState {
 
     /// Creates a pre-populated pane for deterministic scenes and tests.
     #[must_use]
-    pub fn with_entries(cwd: PathBuf, entries: Vec<DirEntry>, selected: usize) -> Self {
+    pub fn with_entries(cwd: impl Into<Location>, entries: Vec<DirEntry>, selected: usize) -> Self {
         let clamped = if entries.is_empty() {
             0
         } else {
@@ -183,6 +187,24 @@ impl PaneState {
         pane.load_gen = 1;
         pane.load_state = PaneLoadState::Ready;
         pane
+    }
+
+    /// Borrows the current directory as a local [`Path`] when this pane is showing a local folder.
+    #[must_use]
+    pub fn local_cwd(&self) -> Option<&Path> {
+        self.cwd.as_local_path()
+    }
+
+    /// Returns `true` when this pane is displaying a remote SSH directory.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        self.cwd.is_remote()
+    }
+
+    /// Borrows this pane's remote [`SshTarget`] when displaying an SSH directory.
+    #[must_use]
+    pub const fn ssh_target(&self) -> Option<&SshTarget> {
+        self.cwd.ssh_target()
     }
 
     /// Reads the latest tracked vertical scroll offset in logical points.
@@ -230,8 +252,8 @@ impl PaneState {
 
     /// Records the current directory onto the back stack when navigating to a different directory,
     /// clearing the forward stack and respecting [`MAX_HISTORY_LEN`].
-    pub fn record_history(&mut self, target_dir: &Path) {
-        if target_dir == self.cwd {
+    pub fn record_history(&mut self, target_dir: &Location) {
+        if *target_dir == self.cwd {
             return;
         }
         let current = self.current_history_entry();
@@ -255,15 +277,17 @@ impl PaneState {
         Some(target)
     }
 
-    /// Rewrites matching directory path prefixes across both history stacks (e.g., after inline rename).
+    /// Rewrites matching local directory path prefixes across both history stacks (e.g., after inline rename).
     pub fn rewrite_history_prefix(&mut self, rewrite: impl Fn(&Path) -> Option<PathBuf>) {
         for entry in self
             .back_history
             .iter_mut()
             .chain(self.forward_history.iter_mut())
         {
-            if let Some(updated) = rewrite(&entry.dir) {
-                entry.dir = updated;
+            if let Location::Local(path) = &entry.dir
+                && let Some(updated) = rewrite(path)
+            {
+                entry.dir = Location::Local(updated);
             }
         }
     }
@@ -271,14 +295,15 @@ impl PaneState {
     /// Marks the start of a new directory navigation, returning the new generation token.
     pub fn begin_navigation(
         &mut self,
-        target_dir: PathBuf,
+        target_dir: impl Into<Location>,
         select_child_name: Option<String>,
     ) -> u64 {
         self.load_gen = self.load_gen.wrapping_add(1).max(1);
-        self.cwd = target_dir;
+        self.cwd = target_dir.into();
         self.canonical_cwd = None;
         self.dev_id = None;
         self.parent_dev_id = None;
+        self.truncated = false;
         self.stashed_entries.clear();
         self.filter_query.clear();
         self.filter_open = false;
@@ -328,6 +353,7 @@ impl PaneState {
                 self.canonical_cwd = listing.canonical_cwd;
                 self.dev_id = listing.dev_id;
                 self.parent_dev_id = listing.parent_dev_id;
+                self.truncated = listing.truncated;
                 let raw_entries = listing.entries;
                 self.stashed_entries.clear();
                 let filter_lower = self.filter_query.to_lowercase();
@@ -382,6 +408,7 @@ impl PaneState {
                 self.canonical_cwd = None;
                 self.dev_id = None;
                 self.parent_dev_id = None;
+                self.truncated = false;
                 self.pending_select_name = None;
                 self.entries.clear();
                 self.stashed_entries.clear();
@@ -412,6 +439,7 @@ impl PaneState {
             dev_id: None,
             parent_dev_id: None,
             canonical_cwd: None,
+            truncated: false,
         });
         self.apply_listing_result(generation, mapped, show_hidden)
     }
@@ -552,7 +580,7 @@ impl PaneState {
             return false;
         }
 
-        self.restore_anchor_by_path(anchor_path.as_deref());
+        self.restore_anchor_by_path(anchor_path.as_ref());
         self.prune_selection_to_visible();
         self.clamp_scroll_to_bounds();
         self.bump_revision();
@@ -587,16 +615,16 @@ impl PaneState {
         let prev_index = self.selected;
         fs::sort_entries(&mut self.entries, self.sort);
         self.restore_selection_after_transform(selected_name.as_deref(), prev_index);
-        self.restore_anchor_by_path(anchor_path.as_deref());
+        self.restore_anchor_by_path(anchor_path.as_ref());
         self.prune_selection_to_visible();
         if clamp_scroll {
             self.clamp_scroll_to_bounds();
         }
     }
 
-    fn restore_anchor_by_path(&mut self, anchor_path: Option<&Path>) {
+    fn restore_anchor_by_path(&mut self, anchor_path: Option<&Location>) {
         self.selection_anchor =
-            anchor_path.and_then(|path| self.entries.iter().position(|entry| entry.path == path));
+            anchor_path.and_then(|path| self.entries.iter().position(|entry| entry.path == *path));
     }
 
     fn restore_selection_after_transform(&mut self, selected_name: Option<&str>, fallback: usize) {
@@ -698,14 +726,13 @@ impl PaneState {
                         .any(|entry| entry.kind != EntryKind::Parent && entry.path == *path)
                 });
             } else {
-                let visible: HashSet<&Path> = self
+                let visible: HashSet<&Location> = self
                     .entries
                     .iter()
                     .filter(|entry| entry.kind != EntryKind::Parent)
-                    .map(|entry| entry.path.as_path())
+                    .map(|entry| &entry.path)
                     .collect();
-                self.selected_paths
-                    .retain(|path| visible.contains(path.as_path()));
+                self.selected_paths.retain(|path| visible.contains(path));
             }
         }
         if self.selected_paths.is_empty() {
@@ -886,7 +913,7 @@ impl PaneState {
             for (path, result) in updates {
                 let mut matched = false;
                 for entry in &mut self.entries {
-                    if entry.path == *path
+                    if entry.as_local_path() == Some(path.as_path())
                         && matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
                     {
                         entry.apply_calculated_size(result.bytes, result.is_partial());
@@ -897,7 +924,7 @@ impl PaneState {
                 }
                 if !matched {
                     for entry in &mut self.stashed_entries {
-                        if entry.path == *path
+                        if entry.as_local_path() == Some(path.as_path())
                             && matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
                         {
                             entry.apply_calculated_size(result.bytes, result.is_partial());
@@ -918,20 +945,24 @@ impl PaneState {
                 .collect();
             for entry in &mut self.entries {
                 if matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
-                    && let Some(&result) = lookup.get(entry.path.as_path())
+                    && let Some(local_path) = entry.as_local_path()
+                    && let Some(&result) = lookup.get(local_path)
                 {
+                    let key = local_path.to_path_buf();
                     entry.apply_calculated_size(result.bytes, result.is_partial());
-                    self.calculated_dir_sizes.insert(entry.path.clone(), result);
+                    self.calculated_dir_sizes.insert(key, result);
                     visible_changed = true;
                     any_changed = true;
                 }
             }
             for entry in &mut self.stashed_entries {
                 if matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
-                    && let Some(&result) = lookup.get(entry.path.as_path())
+                    && let Some(local_path) = entry.as_local_path()
+                    && let Some(&result) = lookup.get(local_path)
                 {
+                    let key = local_path.to_path_buf();
                     entry.apply_calculated_size(result.bytes, result.is_partial());
-                    self.calculated_dir_sizes.insert(entry.path.clone(), result);
+                    self.calculated_dir_sizes.insert(key, result);
                     any_changed = true;
                 }
             }
@@ -1725,15 +1756,15 @@ mod tests {
         assert!(!pane.can_go_forward());
 
         // Duplicate navigation to the same directory does not push onto back stack.
-        pane.record_history(Path::new("/a"));
+        pane.record_history(&Location::local("/a"));
         assert!(!pane.can_go_back());
 
         // Navigate /a (beta.txt selected) -> /b -> /c.
-        pane.record_history(Path::new("/b"));
+        pane.record_history(&Location::local("/b"));
         let _ = pane.begin_navigation(PathBuf::from("/b"), None);
         pane.entries = named_entries(&[("gamma.txt", EntryKind::File)]);
         pane.selected = 1;
-        pane.record_history(Path::new("/c"));
+        pane.record_history(&Location::local("/c"));
         let _ = pane.begin_navigation(PathBuf::from("/c"), None);
 
         assert!(pane.can_go_back());
@@ -1761,19 +1792,19 @@ mod tests {
         let _ = pane.begin_navigation(fwd1.dir, fwd1.selected_name);
 
         // New non-history navigation clears Forward stack.
-        pane.record_history(Path::new("/d"));
+        pane.record_history(&Location::local("/d"));
         assert!(!pane.can_go_forward());
 
         // Bounded stack cap (MAX_HISTORY_LEN) evicts oldest entries.
         for i in 0..(MAX_HISTORY_LEN + 10) {
-            let next = PathBuf::from(format!("/dir-{i}"));
+            let next = Location::local(format!("/dir-{i}"));
             pane.record_history(&next);
             pane.cwd = next;
         }
         assert_eq!(pane.back_history.len(), MAX_HISTORY_LEN);
         assert_eq!(
             pane.back_history.front().map(|e| &e.dir),
-            Some(&PathBuf::from("/dir-9"))
+            Some(&Location::local("/dir-9"))
         );
 
         // Prefix rewrite updates matching ancestors across stacks.
@@ -1784,7 +1815,7 @@ mod tests {
         });
         assert_eq!(
             pane.back_history.front().map(|e| &e.dir),
-            Some(&PathBuf::from("/renamed-9"))
+            Some(&Location::local("/renamed-9"))
         );
     }
 
@@ -1866,6 +1897,7 @@ mod tests {
             dev_id: Some(20),
             parent_dev_id: Some(10),
             canonical_cwd: None,
+            truncated: false,
         };
         assert!(pane.apply_listing_result(gen1, Ok(listing), true));
         assert_eq!(pane.dev_id, Some(20));
@@ -1881,5 +1913,52 @@ mod tests {
         assert!(pane.apply_listing_result(gen2, Err("denied".to_owned()), true));
         assert_eq!(pane.dev_id, None);
         assert_eq!(pane.parent_dev_id, None);
+    }
+
+    #[test]
+    fn remote_pane_supports_history_multi_selection_and_truncation_flag() {
+        let host = SshTarget::new("prod-web");
+        let start = Location::ssh(host.clone(), "/var/log");
+        let mut pane = PaneState::new(start.clone());
+        assert!(pane.is_remote());
+        assert_eq!(pane.local_cwd(), None);
+        assert_eq!(pane.ssh_target(), Some(&host));
+
+        let gen1 = pane.begin_navigation(start, None);
+        let listing = fs::DirListing {
+            entries: vec![
+                DirEntry::parent_row(Location::ssh(host.clone(), "/var")),
+                DirEntry::from_parts(
+                    "nginx".to_owned(),
+                    Location::ssh(host.clone(), "/var/log/nginx"),
+                    EntryKind::Directory,
+                    None,
+                    "2m ago".to_owned(),
+                ),
+                DirEntry::from_parts(
+                    "syslog".to_owned(),
+                    Location::ssh(host.clone(), "/var/log/syslog"),
+                    EntryKind::File,
+                    Some(4096),
+                    "1m ago".to_owned(),
+                ),
+            ],
+            dev_id: None,
+            parent_dev_id: None,
+            canonical_cwd: None,
+            truncated: true,
+        };
+        assert!(pane.apply_listing_result(gen1, Ok(listing), true));
+        assert!(pane.truncated);
+        assert!(pane.select_all());
+        assert_eq!(pane.action_target_count(), 2);
+
+        let next = Location::ssh(host.clone(), "/var/log/nginx");
+        pane.record_history(&next);
+        let _ = pane.begin_navigation(next, None);
+        assert!(!pane.truncated);
+        assert!(pane.can_go_back());
+        let back = pane.pop_back_push_forward().expect("remote back history");
+        assert_eq!(back.dir, Location::ssh(host, "/var/log"));
     }
 }

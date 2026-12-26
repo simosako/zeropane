@@ -55,6 +55,7 @@ impl std::error::Error for FinderLaunchError {}
 
 /// Formats one or more filesystem paths as newline-separated absolute POSIX paths for
 /// plain-text clipboard copying (`⌥⌘C`), matching macOS Finder's "Copy as Pathname" format.
+#[cfg(test)]
 #[must_use]
 pub fn format_paths_for_clipboard(paths: &[PathBuf]) -> String {
     if paths.is_empty() {

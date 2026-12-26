@@ -383,6 +383,7 @@ impl AppState {
         if self.active_op.is_some()
             || self.pending_conflict.is_some()
             || self.terminal_picker.is_some()
+            || self.connect_server.is_some()
             || self.bookmarks_popover.is_some()
         {
             return StandardUndoState {
@@ -448,15 +449,33 @@ impl AppState {
         else {
             return;
         };
-        let dst_dir = self.pane(self.active.opposite()).cwd.clone();
+        let Some(dst_dir) = self
+            .pane(self.active.opposite())
+            .local_cwd()
+            .map(Path::to_path_buf)
+        else {
+            self.status_notice = Some(
+                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
+            );
+            return;
+        };
+        if self.active_pane().is_remote() {
+            self.status_notice = Some(
+                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
+            );
+            return;
+        }
         let queue: VecDeque<QueuedTransfer> = targets
             .into_iter()
-            .map(|entry| QueuedTransfer {
-                kind,
-                item: TransferItem {
-                    src: entry.path,
-                    dst_dir: dst_dir.clone(),
-                },
+            .filter_map(|entry| {
+                let src = entry.as_local_path()?.to_path_buf();
+                Some(QueuedTransfer {
+                    kind,
+                    item: TransferItem {
+                        src,
+                        dst_dir: dst_dir.clone(),
+                    },
+                })
             })
             .collect();
         self.start_transfer_queue(queue, Some(self.active), tx);
@@ -482,8 +501,16 @@ impl AppState {
         };
 
         let source_pane = self.active;
-        let sources: Vec<PathBuf> = targets.iter().map(|entry| entry.path.clone()).collect();
-        let dst_dir = self.active_pane().cwd.clone();
+        let Some(dst_dir) = self.active_pane().local_cwd().map(Path::to_path_buf) else {
+            self.status_notice = Some(
+                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
+            );
+            return;
+        };
+        let sources: Vec<PathBuf> = targets
+            .iter()
+            .filter_map(|entry| entry.as_local_path().map(Path::to_path_buf))
+            .collect();
         let total_items = sources.len();
         let entry_name = targets[0].name.clone();
         let live_progress = LiveOpProgress {
@@ -568,7 +595,12 @@ impl AppState {
         }
 
         let source_pane = self.active;
-        let archive_path = entry.path.clone();
+        let Some(archive_path) = entry.as_local_path().map(Path::to_path_buf) else {
+            self.status_notice = Some(
+                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
+            );
+            return;
+        };
         let live_progress = LiveOpProgress {
             kind: OpProgressKind::Extract,
             entry_name: entry.name.clone(),
@@ -628,8 +660,17 @@ impl AppState {
         }
 
         let source_pane = self.active;
+        if self.active_pane().is_remote() {
+            self.status_notice = Some(
+                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
+            );
+            return;
+        }
         if targets.len() == 1 {
             let entry = &targets[0];
+            let Some(path) = entry.as_local_path().map(Path::to_path_buf) else {
+                return;
+            };
             self.status_notice = Some(format!("Moving \"{}\" to Trash…", entry.name));
             self.active_op = Some(ActiveOp::single_for_pane(Some(source_pane)));
             self.sync_standard_undo_menu();
@@ -638,7 +679,6 @@ impl AppState {
                 return;
             };
 
-            let path = entry.path.clone();
             let _ = rune::task::spawn("zeropane trash", move || {
                 let outcome = ops::trash_entry(&path);
                 handle.update_if(move |state, tx| {
@@ -649,7 +689,10 @@ impl AppState {
             return;
         }
 
-        let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
+        let paths: Vec<PathBuf> = targets
+            .into_iter()
+            .filter_map(|entry| entry.as_local_path().map(Path::to_path_buf))
+            .collect();
         self.status_notice = Some(format!("Moving {} items to Trash…", paths.len()));
         self.active_op = Some(ActiveOp::single_for_pane(Some(source_pane)));
         self.sync_standard_undo_menu();
@@ -675,10 +718,18 @@ impl AppState {
             return;
         };
 
+        if self.active_pane().is_remote() {
+            self.status_notice = Some(
+                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
+            );
+            return;
+        }
         if targets.len() == 1 {
             let entry = &targets[0];
-            let content =
-                ClipboardContent::new(entry.name.clone()).with_files([entry.path.clone()]);
+            let Some(path) = entry.as_local_path().map(Path::to_path_buf) else {
+                return;
+            };
+            let content = ClipboardContent::new(entry.name.clone()).with_files([path]);
             tx.copy_rich(content);
             self.status_notice = Some(format!("Copied \"{}\" to clipboard", entry.name));
             return;
@@ -689,7 +740,10 @@ impl AppState {
             .map(|entry| entry.name.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
+        let paths: Vec<PathBuf> = targets
+            .into_iter()
+            .filter_map(|entry| entry.as_local_path().map(Path::to_path_buf))
+            .collect();
         let count = paths.len();
         let content = ClipboardContent::new(label).with_files(paths);
         tx.copy_rich(content);
@@ -701,6 +755,12 @@ impl AppState {
     pub fn paste_from_clipboard(&mut self, kind: TransferKind, tx: &mut Tx) {
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
+            return;
+        }
+        if self.active_pane().is_remote() {
+            self.status_notice = Some(
+                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
+            );
             return;
         }
         tx.read_clipboard(
@@ -719,7 +779,12 @@ impl AppState {
             self.status_notice = Some("No files in clipboard".to_owned());
             return;
         }
-        let dst_dir = self.active_pane().cwd.clone();
+        let Some(dst_dir) = self.active_pane().local_cwd().map(Path::to_path_buf) else {
+            self.status_notice = Some(
+                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
+            );
+            return;
+        };
         let queue: VecDeque<QueuedTransfer> = files
             .iter()
             .cloned()
@@ -952,7 +1017,9 @@ impl AppState {
             HistoryOutcome::RemovedFolder { path } => {
                 let name = entry_display_name(&path);
                 for side in [PaneSide::Left, PaneSide::Right] {
-                    let cwd = self.pane(side).cwd.clone();
+                    let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+                        continue;
+                    };
                     if path.parent().is_some_and(|dir| same_directory(&cwd, dir))
                         || path_is_same_or_descendant(&cwd, &path)
                     {
@@ -986,7 +1053,9 @@ impl AppState {
         tx: &mut Tx,
     ) {
         for side in [PaneSide::Left, PaneSide::Right] {
-            let cwd = self.pane(side).cwd.clone();
+            let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+                continue;
+            };
             let mut select_name: Option<String> = None;
             let mut in_src_or_inside = false;
 
@@ -1299,7 +1368,9 @@ impl AppState {
         if let Some(step) = active_step {
             let src_parent = step.src.parent();
             for (idx, side) in [(0, PaneSide::Left), (1, PaneSide::Right)] {
-                let cwd = self.pane(side).cwd.clone();
+                let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+                    continue;
+                };
                 let in_dst = same_directory(&cwd, &step.dst_dir);
                 let in_src = src_parent.is_some_and(|dir| same_directory(&cwd, dir));
                 if in_dst || in_src {
@@ -1490,7 +1561,9 @@ impl AppState {
                 .is_some_and(|p| p.source_path == dst || p.source_path == src);
 
         for side in [PaneSide::Left, PaneSide::Right] {
-            let cwd = self.pane(side).cwd.clone();
+            let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+                continue;
+            };
             let in_dst = dst_parent.is_some_and(|dir| same_directory(&cwd, dir));
             let in_src_parent = kind == TransferKind::Move
                 && src_parent.is_some_and(|dir| same_directory(&cwd, dir));
@@ -1524,7 +1597,9 @@ impl AppState {
         tx: &mut Tx,
     ) {
         for side in [PaneSide::Left, PaneSide::Right] {
-            let cwd = self.pane(side).cwd.clone();
+            let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+                continue;
+            };
             let affected = removed_paths.iter().any(|removed_path| {
                 let in_parent = removed_path
                     .parent()
@@ -1549,12 +1624,14 @@ impl AppState {
         for side in [PaneSide::Left, PaneSide::Right] {
             self.pane_mut(side)
                 .rewrite_history_prefix(|dir| rewrite_path_prefix(dir, old_path, new_path));
-            let cwd = self.pane(side).cwd.clone();
+            let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+                continue;
+            };
             if parent.is_some_and(|dir| same_directory(&cwd, dir)) {
                 self.refresh_pane(side, Some(new_name.to_owned()), tx);
             } else if let Some(updated_cwd) = rewrite_path_prefix(&cwd, old_path, new_path) {
                 let pane = self.pane_mut(side);
-                pane.cwd = updated_cwd;
+                pane.cwd = crate::location::Location::Local(updated_cwd);
                 pane.canonical_cwd = None;
                 pane.dev_id = None;
                 cwd_changed = true;
@@ -1569,7 +1646,9 @@ impl AppState {
     fn refresh_panes_after_create(&mut self, created_path: &Path, folder_name: &str, tx: &mut Tx) {
         let parent = created_path.parent();
         for side in [PaneSide::Left, PaneSide::Right] {
-            let cwd = self.pane(side).cwd.clone();
+            let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+                continue;
+            };
             if parent.is_some_and(|dir| same_directory(&cwd, dir)) {
                 let select_name = if side == self.active {
                     Some(folder_name.to_owned())

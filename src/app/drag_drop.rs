@@ -324,6 +324,7 @@ impl AppState {
             && self.path_jump.is_none()
             && self.bookmarks_popover.is_none()
             && self.terminal_picker.is_none()
+            && self.connect_server.is_none()
     }
 
     /// Builds an in-app [`FileDragPayload`] for row `index` in `side` following macOS Finder rules.
@@ -337,6 +338,9 @@ impl AppState {
         }
         let pane = self.pane(side);
         if pane.load_state != PaneLoadState::Ready {
+            return None;
+        }
+        if pane.is_remote() {
             return None;
         }
         let entry = pane.entries.get(index)?;
@@ -354,17 +358,20 @@ impl AppState {
                 let dev_id = targets.first().and_then(|e| e.dev_id).or(pane.dev_id);
                 let items = targets
                     .into_iter()
-                    .map(|e| DragSourceItem {
-                        path: e.path,
-                        name: e.name,
-                        kind: e.kind,
+                    .filter_map(|e| {
+                        let path = e.as_local_path()?.to_path_buf();
+                        Some(DragSourceItem {
+                            path,
+                            name: e.name,
+                            kind: e.kind,
+                        })
                     })
                     .collect();
                 (items, dev_id)
             }
             None => (
                 vec![DragSourceItem {
-                    path: entry.path.clone(),
+                    path: entry.as_local_path()?.to_path_buf(),
                     name: entry.name.clone(),
                     kind: entry.kind,
                 }],
@@ -423,12 +430,15 @@ impl AppState {
             return false;
         }
         let pane = self.pane(target_side);
-        if pane.load_state != PaneLoadState::Ready {
+        if pane.load_state != PaneLoadState::Ready || pane.is_remote() {
             return false;
         }
         match target {
             DropTarget::Pane(side) => {
-                *side != payload.source_side && is_valid_drop_items(&payload.items, &pane.cwd)
+                let Some(cwd) = pane.local_cwd() else {
+                    return false;
+                };
+                *side != payload.source_side && is_valid_drop_items(&payload.items, cwd)
             }
             DropTarget::DirectoryRow { path, .. } | DropTarget::ParentRow { path, .. } => {
                 is_valid_drop_items(&payload.items, path)
@@ -591,9 +601,11 @@ impl AppState {
                 let item_desc = format_item_desc(&drag_out.item_names);
                 self.pane_mut(source_side).clear_selection();
                 if self.preview.as_ref().is_some_and(|preview| {
-                    source_paths
-                        .iter()
-                        .any(|moved| path_is_same_or_descendant(&preview.source_path, moved))
+                    preview.source_path.as_local_path().is_some_and(|src| {
+                        source_paths
+                            .iter()
+                            .any(|moved| path_is_same_or_descendant(src, moved))
+                    })
                 }) {
                     self.close_preview(tx);
                 }
@@ -706,11 +718,14 @@ impl AppState {
             return false;
         }
         let pane = self.pane(target_side);
-        if pane.load_state != PaneLoadState::Ready {
+        if pane.load_state != PaneLoadState::Ready || pane.is_remote() {
             return false;
         }
         let dst_dir = match target {
-            DropTarget::Pane(_) => pane.cwd.as_path(),
+            DropTarget::Pane(_) => match pane.local_cwd() {
+                Some(cwd) => cwd,
+                None => return false,
+            },
             DropTarget::DirectoryRow { path, .. } | DropTarget::ParentRow { path, .. } => {
                 path.as_path()
             }

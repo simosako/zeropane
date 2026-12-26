@@ -16,6 +16,7 @@ use crate::app::{
 };
 use crate::dir_size::{DirSizeResult, PaneDirSizeResult};
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
+use crate::location::{Location, RemotePath, SshTarget};
 use crate::ops::{self, ConflictInfo, TransferControl, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{
@@ -23,6 +24,7 @@ use crate::preview::{
     ImageStatus, MarkdownPreview, MediaKind, MediaPreview, MermaidPreview, MetadataPreview,
     PdfDocumentPreview, PreviewContent, PreviewState, ThumbnailPreview,
 };
+use crate::ssh::config::SshHostEntry;
 use crate::terminal::{KnownTerminal, TerminalOption, TerminalPreference};
 
 /// Setup callback type for a headless devtools demo scene.
@@ -60,6 +62,8 @@ pub const SCENES: &[(&str, SceneFn)] = &[
     ("external-drop", scene_external_drop),
     ("op-progress", scene_op_progress),
     ("dir-size", scene_dir_size),
+    ("ssh-remote", scene_ssh_remote),
+    ("connect-server", scene_connect_server),
 ];
 
 fn demo_left_pane() -> PaneState {
@@ -848,7 +852,9 @@ fn scene_path_jump(state: &mut AppState) {
 fn scene_inline_rename(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     let index = state.left.selected;
-    if let Some(entry) = state.left.selected_entry().cloned() {
+    if let Some(entry) = state.left.selected_entry().cloned()
+        && let Some(src_path) = entry.as_local_path().map(PathBuf::from)
+    {
         let selection_end = ops::rename_selection_end(&entry.name, entry.kind);
         let mut edit = TextEdit::new(entry.name.clone());
         edit.anchor = 0;
@@ -858,7 +864,7 @@ fn scene_inline_rename(state: &mut AppState) {
         state.rename = Some(RenameMeta {
             side: PaneSide::Left,
             index,
-            src_path: entry.path,
+            src_path,
             original_name: entry.name,
             error: None,
         });
@@ -874,7 +880,11 @@ fn scene_new_folder(state: &mut AppState) {
     state.new_folder_edit = edit;
     state.new_folder = Some(NewFolderMeta {
         side: PaneSide::Left,
-        parent_dir: state.left.cwd.clone(),
+        parent_dir: state
+            .left
+            .local_cwd()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/")),
         error: None,
     });
 }
@@ -931,9 +941,9 @@ fn scene_conflict_batch(state: &mut AppState) {
 
 fn scene_quick_filter(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
-    state
-        .left
-        .record_history(std::path::Path::new("/Users/demo/Projects/zeropane/src"));
+    state.left.record_history(&crate::location::Location::local(
+        "/Users/demo/Projects/zeropane/src",
+    ));
     state.left.filter_open = true;
     state.left_filter_edit = TextEdit::new("rs".to_owned());
     let _ = state
@@ -983,10 +993,13 @@ fn scene_drag_drop(state: &mut AppState) {
     let dragged_entries = state.left.action_targets();
     let items: Vec<DragSourceItem> = dragged_entries
         .iter()
-        .map(|entry| DragSourceItem {
-            path: entry.path.clone(),
-            name: entry.name.clone(),
-            kind: entry.kind,
+        .filter_map(|entry| {
+            let path = entry.as_local_path()?.to_path_buf();
+            Some(DragSourceItem {
+                path,
+                name: entry.name.clone(),
+                kind: entry.kind,
+            })
         })
         .collect();
     let source_paths: HashSet<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
@@ -996,7 +1009,7 @@ fn scene_drag_drop(state: &mut AppState) {
         .iter()
         .enumerate()
         .find(|(_, entry)| entry.kind == EntryKind::Directory)
-        .map(|(index, entry)| (index, entry.path.clone()));
+        .and_then(|(index, entry)| Some((index, entry.as_local_path()?.to_path_buf())));
     let hovered_target = target_dir.map(|(index, path)| HoveredDropTarget {
         target: DropTarget::DirectoryRow {
             side: PaneSide::Right,
@@ -1028,7 +1041,7 @@ fn scene_external_drop(state: &mut AppState) {
         .iter()
         .enumerate()
         .find(|(_, entry)| entry.kind == EntryKind::Directory)
-        .map(|(index, entry)| (index, entry.path.clone()));
+        .and_then(|(index, entry)| Some((index, entry.as_local_path()?.to_path_buf())));
     let hovered_target = target_dir.map(|(index, path)| HoveredDropTarget {
         target: DropTarget::DirectoryRow {
             side: PaneSide::Right,
@@ -1168,4 +1181,117 @@ fn scene_dir_size(state: &mut AppState) {
             PreviewContent::Metadata(meta),
         ));
     }
+}
+
+fn demo_remote_ssh_pane() -> PaneState {
+    let target = SshTarget::new("prod-web");
+    let base = RemotePath::new(target.clone(), "/var/log");
+    let entries = vec![
+        DirEntry::parent_row(RemotePath::new(target, "/var")),
+        DirEntry::from_parts(
+            "nginx".to_owned(),
+            base.join("nginx"),
+            EntryKind::Directory,
+            None,
+            "2m ago".to_owned(),
+        )
+        .with_mode(Some(0o040_755)),
+        DirEntry::from_parts(
+            "systemd".to_owned(),
+            base.join("systemd"),
+            EntryKind::Directory,
+            None,
+            "18m ago".to_owned(),
+        )
+        .with_mode(Some(0o040_755)),
+        DirEntry::from_parts(
+            "auth.log".to_owned(),
+            base.join("auth.log"),
+            EntryKind::File,
+            Some(142_800),
+            "4m ago".to_owned(),
+        )
+        .with_mode(Some(0o100_640)),
+        DirEntry::from_parts(
+            "current".to_owned(),
+            base.join("current"),
+            EntryKind::File,
+            Some(14),
+            "1h ago".to_owned(),
+        )
+        .with_symlink(true)
+        .with_mode(Some(0o120_777)),
+        DirEntry::from_parts(
+            "syslog".to_owned(),
+            base.join("syslog"),
+            EntryKind::File,
+            Some(2_480_128),
+            "just now".to_owned(),
+        )
+        .with_mode(Some(0o100_644)),
+        DirEntry::from_parts(
+            "ufw.log".to_owned(),
+            base.join("ufw.log"),
+            EntryKind::File,
+            Some(18_432),
+            "25m ago".to_owned(),
+        )
+        .with_mode(Some(0o100_640)),
+    ];
+    PaneState::with_entries(Location::Ssh(base), entries, 5)
+}
+
+fn scene_ssh_remote(state: &mut AppState) {
+    state.reset_for_scene(
+        demo_remote_ssh_pane(),
+        demo_left_pane(),
+        PaneSide::Left,
+        Some(PathBuf::from("/Users/demo")),
+    );
+    if let Some(entry) = state.left.selected_entry().cloned() {
+        state.preview = Some(PreviewState::remote_metadata(PaneSide::Right, &entry, 1));
+    }
+}
+
+fn scene_connect_server(state: &mut AppState) {
+    state.reset_for_scene(
+        demo_remote_ssh_pane(),
+        demo_left_pane(),
+        PaneSide::Left,
+        Some(PathBuf::from("/Users/demo")),
+    );
+    state.open_connect_server_popover_with_items(
+        vec![
+            SshHostEntry {
+                alias: "prod-web".to_owned(),
+                hostname: Some("10.0.1.10".to_owned()),
+                user: Some("deploy".to_owned()),
+                port: None,
+                proxy_jump: Some("bastion".to_owned()),
+            },
+            SshHostEntry {
+                alias: "prod-db".to_owned(),
+                hostname: Some("10.0.1.22".to_owned()),
+                user: Some("postgres".to_owned()),
+                port: Some(2222),
+                proxy_jump: Some("bastion".to_owned()),
+            },
+            SshHostEntry {
+                alias: "staging-api".to_owned(),
+                hostname: Some("staging.example.internal".to_owned()),
+                user: Some("ops".to_owned()),
+                port: None,
+                proxy_jump: None,
+            },
+            SshHostEntry {
+                alias: "homelab-nas".to_owned(),
+                hostname: Some("192.168.1.40".to_owned()),
+                user: Some("admin".to_owned()),
+                port: None,
+                proxy_jump: None,
+            },
+        ],
+        vec![SshTarget::new("prod-web")],
+    );
+    state.connect_server_edit.focused = true;
 }

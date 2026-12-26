@@ -1,6 +1,8 @@
 //! Pane focus switching, directory navigation, history, sorting, refresh, and inline editors.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
@@ -8,6 +10,7 @@ use rune::{Key, KeyEvent, TextEdit, Tx};
 #[cfg(test)]
 use crate::fs::DirEntry;
 use crate::fs::{self, EntryKind, JumpTarget, SortColumn, SortDirection, SortSpec};
+use crate::location::{self, Location};
 use crate::ops;
 use crate::pane::{PaneLoadState, PaneSide};
 use crate::preview::PreviewContent;
@@ -85,16 +88,16 @@ impl AppState {
     pub fn navigate_pane(
         &mut self,
         side: PaneSide,
-        target_dir: PathBuf,
+        target_dir: impl Into<Location>,
         select_child_name: Option<String>,
     ) {
-        self.navigate_pane_with_history(side, target_dir, select_child_name, true);
+        self.navigate_pane_with_history(side, target_dir.into(), select_child_name, true);
     }
 
-    fn navigate_pane_with_history(
+    pub(super) fn prepare_pane_navigation(
         &mut self,
         side: PaneSide,
-        target_dir: PathBuf,
+        target_dir: Location,
         select_child_name: Option<String>,
         record_history: bool,
     ) {
@@ -119,40 +122,100 @@ impl AppState {
         if side == self.active && self.preview.is_some() {
             self.teardown_preview_resources();
         }
+        if let Some(local) = target_dir.as_local_path() {
+            self.last_local_dirs[pane_side_index(side)] = local.to_path_buf();
+        }
         if record_history {
             self.pane_mut(side).record_history(&target_dir);
         }
-        let generation = self
+        let _ = self
             .pane_mut(side)
-            .begin_navigation(target_dir.clone(), select_child_name);
+            .begin_navigation(target_dir, select_child_name);
         self.deferred_watch_refresh[pane_side_index(side)] = false;
         self.sync_directory_watcher();
+        self.reconcile_ssh_sessions();
+    }
 
-        let Some(handle) = self.app_handle.clone() else {
-            return;
-        };
+    fn navigate_pane_with_history(
+        &mut self,
+        side: PaneSide,
+        target_dir: Location,
+        select_child_name: Option<String>,
+        record_history: bool,
+    ) {
+        self.prepare_pane_navigation(side, target_dir.clone(), select_child_name, record_history);
+        let generation = self.pane(side).load_gen;
+        let cancel = self.reset_pane_load_cancel(side);
 
-        let task_name = match side {
-            PaneSide::Left => "zeropane read left dir",
-            PaneSide::Right => "zeropane read right dir",
-        };
-        let _ = rune::task::spawn(task_name, move || {
-            let result = read_directory_listing_safe(&target_dir);
-            handle.update_if(move |state, tx| {
-                let changed = state.apply_listing_result(side, generation, result);
-                if changed {
-                    tx.scroll_to_instant(side.scroll_key(), 0.0, 0.0);
-                    if let Some(target_y) = state.pane(side).target_scroll_for_selection() {
-                        state.pane(side).set_scroll_y(target_y);
-                        tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
-                    }
-                    if side == state.active && state.preview.is_some() {
-                        state.refresh_preview_for_active(tx);
+        match target_dir {
+            Location::Local(local_dir) => {
+                let Some(handle) = self.app_handle.clone() else {
+                    return;
+                };
+                let task_name = match side {
+                    PaneSide::Left => "zeropane read left dir",
+                    PaneSide::Right => "zeropane read right dir",
+                };
+                let _ = rune::task::spawn(task_name, move || {
+                    let result = read_directory_listing_safe(&local_dir);
+                    handle.update_if(move |state, tx| {
+                        let changed = state.apply_listing_result(side, generation, result);
+                        if changed {
+                            tx.scroll_to_instant(side.scroll_key(), 0.0, 0.0);
+                            if let Some(target_y) = state.pane(side).target_scroll_for_selection() {
+                                state.pane(side).set_scroll_y(target_y);
+                                tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
+                            }
+                            if side == state.active && state.preview.is_some() {
+                                state.refresh_preview_for_active(tx);
+                            }
+                        }
+                        changed
+                    });
+                });
+            }
+            Location::Ssh(remote_dir) => {
+                let backend = Arc::clone(&self.ssh_backend);
+                if let Some(handle) = self.app_handle.clone() {
+                    let task_name = match side {
+                        PaneSide::Left => "zeropane read left ssh dir",
+                        PaneSide::Right => "zeropane read right ssh dir",
+                    };
+                    let _ = rune::task::spawn(task_name, move || {
+                        let result = backend.list_dir(&remote_dir, SystemTime::now(), &|| {
+                            cancel.load(Ordering::Relaxed)
+                        });
+                        handle.update_if(move |state, tx| {
+                            let changed = state.apply_listing_result(side, generation, result);
+                            if changed {
+                                state.reconcile_ssh_sessions();
+                                tx.scroll_to_instant(side.scroll_key(), 0.0, 0.0);
+                                if let Some(target_y) =
+                                    state.pane(side).target_scroll_for_selection()
+                                {
+                                    state.pane(side).set_scroll_y(target_y);
+                                    tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
+                                }
+                                if side == state.active && state.preview.is_some() {
+                                    state.refresh_preview_for_active(tx);
+                                }
+                            }
+                            changed
+                        });
+                    });
+                } else {
+                    #[cfg(test)]
+                    if self.sync_remote_backend {
+                        let result = backend.list_dir(&remote_dir, SystemTime::now(), &|| {
+                            cancel.load(Ordering::Relaxed)
+                        });
+                        if self.apply_listing_result(side, generation, result) {
+                            self.reconcile_ssh_sessions();
+                        }
                     }
                 }
-                changed
-            });
-        });
+            }
+        }
     }
 
     /// Navigates `side` back one entry in its directory history (`⌘[`), restoring cursor proximity.
@@ -193,8 +256,13 @@ impl AppState {
         result: Result<fs::DirListing, String>,
     ) -> bool {
         let show_hidden = self.show_hidden;
-        self.pane_mut(side)
-            .apply_listing_result(generation, result, show_hidden)
+        let changed = self
+            .pane_mut(side)
+            .apply_listing_result(generation, result, show_hidden);
+        if changed {
+            self.note_remote_truncation_if_needed(side);
+        }
+        changed
     }
 
     /// Applies an asynchronous directory load result for `side` if `generation` is still current.
@@ -291,12 +359,10 @@ impl AppState {
     /// Navigates `side` up to its parent directory, scheduling the exited folder to be reselected.
     pub fn navigate_parent(&mut self, side: PaneSide) -> bool {
         let cwd = &self.pane(side).cwd;
-        let Some(parent) = cwd.parent().map(Path::to_path_buf) else {
+        let Some(parent) = cwd.parent() else {
             return false;
         };
-        let exited_name = cwd
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
+        let exited_name = cwd.file_name();
         self.navigate_pane(side, parent, exited_name);
         true
     }
@@ -360,38 +426,80 @@ impl AppState {
         let generation = self
             .pane_mut(side)
             .begin_refresh(select_name, fallback_index);
+        let cancel = self.reset_pane_load_cancel(side);
 
-        let Some(handle) = self.app_handle.clone() else {
-            // In headless unit tests without a live AppHandle, apply synchronously if target exists.
-            if target_dir.is_dir() {
-                let result = fs::read_directory_listing(&target_dir, SystemTime::now());
-                self.finish_pane_refresh_with_options(
-                    side,
-                    generation,
-                    result,
-                    force_preview_refresh,
-                    tx,
-                );
+        match target_dir {
+            Location::Local(local_dir) => {
+                let Some(handle) = self.app_handle.clone() else {
+                    // In headless unit tests without a live AppHandle, apply synchronously if target exists.
+                    if local_dir.is_dir() {
+                        let result = fs::read_directory_listing(&local_dir, SystemTime::now());
+                        self.finish_pane_refresh_with_options(
+                            side,
+                            generation,
+                            result,
+                            force_preview_refresh,
+                            tx,
+                        );
+                    }
+                    return;
+                };
+
+                let task_name = match side {
+                    PaneSide::Left => "zeropane refresh left dir",
+                    PaneSide::Right => "zeropane refresh right dir",
+                };
+                let _ = rune::task::spawn(task_name, move || {
+                    let result = read_directory_listing_safe(&local_dir);
+                    handle.update_if(move |state, tx| {
+                        state.finish_pane_refresh_with_options(
+                            side,
+                            generation,
+                            result,
+                            force_preview_refresh,
+                            tx,
+                        )
+                    });
+                });
             }
-            return;
-        };
-
-        let task_name = match side {
-            PaneSide::Left => "zeropane refresh left dir",
-            PaneSide::Right => "zeropane refresh right dir",
-        };
-        let _ = rune::task::spawn(task_name, move || {
-            let result = read_directory_listing_safe(&target_dir);
-            handle.update_if(move |state, tx| {
-                state.finish_pane_refresh_with_options(
-                    side,
-                    generation,
-                    result,
-                    force_preview_refresh,
-                    tx,
-                )
-            });
-        });
+            Location::Ssh(remote_dir) => {
+                let backend = Arc::clone(&self.ssh_backend);
+                if let Some(handle) = self.app_handle.clone() {
+                    let task_name = match side {
+                        PaneSide::Left => "zeropane refresh left ssh dir",
+                        PaneSide::Right => "zeropane refresh right ssh dir",
+                    };
+                    let _ = rune::task::spawn(task_name, move || {
+                        let result = backend.list_dir(&remote_dir, SystemTime::now(), &|| {
+                            cancel.load(Ordering::Relaxed)
+                        });
+                        handle.update_if(move |state, tx| {
+                            state.finish_pane_refresh_with_options(
+                                side,
+                                generation,
+                                result,
+                                force_preview_refresh,
+                                tx,
+                            )
+                        });
+                    });
+                } else {
+                    #[cfg(test)]
+                    if self.sync_remote_backend {
+                        let result = backend.list_dir(&remote_dir, SystemTime::now(), &|| {
+                            cancel.load(Ordering::Relaxed)
+                        });
+                        self.finish_pane_refresh_with_options(
+                            side,
+                            generation,
+                            result,
+                            force_preview_refresh,
+                            tx,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn finish_pane_refresh_with_options(
@@ -442,7 +550,11 @@ impl AppState {
         self.set_active_pane(side);
         self.dismiss_transient_ui(tx);
         self.close_empty_filter_bar(side);
-        let initial = self.display_path(side);
+        let initial = if self.pane(side).is_remote() {
+            self.pane(side).cwd.to_editor_string()
+        } else {
+            self.display_path(side)
+        };
         let mut edit = TextEdit::new(initial);
         edit.anchor = 0;
         edit.focus = edit.text.len();
@@ -478,11 +590,69 @@ impl AppState {
         let Some(target_pane) = self.path_jump.as_ref().map(|jump| jump.target_pane) else {
             return false;
         };
-        let resolved = fs::resolve_jump_path(
-            &self.path_jump_edit.text,
-            &self.pane(target_pane).cwd,
-            self.home_dir.as_deref(),
-        );
+        let raw = self.path_jump_edit.text.trim().to_owned();
+        if raw.is_empty() {
+            if let Some(jump) = self.path_jump.as_mut() {
+                jump.error = Some("Enter a path".to_owned());
+            }
+            tx.focus(PATH_JUMP_INPUT_KEY, true);
+            return false;
+        }
+
+        if location::is_ssh_uri(&raw) {
+            match location::parse_ssh_uri(&raw) {
+                Ok(parsed) => {
+                    self.path_jump = None;
+                    self.path_jump_edit = TextEdit::default();
+                    tx.blur();
+                    self.connect_ssh_pane(target_pane, parsed, tx);
+                    self.flush_deferred_watch_refresh(tx);
+                    return true;
+                }
+                Err(message) => {
+                    if let Some(jump) = self.path_jump.as_mut() {
+                        jump.error = Some(message);
+                    }
+                    tx.focus(PATH_JUMP_INPUT_KEY, true);
+                    return false;
+                }
+            }
+        }
+
+        if let Some(remote_cwd) = self.pane(target_pane).cwd.as_ssh().cloned() {
+            if let Some(local_raw) = location::strip_file_uri(&raw)
+                .map(str::to_owned)
+                .or_else(|| (raw == "~" || raw.starts_with("~/")).then(|| raw.clone()))
+            {
+                let fallback = self.fallback_local_dir(target_pane);
+                return self.finish_local_path_jump(
+                    target_pane,
+                    fs::resolve_jump_path(&local_raw, &fallback, self.home_dir.as_deref()),
+                    tx,
+                );
+            }
+            let next_remote = remote_cwd.join(&raw);
+            self.path_jump = None;
+            self.path_jump_edit = TextEdit::default();
+            tx.blur();
+            self.navigate_pane(target_pane, Location::Ssh(next_remote), None);
+            self.flush_deferred_watch_refresh(tx);
+            return true;
+        }
+
+        let Some(local_cwd) = self.pane(target_pane).local_cwd().map(Path::to_path_buf) else {
+            return false;
+        };
+        let resolved = fs::resolve_jump_path(&raw, &local_cwd, self.home_dir.as_deref());
+        self.finish_local_path_jump(target_pane, resolved, tx)
+    }
+
+    fn finish_local_path_jump(
+        &mut self,
+        target_pane: PaneSide,
+        resolved: Result<JumpTarget, String>,
+        tx: &mut Tx,
+    ) -> bool {
         match resolved {
             Ok(JumpTarget::Directory(dir)) => {
                 self.path_jump = None;
@@ -540,11 +710,17 @@ impl AppState {
         edit.anchor = 0;
         edit.focus = selection_end;
 
+        let Some(src_path) = entry.as_local_path().map(Path::to_path_buf) else {
+            self.status_notice = Some(
+                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
+            );
+            return false;
+        };
         self.rename_edit = edit;
         self.rename = Some(RenameMeta {
             side,
             index,
-            src_path: entry.path,
+            src_path,
             original_name: entry.name,
             error: None,
         });
@@ -657,7 +833,12 @@ impl AppState {
         self.close_empty_filter_bar(self.active);
 
         let side = self.active;
-        let parent_dir = self.pane(side).cwd.clone();
+        let Some(parent_dir) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+            self.status_notice = Some(
+                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
+            );
+            return false;
+        };
         let initial = ops::default_new_folder_name(&parent_dir);
         let mut edit = TextEdit::new(initial);
         edit.anchor = 0;
@@ -911,9 +1092,11 @@ impl AppState {
         true
     }
 
-    /// Formats the active pane's directory path with `~` home abbreviation.
+    /// Formats the active pane's directory path (`~`-abbreviated for local, POSIX path for remote).
     #[must_use]
     pub fn display_path(&self, side: PaneSide) -> String {
-        fs::abbreviate_home(&self.pane(side).cwd, self.home_dir.as_deref())
+        self.pane(side)
+            .cwd
+            .header_path_label(self.home_dir.as_deref())
     }
 }

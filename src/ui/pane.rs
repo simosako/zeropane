@@ -52,7 +52,7 @@ fn pane_path_jump(p: &'static Palette, state: &AppState, jump: &PathJumpMeta) ->
                 .label("Go to folder path")
                 .single_line()
                 .select_all_on_focus(true)
-                .placeholder("Enter path (e.g. ~/Projects or /tmp)", p.text_muted)
+                .placeholder("Enter path or ssh://host/path", p.text_muted)
                 .color(p.text_primary)
                 .caret(p.active_accent, p.row_selected_active.alpha(0.45))
                 .grow(1.0)
@@ -94,18 +94,20 @@ pub(super) fn pane_header(p: &'static Palette, state: &AppState, side: PaneSide,
     } else {
         p.text_secondary
     };
-    let (key, back_key, forward_key, path_key) = match side {
+    let (key, back_key, forward_key, path_key, ssh_badge_key) = match side {
         PaneSide::Left => (
             "pane-left-header",
             "pane-left-back",
             "pane-left-forward",
             "pane-left-path",
+            "pane-left-ssh-badge",
         ),
         PaneSide::Right => (
             "pane-right-header",
             "pane-right-back",
             "pane-right-forward",
             "pane-right-path",
+            "pane-right-ssh-badge",
         ),
     };
 
@@ -158,7 +160,7 @@ pub(super) fn pane_header(p: &'static Palette, state: &AppState, side: PaneSide,
     {
         pane_path_jump(p, state, jump)
     } else {
-        row()
+        let mut path_btn = row()
             .key(path_key)
             .role("button")
             .label(format!("Edit path: {path_label}"))
@@ -172,17 +174,53 @@ pub(super) fn pane_header(p: &'static Palette, state: &AppState, side: PaneSide,
             .hover_fill(p.row_hover)
             .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                 s.open_path_jump_for(side, tx);
-            })
-            .child(theme::folder_icon(folder_color))
-            .child(
-                text(path_label)
-                    .key("pane-path")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .font(theme::FONT_LABEL)
-                    .color(text_color)
-                    .truncate(),
-            )
+            });
+        if let Some(ssh_target) = pane.ssh_target() {
+            let host_label = ssh_target.display_label();
+            let badge_border = if is_active {
+                p.active_accent.alpha(0.55)
+            } else {
+                p.border
+            };
+            path_btn = path_btn.child(
+                row()
+                    .key(ssh_badge_key)
+                    .h(18.0)
+                    .px(6.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(4.0)
+                    .fill(p.preview_badge_bg)
+                    .border_sides([hair, hair, hair, hair], badge_border)
+                    .child(
+                        text("SSH")
+                            .font(theme::FONT_META)
+                            .color(if is_active {
+                                p.active_accent
+                            } else {
+                                p.text_muted
+                            })
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(host_label)
+                            .font(theme::FONT_META)
+                            .color(text_color)
+                            .truncate(),
+                    ),
+            );
+        } else {
+            path_btn = path_btn.child(theme::folder_icon(folder_color));
+        }
+        path_btn.child(
+            text(path_label)
+                .key("pane-path")
+                .grow(1.0)
+                .min_w(0.0)
+                .font(theme::FONT_LABEL)
+                .color(text_color)
+                .truncate(),
+        )
     };
 
     row()
@@ -580,7 +618,10 @@ fn pane_content(p: &'static Palette, state: &AppState, side: PaneSide, is_active
         })
         .on_payload_hover(
             move |s: &mut AppState, hover: &PayloadHover, tx: &mut rune::Tx| {
-                let dst_dir = s.pane(side).cwd.clone();
+                let Some(dst_dir) = s.pane(side).local_cwd().map(std::path::Path::to_path_buf)
+                else {
+                    return;
+                };
                 let dst_dev_id = s.pane(side).dev_id;
                 s.update_drag_hover(
                     DropTarget::Pane(side),
@@ -593,7 +634,10 @@ fn pane_content(p: &'static Palette, state: &AppState, side: PaneSide, is_active
         )
         .on_payload_drop_as(
             move |s: &mut AppState, payload: &FileDragPayload, _pt, tx: &mut rune::Tx| {
-                let dst_dir = s.pane(side).cwd.clone();
+                let Some(dst_dir) = s.pane(side).local_cwd().map(std::path::Path::to_path_buf)
+                else {
+                    return;
+                };
                 let dst_dev_id = s.pane(side).dev_id;
                 s.handle_file_drop(payload, &DropTarget::Pane(side), &dst_dir, dst_dev_id, tx);
             },
@@ -603,21 +647,31 @@ fn pane_content(p: &'static Palette, state: &AppState, side: PaneSide, is_active
         })
         .drop_feedback(move |s: &AppState, info: &DropInfo<'_>| {
             let pane = s.pane(side);
-            s.evaluate_external_drop_feedback(&DropTarget::Pane(side), &pane.cwd, pane.dev_id, info)
+            let Some(cwd) = pane.local_cwd() else {
+                return rune::DropFeedback::none();
+            };
+            s.evaluate_external_drop_feedback(&DropTarget::Pane(side), cwd, pane.dev_id, info)
         })
         .on_drop_hover(move |s: &mut AppState, over: bool, tx: &mut rune::Tx| {
-            let dst_dir = s.pane(side).cwd.clone();
+            let Some(dst_dir) = s.pane(side).local_cwd().map(std::path::Path::to_path_buf) else {
+                return;
+            };
             let dst_dev_id = s.pane(side).dev_id;
             s.update_external_drop_hover(DropTarget::Pane(side), dst_dir, dst_dev_id, over, tx);
         })
         .on_drop_move(move |s: &mut AppState, _pt, tx: &mut rune::Tx| {
-            let dst_dir = s.pane(side).cwd.clone();
+            let Some(dst_dir) = s.pane(side).local_cwd().map(std::path::Path::to_path_buf) else {
+                return;
+            };
             let dst_dev_id = s.pane(side).dev_id;
             s.update_external_drop_move(DropTarget::Pane(side), dst_dir, dst_dev_id, tx);
         })
         .on_drop_files(
             move |s: &mut AppState, paths: &[std::path::PathBuf], tx: &mut rune::Tx| {
-                let dst_dir = s.pane(side).cwd.clone();
+                let Some(dst_dir) = s.pane(side).local_cwd().map(std::path::Path::to_path_buf)
+                else {
+                    return;
+                };
                 let dst_dev_id = s.pane(side).dev_id;
                 s.handle_external_file_drop(
                     paths,
@@ -703,10 +757,9 @@ fn virtual_entry_list(
                         let selected = current_pane.is_row_selected(index);
                         let is_cursor = index == current_pane.selected;
                         let pane_active = s.active == side;
-                        let renaming = s
-                            .rename
-                            .as_ref()
-                            .filter(|r| r.side == side && r.src_path == entry.path);
+                        let renaming = s.rename.as_ref().filter(|r| {
+                            r.side == side && entry.as_local_path() == Some(r.src_path.as_path())
+                        });
                         entry_row(
                             p,
                             s,
@@ -730,22 +783,23 @@ fn row_drop_info(
 ) -> Option<(DropTarget, PathBuf, Option<u64>)> {
     let pane = s.pane(side);
     let entry = pane.entries.get(index)?;
+    let local_path = entry.as_local_path()?.to_path_buf();
     match entry.kind {
         EntryKind::Directory => Some((
             DropTarget::DirectoryRow {
                 side,
                 index,
-                path: entry.path.clone(),
+                path: local_path.clone(),
             },
-            entry.path.clone(),
+            local_path,
             entry.dev_id.or(pane.dev_id),
         )),
         EntryKind::Parent => Some((
             DropTarget::ParentRow {
                 side,
-                path: entry.path.clone(),
+                path: local_path.clone(),
             },
-            entry.path.clone(),
+            local_path,
             entry.dev_id.or(pane.parent_dev_id),
         )),
         EntryKind::File | EntryKind::AppBundle => None,
@@ -776,10 +830,14 @@ fn entry_row(
         .hovered_drop_target()
         .is_some_and(|h| match &h.target {
             DropTarget::DirectoryRow { side: hs, path, .. } => {
-                *hs == side && entry.kind == EntryKind::Directory && path == &entry.path
+                *hs == side
+                    && entry.kind == EntryKind::Directory
+                    && entry.as_local_path() == Some(path.as_path())
             }
             DropTarget::ParentRow { side: hs, path } => {
-                *hs == side && entry.kind == EntryKind::Parent && path == &entry.path
+                *hs == side
+                    && entry.kind == EntryKind::Parent
+                    && entry.as_local_path() == Some(path.as_path())
             }
             DropTarget::Pane(_) => false,
         });
@@ -832,7 +890,10 @@ fn entry_row(
         row_el = row_el.border(1.0, p.active_accent.alpha(0.6));
     }
 
-    if state.is_path_dragged(side, &entry.path) {
+    if entry
+        .as_local_path()
+        .is_some_and(|path| state.is_path_dragged(side, path))
+    {
         row_el = row_el.opacity(0.45);
     }
 

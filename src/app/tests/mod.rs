@@ -3,6 +3,7 @@ mod drag_drop;
 mod external_and_input;
 mod operations;
 mod preview;
+mod ssh;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -599,7 +600,10 @@ fn inline_rename_synchronizes_quick_look_opposite_pane_and_cancel_triggers() {
         Some("handbook.txt")
     );
     assert_eq!(
-        rt.state.preview.as_ref().map(|p| p.source_path.as_path()),
+        rt.state
+            .preview
+            .as_ref()
+            .and_then(|p| p.source_path.as_local_path()),
         Some(left.join("handbook.txt").as_path())
     );
 

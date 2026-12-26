@@ -1289,9 +1289,9 @@ fn secondary_press_hits_rows_multi_selection_parent_and_empty_pane_background() 
 #[test]
 fn pane_header_history_buttons_and_quick_filter_bar_interactions() {
     let mut state = sample_state();
-    state
-        .left
-        .record_history(std::path::Path::new("/Users/demo/Projects/other"));
+    state.left.record_history(&crate::location::Location::local(
+        "/Users/demo/Projects/other",
+    ));
     let mut rt = runtime(state);
 
     // Default view hides filter bars and renders Back/Forward buttons in both pane headers.
@@ -2230,12 +2230,20 @@ fn row_drag_source_preserves_clicks_and_activates_dimmed_preview_past_threshold(
     let drag = rt.state.active_drag.as_ref().expect("active drag");
     assert_eq!(drag.payload.items.len(), 2);
     assert!(
-        rt.state
-            .is_path_dragged(PaneSide::Left, &rt.state.left.entries[2].path)
+        rt.state.is_path_dragged(
+            PaneSide::Left,
+            rt.state.left.entries[2]
+                .as_local_path()
+                .expect("local row 2")
+        )
     );
     assert!(
-        rt.state
-            .is_path_dragged(PaneSide::Left, &rt.state.left.entries[3].path)
+        rt.state.is_path_dragged(
+            PaneSide::Left,
+            rt.state.left.entries[3]
+                .as_local_path()
+                .expect("local row 3")
+        )
     );
 
     // Releasing without a drop target ends drag cleanly and clears dimming.
@@ -2919,7 +2927,7 @@ fn release_hidden_recommit_after_file_ops_does_not_panic() {
 
     rt.update(|s, tx| {
         s.handle_window_reopen(false, tx);
-        s.left.cwd = dir_b.path().to_path_buf();
+        s.left.cwd = crate::location::Location::Local(dir_b.path().to_path_buf());
         let g = s.left.load_gen;
         s.apply_load_result(PaneSide::Left, g, Ok(entries_b.clone()));
     });
@@ -3218,7 +3226,10 @@ fn status_bar_and_quick_look_render_dir_size_totals_delayed_cancel_and_metadata_
     let mut rt = runtime(sample_state());
 
     // 1. Completed active-pane total + child sizes render in status bar and keep opposite pane independent.
-    let src_path = rt.state.left.entries[1].path.clone();
+    let src_path = rt.state.left.entries[1]
+        .as_local_path()
+        .expect("local src")
+        .to_path_buf();
     rt.update(|s, _| {
         s.left.apply_pane_dir_size(PaneDirSizeResult {
             total: DirSizeResult {
@@ -3510,4 +3521,124 @@ fn format_archive_summary_handles_zip64_u64_max_without_overflow() {
     };
     let summary = super::preview::format_archive_summary(&huge);
     assert!(summary.contains("99% saved"), "got: {summary}");
+}
+
+#[test]
+fn connect_server_popover_remote_badge_and_metadata_quick_look_render_and_interact() {
+    use crate::location::{Location, RemotePath, SshTarget};
+    use crate::ssh::config::SshHostEntry;
+
+    let mut state = sample_state();
+    let host = SshTarget::new("prod-web");
+    let base = RemotePath::new(host.clone(), "/var/log");
+    let entries = vec![
+        DirEntry::parent_row(RemotePath::new(host.clone(), "/var")),
+        DirEntry::from_parts(
+            "nginx".to_owned(),
+            base.join("nginx"),
+            EntryKind::Directory,
+            None,
+            "2m ago".to_owned(),
+        )
+        .with_mode(Some(0o040_755)),
+        DirEntry::from_parts(
+            "syslog".to_owned(),
+            base.join("syslog"),
+            EntryKind::File,
+            Some(4_096),
+            "1m ago".to_owned(),
+        )
+        .with_mode(Some(0o100_644)),
+    ];
+    state.left = PaneState::with_entries(Location::Ssh(base), entries, 2);
+    let mut rt = runtime(state);
+
+    // 1. Remote pane header displays the [SSH] host badge and titlebar shows active SSH trigger.
+    assert!(rt.find("ssh-trigger").is_some());
+    assert!(rt.find("ssh-active-dot").is_some());
+    assert!(rt.find("pane-left-ssh-badge").is_some());
+    assert!(rt.find("pane-right-ssh-badge").is_none());
+
+    // 2. Opening Quick Look on a remote regular file renders immediate metadata card.
+    rt.update(|s, tx| s.open_preview_for_active(tx));
+    rt.frame(0.0);
+    assert!(rt.find("quick-look-header").is_some());
+    assert!(rt.find("quick-look-metadata-card").is_some());
+    assert!(rt.find("quick-look-thumbnail-body").is_none());
+
+    // 3. Opening Connect to Server via ⌘K/menu dismisses Bookmarks cleanly, and clicking ssh-trigger toggles it.
+    rt.update(|s, tx| {
+        let _ = s.open_bookmarks_popover(tx);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bookmarks-popover").is_some());
+
+    rt.update(|s, tx| {
+        let _ = s.toggle_connect_server_popover(tx);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bookmarks-popover").is_none());
+    assert!(rt.find("connect-server-popover").is_some());
+    assert!(rt.find("connect-server-input").is_some());
+
+    // Closing and reopening via clicking the SSH titlebar trigger button.
+    rt.update(|s, tx| {
+        let _ = s.close_connect_server_popover(Some(tx));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("connect-server-popover").is_none());
+
+    rt.click("ssh-trigger");
+    rt.frame(0.0);
+    assert!(rt.find("connect-server-popover").is_some());
+
+    // Populate discovered hosts + active session and verify live filtering and Disconnect button.
+    rt.update(|s, _| {
+        s.open_connect_server_popover_with_items(
+            vec![
+                SshHostEntry {
+                    alias: "prod-web".to_owned(),
+                    hostname: Some("10.0.1.10".to_owned()),
+                    user: Some("deploy".to_owned()),
+                    port: None,
+                    proxy_jump: Some("bastion".to_owned()),
+                },
+                SshHostEntry {
+                    alias: "staging-api".to_owned(),
+                    hostname: Some("10.0.2.20".to_owned()),
+                    user: Some("ops".to_owned()),
+                    port: Some(2222),
+                    proxy_jump: None,
+                },
+            ],
+            vec![host],
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("ssh-active-0").is_some());
+    assert!(rt.find("ssh-disconnect-0").is_some());
+    assert!(rt.find("ssh-host-0").is_some());
+    assert!(rt.find("ssh-host-1").is_some());
+
+    // Filtering narrows the visible host list in memory.
+    rt.update(|s, _| {
+        s.connect_server_edit = rune::TextEdit::new("staging".to_owned());
+        s.on_connect_server_input_changed();
+    });
+    rt.frame(0.0);
+    assert!(rt.find("ssh-host-0").is_some());
+    assert!(rt.find("ssh-host-1").is_none());
+
+    // Clicking Disconnect transitions the remote pane back to its local fallback directory.
+    rt.click("ssh-disconnect-0");
+    rt.frame(0.0);
+    assert!(!rt.state.left.is_remote());
+    assert!(rt.find("pane-left-ssh-badge").is_none());
+
+    // Clicking backdrop closes the Connect to Server popover cleanly.
+    rt.pointer_down(40.0, 400.0);
+    rt.pointer_up(40.0, 400.0);
+    rt.frame(0.0);
+    assert!(rt.state.connect_server.is_none());
+    assert!(rt.find("connect-server-popover").is_none());
 }

@@ -6,6 +6,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::location::Location;
+
 /// Active column used to sort entries within a pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SortColumn {
@@ -138,10 +140,14 @@ impl EntryKind {
 pub struct DirEntry {
     /// Display name (without trailing slash; UI decorates directories).
     pub name: String,
-    /// Full filesystem path.
-    pub path: PathBuf,
+    /// Full entry location (local filesystem path or remote SSH path).
+    pub path: Location,
     /// Entry classification.
     pub kind: EntryKind,
+    /// Whether this entry is a symbolic link (captured without extra `STAT` round trips on SSH).
+    pub is_symlink: bool,
+    /// Optional POSIX mode bits (`st_mode` / SFTP permissions) when available.
+    pub mode: Option<u32>,
     /// Byte size for regular files, or on-demand calculated logical size for directories / `.app` bundles.
     pub size_bytes: Option<u64>,
     /// Whether `size_bytes` came from a partial directory scan that skipped unreadable subdirectories.
@@ -159,11 +165,13 @@ pub struct DirEntry {
 impl DirEntry {
     /// Builds a synthetic `..` parent row pointing to `parent_path`.
     #[must_use]
-    pub fn parent_row(parent_path: PathBuf) -> Self {
+    pub fn parent_row(parent_path: impl Into<Location>) -> Self {
         Self {
             name: "..".to_owned(),
-            path: parent_path,
+            path: parent_path.into(),
             kind: EntryKind::Parent,
+            is_symlink: false,
+            mode: None,
             size_bytes: None,
             size_partial: false,
             size_label: String::new(),
@@ -177,7 +185,7 @@ impl DirEntry {
     #[must_use]
     pub fn from_parts(
         name: String,
-        path: PathBuf,
+        path: impl Into<Location>,
         kind: EntryKind,
         size_bytes: Option<u64>,
         modified_label: String,
@@ -189,8 +197,10 @@ impl DirEntry {
         let size_label = format_size(kind, effective_size);
         Self {
             name,
-            path,
+            path: path.into(),
             kind,
+            is_symlink: false,
+            mode: None,
             size_bytes: effective_size,
             size_partial: false,
             size_label,
@@ -198,6 +208,38 @@ impl DirEntry {
             modified_label,
             dev_id: None,
         }
+    }
+
+    /// Borrows this entry's local filesystem path when backed by [`Location::Local`].
+    #[must_use]
+    pub fn as_local_path(&self) -> Option<&Path> {
+        self.path.as_local_path()
+    }
+
+    /// Returns `true` when this entry lives on a remote filesystem.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        self.path.is_remote()
+    }
+
+    /// Returns this entry's absolute POSIX path string (local or remote) for plain-text copying.
+    #[must_use]
+    pub fn posix_path_string(&self) -> String {
+        self.path.posix_path_string()
+    }
+
+    /// Marks whether this entry is a symbolic link.
+    #[must_use]
+    pub const fn with_symlink(mut self, is_symlink: bool) -> Self {
+        self.is_symlink = is_symlink;
+        self
+    }
+
+    /// Attaches optional POSIX mode/permission bits.
+    #[must_use]
+    pub const fn with_mode(mut self, mode: Option<u32>) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// Applies an on-demand calculated logical size to a directory or `.app` bundle entry.
@@ -232,13 +274,15 @@ impl DirEntry {
     }
 }
 
-/// Directory listing result bundled with cached volume device IDs and canonical path for `dir`.
+/// Directory listing result bundled with cached volume device IDs, canonical path, and truncation flag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirListing {
     pub entries: Vec<DirEntry>,
     pub dev_id: Option<u64>,
     pub parent_dev_id: Option<u64>,
     pub canonical_cwd: Option<PathBuf>,
+    /// `true` when a bounded remote directory listing stopped at the safety entry cap.
+    pub truncated: bool,
 }
 
 /// Returns `true` for Unix dotfiles (names starting with `.`), excluding the synthetic `..` row.
@@ -375,6 +419,39 @@ pub fn classify_entry(name: &str, is_dir: bool) -> EntryKind {
     }
 }
 
+/// Classifies a remote entry: remote `.app` folders are always regular directories rather than
+/// launchable local macOS application bundles.
+#[must_use]
+pub const fn classify_remote_entry(is_dir: bool) -> EntryKind {
+    if is_dir {
+        EntryKind::Directory
+    } else {
+        EntryKind::File
+    }
+}
+
+/// Formats POSIX mode/permission bits into a concise human-readable string (e.g., `rwxr-xr-x (0755)`).
+#[must_use]
+pub fn format_posix_permissions(mode: u32) -> String {
+    let perms = mode & 0o7777;
+    let mut rwx = String::with_capacity(9);
+    let flags = [
+        (0o400, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ];
+    for (bit, ch) in flags {
+        rwx.push(if perms & bit != 0 { ch } else { '-' });
+    }
+    format!("{rwx} ({:04o})", perms & 0o777)
+}
+
 /// Returns true if `name` ends with `.app` (case-insensitive) and has a non-empty stem.
 #[must_use]
 pub fn is_app_bundle_name(name: &str) -> bool {
@@ -500,6 +577,7 @@ pub fn read_directory_listing(dir: &Path, now: SystemTime) -> Result<DirListing,
         };
         let path = raw.path();
         let name = raw.file_name().to_string_lossy().into_owned();
+        let is_symlink = raw.file_type().ok().is_some_and(|ft| ft.is_symlink());
 
         // Follow symlinks first so symlinked folders navigate cleanly; fall back to symlink
         // metadata so broken symlinks remain visible without failing the directory read.
@@ -516,7 +594,10 @@ pub fn read_directory_listing(dir: &Path, now: SystemTime) -> Result<DirListing,
         let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
         let modified_label = format_modified(modified, now);
         let entry_dev_id = metadata.as_ref().map(MetadataExt::dev);
+        let mode = metadata.as_ref().map(MetadataExt::mode);
         let entry = DirEntry::from_parts(name, path, kind, size_bytes, modified_label)
+            .with_symlink(is_symlink)
+            .with_mode(mode)
             .with_modified_at(modified)
             .with_dev_id(entry_dev_id);
         entries.push(entry);
@@ -528,6 +609,7 @@ pub fn read_directory_listing(dir: &Path, now: SystemTime) -> Result<DirListing,
         dev_id,
         parent_dev_id,
         canonical_cwd,
+        truncated: false,
     })
 }
 
@@ -1291,5 +1373,32 @@ mod tests {
             entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             vec!["newer.txt", "older.txt", "no_time.txt"]
         );
+    }
+
+    #[test]
+    fn remote_entry_classification_and_permissions_formatting() {
+        assert_eq!(classify_remote_entry(true), EntryKind::Directory);
+        assert_eq!(classify_remote_entry(false), EntryKind::File);
+        assert_eq!(format_posix_permissions(0o100644), "rw-r--r-- (0644)");
+        assert_eq!(format_posix_permissions(0o040755), "rwxr-xr-x (0755)");
+
+        let remote_app = DirEntry::from_parts(
+            "Remote.app".to_owned(),
+            Location::ssh(
+                crate::location::SshTarget::new("prod-web"),
+                "/opt/Remote.app",
+            ),
+            classify_remote_entry(true),
+            None,
+            "1m ago".to_owned(),
+        )
+        .with_symlink(true)
+        .with_mode(Some(0o040755));
+        assert_eq!(remote_app.kind, EntryKind::Directory);
+        assert!(remote_app.is_remote());
+        assert!(remote_app.is_symlink);
+        assert_eq!(remote_app.mode, Some(0o040755));
+        assert_eq!(remote_app.as_local_path(), None);
+        assert_eq!(remote_app.posix_path_string(), "/opt/Remote.app");
     }
 }

@@ -175,7 +175,9 @@ impl AppState {
     #[must_use]
     pub fn is_active_dir_bookmarked(&self) -> bool {
         let pane = self.active_pane();
-        let cwd = pane.cwd.as_path();
+        let Some(cwd) = pane.local_cwd() else {
+            return false;
+        };
         if self.bookmarks.iter().any(|saved| saved == cwd) {
             return true;
         }
@@ -304,7 +306,10 @@ impl AppState {
         if self.window_closed || self.pending_conflict.is_some() {
             return false;
         }
-        let cwd = self.active_pane().cwd.clone();
+        let Some(cwd) = self.active_pane().local_cwd().map(Path::to_path_buf) else {
+            self.status_notice = Some("Bookmarks are only available for local folders".to_owned());
+            return false;
+        };
         let canon_cwd = self.active_pane().canonical_cwd.clone();
         let label = fs::dir_title(&cwd);
         let existing_pos = self

@@ -427,7 +427,10 @@ fn quick_look_auto_calculates_dir_and_app_size_propagates_reuses_cache_skips_par
 
     // 4. Selecting `..` (EntryKind::Parent) NEVER starts recursive parent calculation.
     rt.state.left.select_index(0);
-    let parent_path = rt.state.left.entries[0].path.clone();
+    let parent_path = rt.state.left.entries[0]
+        .as_local_path()
+        .expect("local parent")
+        .to_path_buf();
     let parent_outcome =
         preview::load_preview(&parent_path, EntryKind::Parent, None, SystemTime::now());
     rt.update(|s, tx| {
@@ -444,7 +447,10 @@ fn quick_look_auto_calculates_dir_and_app_size_propagates_reuses_cache_skips_par
 
     // 5. Synthetic (in-flight) Quick Look directory calculation cancels on cursor move and close without updating pane.
     let mut rt_fake = runtime_with_keys(fixture_state());
-    let src_path = rt_fake.state.left.entries[1].path.clone();
+    let src_path = rt_fake.state.left.entries[1]
+        .as_local_path()
+        .expect("local entry")
+        .to_path_buf();
     let fake_outcome = PreviewOutcome {
         path: src_path.clone(),
         kind_label: "Folder".to_owned(),

@@ -137,7 +137,11 @@ impl AppState {
         self.status_notice = None;
         let _ = self.cancel_pane_size_job(side);
 
-        let cwd = self.pane(side).cwd.clone();
+        let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+            self.status_notice =
+                Some("Folder size calculation is only available for local folders".to_owned());
+            return false;
+        };
         let load_gen = self.pane(side).load_gen;
         let job_id = self.next_dir_size_job_id();
         let control = TransferControl::new();
@@ -196,11 +200,16 @@ impl AppState {
             return false;
         }
 
+        if self.pane(side).is_remote() {
+            self.status_notice =
+                Some("Folder size calculation is only available for local folders".to_owned());
+            return false;
+        }
         let targets: Vec<PathBuf> = self
             .pane(side)
             .action_target_entries()
             .filter(|entry| matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle))
-            .map(|entry| entry.path.clone())
+            .filter_map(|entry| entry.as_local_path().map(Path::to_path_buf))
             .collect();
         if targets.is_empty() {
             return false;
@@ -495,7 +504,11 @@ impl AppState {
 
     /// Synchronizes an open Quick Look metadata preview if a pane calculation just populated its size.
     fn sync_preview_dir_size_from_active_pane(&mut self) {
-        let Some(preview_path) = self.preview.as_ref().map(|p| p.source_path.clone()) else {
+        let Some(preview_path) = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.source_path.as_local_path().map(Path::to_path_buf))
+        else {
             return;
         };
         let Some(cached) = self.active_pane().calculated_dir_size(&preview_path) else {

@@ -310,7 +310,7 @@ fn batch_copy_move_trash_and_clipboard_act_on_all_selected_entries() {
     // 3. Move 2 selected files to a fresh right directory via F6.
     let move_dst = root.join("move-dst");
     std::fs::create_dir(&move_dst).expect("create move dst");
-    rt.state.right.cwd = move_dst.clone();
+    rt.state.right.cwd = crate::location::Location::Local(move_dst.clone());
     send_key(&mut rt, Key::Function(6), Mods::default());
     assert!(!left.join("one.txt").exists());
     assert!(!left.join("three.txt").exists());
@@ -461,7 +461,7 @@ fn batch_conflict_resolution_supports_skip_apply_to_all_cancel_and_same_dir_guar
     let cancel_dst = root.join("cancel-dst");
     std::fs::create_dir(&cancel_dst).expect("create cancel dst");
     std::fs::write(cancel_dst.join("b.txt"), b"keep-existing-b").expect("write existing b");
-    rt.state.right.cwd = cancel_dst.clone();
+    rt.state.right.cwd = crate::location::Location::Local(cancel_dst.clone());
     send_key(&mut rt, Key::Command('a'), cmd);
     send_key(&mut rt, Key::Function(5), Mods::default());
     // a.txt copied, b.txt hit conflict, c.txt still queued.

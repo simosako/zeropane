@@ -1349,3 +1349,46 @@ fn load_preview_sets_thumbnail_eligibility_and_preserves_exclusions_and_fallback
         other => panic!("expected Metadata fallback for corrupt .rs, got {other:?}"),
     }
 }
+
+#[test]
+fn remote_metadata_preview_populates_structured_fields_without_io_or_thumbnails() {
+    let target = crate::location::SshTarget::new("prod-web");
+    let file_entry = DirEntry::from_parts(
+        "nginx.conf".to_owned(),
+        crate::location::Location::ssh(target.clone(), "/etc/nginx/nginx.conf"),
+        EntryKind::File,
+        Some(2_048),
+        "3m ago".to_owned(),
+    )
+    .with_mode(Some(0o100_644));
+    let preview = PreviewState::remote_metadata(PaneSide::Right, &file_entry, 1);
+    assert_eq!(preview.entry_name, "nginx.conf");
+    assert_eq!(preview.file_size, Some(2_048));
+    match preview.content {
+        PreviewContent::Metadata(meta) => {
+            assert_eq!(meta.display_path, "ssh://prod-web/etc/nginx/nginx.conf");
+            assert_eq!(meta.permissions_label, "rw-r--r-- (0644)");
+            assert_eq!(meta.modified_label, "3m ago");
+            assert_eq!(meta.dir_size, DirSizeDisplay::None);
+            assert!(!meta.thumbnail_eligible);
+            assert!(meta.thumbnail.is_none());
+            assert!(
+                meta.note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("metadata-only"))
+            );
+        }
+        other => panic!("expected Metadata preview for remote file, got {other:?}"),
+    }
+
+    let link_entry = DirEntry::from_parts(
+        "current".to_owned(),
+        crate::location::Location::ssh(target, "/srv/current"),
+        EntryKind::File,
+        None,
+        "1h ago".to_owned(),
+    )
+    .with_symlink(true);
+    let link_preview = PreviewState::remote_metadata(PaneSide::Right, &link_entry, 2);
+    assert_eq!(link_preview.kind_label, "Remote Symbolic Link");
+}

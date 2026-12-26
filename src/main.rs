@@ -6,6 +6,7 @@ mod branding;
 mod dir_size;
 mod finder;
 mod fs;
+mod location;
 mod macos_clone;
 mod macos_ql_thumb;
 mod menu;
@@ -13,6 +14,7 @@ mod ops;
 mod pane;
 mod preview;
 mod scenes;
+mod ssh;
 mod state_store;
 mod terminal;
 #[cfg(test)]

@@ -16,8 +16,8 @@ use crate::pane::{PaneLoadState, PaneSide};
 use crate::theme::{self, Palette};
 
 use overlays::{
-    bookmarks_backdrop, bookmarks_popover_card, conflict_banner, terminal_picker_backdrop,
-    terminal_picker_card,
+    bookmarks_backdrop, bookmarks_popover_card, conflict_banner, connect_server_backdrop,
+    connect_server_popover_card, terminal_picker_backdrop, terminal_picker_card,
 };
 use pane::{pane_body, pane_header};
 use preview::preview_pane_shell;
@@ -71,6 +71,12 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(bookmarks_popover_card(p, state, popover, hair));
     }
 
+    if let Some(popover) = &state.connect_server {
+        root = root
+            .child(connect_server_backdrop())
+            .child(connect_server_popover_card(p, state, popover, hair));
+    }
+
     if let Some(picker) = &state.terminal_picker {
         root = root
             .child(terminal_picker_backdrop())
@@ -115,6 +121,59 @@ fn titlebar(p: &'static Palette, state: &AppState, insets: rune::ChromeInsets, h
                 ),
         );
     }
+
+    let ssh_open = state.connect_server.is_some();
+    let ssh_active = state.has_active_ssh_session();
+    let ssh_border = if ssh_open {
+        p.active_accent
+    } else if ssh_active {
+        p.active_accent.alpha(0.55)
+    } else {
+        p.border
+    };
+    let ssh_fill = if ssh_open {
+        p.preview_badge_hover
+    } else {
+        p.row_selected_inactive
+    };
+    let mut ssh_btn = row()
+        .key("ssh-trigger")
+        .role("button")
+        .label("Connect to Server (Command+K)")
+        .focusable(true)
+        .h(22.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(5.0)
+        .fill(ssh_fill)
+        .hover(p.row_hover)
+        .press(p.row_press)
+        .border_sides([hair, hair, hair, hair], ssh_border)
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+            let _ = s.toggle_connect_server_popover(tx);
+        });
+    if ssh_active {
+        ssh_btn = ssh_btn.child(
+            el().key("ssh-active-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(p.active_accent)
+                .a11y_hidden(),
+        );
+    }
+    ssh_btn = ssh_btn.child(
+        text("SSH")
+            .key("ssh-trigger-text")
+            .font(theme::FONT_META)
+            .color(if ssh_open || ssh_active {
+                p.text_primary
+            } else {
+                p.text_secondary
+            })
+            .a11y_hidden(),
+    );
+    controls = controls.child(ssh_btn);
 
     let popover_open = state.bookmarks_popover.is_some();
     let active_bookmarked = state.is_active_dir_bookmarked();

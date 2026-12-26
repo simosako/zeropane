@@ -43,6 +43,7 @@ pub(super) const CTX_SORT_SIZE: &str = "sort-size";
 pub(super) const CTX_SORT_MODIFIED: &str = "sort-modified";
 pub(super) const CTX_SORT_ASC: &str = "sort-asc";
 pub(super) const CTX_SORT_DESC: &str = "sort-desc";
+pub(super) const CTX_DISCONNECT_SSH: &str = "disconnect-ssh";
 
 impl AppState {
     /// Activates the currently selected row in `side` (enter directory or launch file/`.app` natively).
@@ -58,7 +59,19 @@ impl AppState {
                 true
             }
             EntryKind::AppBundle | EntryKind::File => {
-                match tx.open_path(&entry.path) {
+                if entry.is_remote() {
+                    if entry.is_symlink {
+                        self.activate_remote_symlink(side, entry, tx);
+                        return true;
+                    }
+                    self.set_active_pane(side);
+                    self.open_preview_for_active(tx);
+                    return true;
+                }
+                let Some(local_path) = entry.as_local_path() else {
+                    return false;
+                };
+                match tx.open_path(local_path) {
                     Ok(()) => {
                         self.status_notice = Some(format!("Opened {}", entry.name));
                     }
@@ -167,6 +180,20 @@ impl AppState {
             "Quick Look"
         };
 
+        if entry.is_remote() {
+            let mut menu = PopupMenu::new();
+            if entry.kind == EntryKind::Directory || entry.is_symlink {
+                menu = menu.item(popup_item(CTX_OPEN, "Open", Some("enter")));
+            }
+            return menu
+                .item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")))
+                .item(popup_item(CTX_COPY_PATH, "Copy Path", Some("alt+cmd+c")))
+                .separator()
+                .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
+                .item(popup_item(CTX_DISCONNECT_SSH, "Disconnect", None));
+        }
+
+        let can_transfer_opposite = can_mutate && !self.pane(self.active.opposite()).is_remote();
         let mut menu = PopupMenu::new()
             .item(popup_item(CTX_OPEN, "Open", Some("enter")))
             .item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")));
@@ -190,11 +217,11 @@ impl AppState {
             .item(popup_item(CTX_RENAME, "Rename", Some("f2")).enabled(can_mutate))
             .item(
                 popup_item(CTX_COPY_OPPOSITE, "Copy to Opposite Pane", Some("f5"))
-                    .enabled(can_mutate),
+                    .enabled(can_transfer_opposite),
             )
             .item(
                 popup_item(CTX_MOVE_OPPOSITE, "Move to Opposite Pane", Some("f6"))
-                    .enabled(can_mutate),
+                    .enabled(can_transfer_opposite),
             );
         if crate::archive::is_zip_entry(entry) {
             menu = menu.item(popup_item(CTX_EXTRACT, "Extract", None).enabled(can_mutate));
@@ -217,7 +244,25 @@ impl AppState {
     /// Builds a native macOS context menu for an active multi-selection of `count` entries.
     #[must_use]
     pub fn build_batch_context_menu(&self, count: usize) -> PopupMenu {
+        if self.active_pane().is_remote() {
+            return PopupMenu::new()
+                .item(popup_item(
+                    CTX_COPY_PATH,
+                    format!("Copy {count} Paths"),
+                    Some("alt+cmd+c"),
+                ))
+                .separator()
+                .item(popup_item(
+                    CTX_CLEAR_SELECTION,
+                    "Clear Selection",
+                    Some("escape"),
+                ))
+                .separator()
+                .item(popup_item(CTX_DISCONNECT_SSH, "Disconnect", None));
+        }
+
         let can_mutate = self.can_mutate();
+        let can_transfer_opposite = can_mutate && !self.pane(self.active.opposite()).is_remote();
         let has_dir_or_app = self
             .active_pane()
             .action_target_entries()
@@ -237,7 +282,7 @@ impl AppState {
                     format!("Copy {count} Items to Opposite Pane"),
                     Some("f5"),
                 )
-                .enabled(can_mutate),
+                .enabled(can_transfer_opposite),
             )
             .item(
                 popup_item(
@@ -245,7 +290,7 @@ impl AppState {
                     format!("Move {count} Items to Opposite Pane"),
                     Some("f6"),
                 )
-                .enabled(can_mutate),
+                .enabled(can_transfer_opposite),
             )
             .item(
                 popup_item(CTX_COMPRESS, format!("Compress {count} Items"), None)
@@ -282,6 +327,17 @@ impl AppState {
     /// Builds a minimal safe context menu for the synthetic `..` parent directory row.
     #[must_use]
     pub fn build_parent_context_menu(&self, side: PaneSide) -> PopupMenu {
+        if self.pane(side).is_remote() {
+            return PopupMenu::new()
+                .item(popup_item(
+                    CTX_OPEN_PARENT,
+                    "Open Parent Folder",
+                    Some("enter"),
+                ))
+                .separator()
+                .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
+                .item(popup_item(CTX_DISCONNECT_SSH, "Disconnect", None));
+        }
         let can_create =
             self.can_mutate() && !matches!(self.pane(side).load_state, PaneLoadState::Error(_));
         PopupMenu::new()
@@ -304,16 +360,6 @@ impl AppState {
         side: PaneSide,
         clipboard_file_count: usize,
     ) -> PopupMenu {
-        let readable = !matches!(self.pane(side).load_state, PaneLoadState::Error(_));
-        let can_mutate = self.can_mutate();
-        let can_create = can_mutate && readable;
-        let can_paste = can_create && clipboard_file_count > 0;
-        let (paste_title, move_here_title) = match clipboard_file_count {
-            0 => ("Paste".to_owned(), "Move Items Here".to_owned()),
-            1 => ("Paste Item".to_owned(), "Move Item Here".to_owned()),
-            n => (format!("Paste {n} Items"), format!("Move {n} Items Here")),
-        };
-
         let sort = self.pane(side).sort;
         let sort_submenu = PopupMenu::new()
             .item(PopupItem::new(CTX_SORT_NAME, "Name").checked(sort.column == SortColumn::Name))
@@ -331,6 +377,30 @@ impl AppState {
                 PopupItem::new(CTX_SORT_DESC, "Descending")
                     .checked(sort.direction == SortDirection::Descending),
             );
+
+        if self.pane(side).is_remote() {
+            return PopupMenu::new()
+                .item(popup_item(CTX_COPY_PANE_PATH, "Copy Folder Path", None))
+                .separator()
+                .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
+                .item(
+                    popup_item(CTX_TOGGLE_HIDDEN, "Show Hidden Files", Some("cmd+shift+."))
+                        .checked(self.show_hidden),
+                )
+                .submenu("Sort By", sort_submenu)
+                .separator()
+                .item(popup_item(CTX_DISCONNECT_SSH, "Disconnect", None));
+        }
+
+        let readable = !matches!(self.pane(side).load_state, PaneLoadState::Error(_));
+        let can_mutate = self.can_mutate();
+        let can_create = can_mutate && readable;
+        let can_paste = can_create && clipboard_file_count > 0;
+        let (paste_title, move_here_title) = match clipboard_file_count {
+            0 => ("Paste".to_owned(), "Move Items Here".to_owned()),
+            1 => ("Paste Item".to_owned(), "Move Item Here".to_owned()),
+            n => (format!("Paste {n} Items"), format!("Move {n} Items Here")),
+        };
 
         PopupMenu::new()
             .item(
@@ -491,7 +561,12 @@ impl AppState {
                 if let Some(entry) = self.pane(side).selected_entry().cloned()
                     && entry.kind == EntryKind::Directory
                 {
-                    let _ = self.open_directory_in_terminal(entry.path, tx);
+                    if let Some(local_path) = entry.as_local_path() {
+                        let _ = self.open_directory_in_terminal(local_path.to_path_buf(), tx);
+                    } else {
+                        self.status_notice =
+                            Some("Open in Terminal is only available for local folders".to_owned());
+                    }
                 }
             }
             CTX_CALC_SIZE | CTX_CALC_SIZES => {
@@ -528,6 +603,11 @@ impl AppState {
             CTX_SORT_DESC => {
                 let col = self.pane(side).sort.column;
                 self.set_pane_sort(side, SortSpec::new(col, SortDirection::Descending), tx);
+            }
+            CTX_DISCONNECT_SSH => {
+                if let Some(target) = self.pane(side).ssh_target().cloned() {
+                    let _ = self.disconnect_ssh_target(&target, tx);
+                }
             }
             _ => {}
         }
@@ -701,6 +781,11 @@ impl AppState {
         {
             return true;
         }
+        let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'k') {
+            self.open_connect_server_popover(tx);
+            return true;
+        }
         if ev.mods.cmd {
             return false;
         }
@@ -741,6 +826,10 @@ impl AppState {
         {
             return true;
         }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'k') {
+            self.toggle_connect_server_popover(tx);
+            return true;
+        }
         if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'b') {
             self.close_bookmarks_popover();
             return true;
@@ -751,6 +840,10 @@ impl AppState {
         }
         if let Some(kind) = match_quick_access_shortcut(ev, tx.key_base()) {
             self.jump_quick_access(kind, tx);
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'k') {
+            self.open_connect_server_popover(tx);
             return true;
         }
         if ev.mods.cmd {
@@ -809,6 +902,9 @@ impl AppState {
 
         if self.pending_conflict.is_some() {
             return self.handle_conflict_key(ev, no_mods, tx);
+        }
+        if self.connect_server.is_some() {
+            return self.handle_connect_server_key(ev, tx) || !ev.mods.cmd;
         }
         if self.terminal_picker.is_some() {
             return self.handle_terminal_picker_key(ev, no_mods, cmd_ctrl_only, tx);
@@ -875,6 +971,10 @@ impl AppState {
         }
         if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 's') {
             let _ = self.calculate_active_pane_size(tx);
+            return true;
+        }
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'k') {
+            self.toggle_connect_server_popover(tx);
             return true;
         }
         if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'b') {

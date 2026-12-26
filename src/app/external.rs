@@ -57,6 +57,7 @@ impl AppState {
         }
         self.clear_type_ahead();
         self.close_bookmarks_popover();
+        let _ = self.close_connect_server_popover(Some(tx));
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
@@ -258,11 +259,15 @@ impl AppState {
 
     /// Opens `side`'s current directory in the configured macOS terminal.
     pub fn open_pane_in_terminal(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        let Some(dir) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+            self.status_notice =
+                Some("Open in Terminal is only available for local folders".to_owned());
+            return false;
+        };
         if matches!(self.pane(side).load_state, PaneLoadState::Error(_)) {
             self.status_notice = Some("Cannot open terminal: directory unavailable".to_owned());
             return false;
         }
-        let dir = self.pane(side).cwd.clone();
         self.open_directory_in_terminal(dir, tx)
     }
 
@@ -273,7 +278,9 @@ impl AppState {
     pub fn open_directory_in_terminal(&mut self, dir: PathBuf, tx: &mut Tx) -> bool {
         self.clear_type_ahead();
         self.close_bookmarks_popover();
+        let _ = self.close_connect_server_popover(Some(tx));
         self.close_terminal_picker();
+        let _ = self.close_connect_server_popover(Some(tx));
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
@@ -333,6 +340,11 @@ impl AppState {
         if self.window_closed {
             return false;
         }
+        if self.pane(side).is_remote() {
+            self.status_notice =
+                Some("Reveal in Finder is only available for local folders".to_owned());
+            return false;
+        }
         let targets: Vec<&crate::fs::DirEntry> = self.pane(side).action_target_entries().collect();
         if targets.is_empty() {
             return self.open_pane_in_finder(side, tx);
@@ -343,7 +355,9 @@ impl AppState {
                     Some("Cannot open in Finder: directory unavailable".to_owned());
                 return false;
             }
-            let dir = self.pane(side).cwd.clone();
+            let Some(dir) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+                return false;
+            };
             return self.launch_finder(
                 FinderDispatch::OpenDir {
                     dir,
@@ -356,7 +370,7 @@ impl AppState {
         let single_name = (targets.len() == 1).then(|| targets[0].name.clone());
         let paths: Vec<PathBuf> = targets
             .into_iter()
-            .map(|entry| entry.path.clone())
+            .filter_map(|entry| entry.as_local_path().map(Path::to_path_buf))
             .collect();
         self.launch_finder(FinderDispatch::Reveal { paths, single_name }, tx)
     }
@@ -366,11 +380,15 @@ impl AppState {
         if self.window_closed {
             return false;
         }
+        let Some(dir) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+            self.status_notice =
+                Some("Reveal in Finder is only available for local folders".to_owned());
+            return false;
+        };
         if matches!(self.pane(side).load_state, PaneLoadState::Error(_)) {
             self.status_notice = Some("Cannot open in Finder: directory unavailable".to_owned());
             return false;
         }
-        let dir = self.pane(side).cwd.clone();
         self.launch_finder(
             FinderDispatch::OpenDir {
                 dir,
@@ -468,15 +486,18 @@ impl AppState {
 
         if targets.len() == 1 {
             let entry = &targets[0];
-            let text = finder::format_paths_for_clipboard(std::slice::from_ref(&entry.path));
+            let text = entry.posix_path_string();
             tx.copy(text);
             self.status_notice = Some(format!("Copied path for \"{}\"", entry.name));
             return true;
         }
 
-        let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
-        let count = paths.len();
-        let text = finder::format_paths_for_clipboard(&paths);
+        let count = targets.len();
+        let text = targets
+            .into_iter()
+            .map(|entry| entry.posix_path_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         tx.copy(text);
         self.status_notice = Some(format!("Copied {count} paths"));
         true
@@ -488,10 +509,10 @@ impl AppState {
             return false;
         }
         self.clear_type_ahead();
-        let dir = self.pane(side).cwd.clone();
-        let text = finder::format_paths_for_clipboard(std::slice::from_ref(&dir));
+        let cwd = &self.pane(side).cwd;
+        let text = cwd.posix_path_string();
+        let short_dir = cwd.header_path_label(self.home_dir.as_deref());
         tx.copy(text);
-        let short_dir = fs::abbreviate_home(&dir, self.home_dir.as_deref());
         self.status_notice = Some(format!("Copied path \"{short_dir}\""));
         true
     }
