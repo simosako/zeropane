@@ -399,27 +399,26 @@ mod tests {
         thread::sleep(Duration::from_millis(80));
         while notify_rx.try_recv().is_ok() {}
 
-        // Creating a direct child in left_dir triggers Left dirty without Right.
+        // Creating a direct child in left_dir must deliver a Left dirty notification.
+        // Do not assert `!right` here: macOS `fseventsd` delivers directory creation / rescan
+        // events asynchronously (and coalesced across the 50 ms window), so delayed events for
+        // `right_dir` from `TestWorkspace::new` can arrive after the brief settle sleep on loaded
+        // CI runners. Strict left/right isolation is verified deterministically in
+        // `classify_event_matches_direct_children_and_self_while_ignoring_deep_nested_and_access`.
         fs::write(left_dir.join("external.txt"), "hello").expect("write external file");
         let mut saw_left = false;
-        let mut saw_right = false;
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if let Ok((left, right)) = notify_rx.recv_timeout(Duration::from_millis(200)) {
-                saw_right |= right;
-                if left {
-                    saw_left = true;
-                    break;
-                }
+            if let Ok((left, _right)) = notify_rx.recv_timeout(Duration::from_millis(200))
+                && left
+            {
+                saw_left = true;
+                break;
             }
         }
         assert!(
             saw_left,
             "expected macOS FSEvents notification for direct child write"
-        );
-        assert!(
-            !saw_right,
-            "writing inside left_dir must not mark unrelated right_dir dirty"
         );
 
         // Clean shutdown must not hang.
