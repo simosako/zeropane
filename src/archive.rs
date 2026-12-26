@@ -14,9 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::fs::{DirEntry, EntryKind};
+use crate::fs::{DirEntry, EntryKind, entry_display_name};
+use crate::macos_clone::{self, RenameExclAttempt};
 use crate::ops::{self, OpOutcome, TransferControl, TransferError, TransferProgress};
-use crate::preview;
+use crate::zip_index;
 
 const DITTO_BIN: &str = "/usr/bin/ditto";
 
@@ -36,10 +37,6 @@ struct TempPathGuard {
 impl TempPathGuard {
     fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
-    }
-
-    fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
     }
 
     fn disarm(&mut self) {
@@ -72,7 +69,9 @@ impl From<TransferError> for ArchiveExecError {
     fn from(err: TransferError) -> Self {
         match err {
             TransferError::Cancelled => Self::Cancelled,
-            TransferError::Io(io_err) => Self::Io(io_err),
+            TransferError::DestinationAlreadyExists(io_err) | TransferError::Io(io_err) => {
+                Self::Io(io_err)
+            }
         }
     }
 }
@@ -80,7 +79,7 @@ impl From<TransferError> for ArchiveExecError {
 /// Returns `true` when `name` has a non-empty stem followed by a case-insensitive `.zip` suffix.
 #[must_use]
 pub fn is_zip_name(name: &str) -> bool {
-    name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".zip")
+    zip_index::is_zip_name(name)
 }
 
 /// Returns `true` when `entry` is a regular file with a `.zip` extension.
@@ -128,7 +127,7 @@ pub fn default_extract_folder_name(archive_name: &str) -> String {
 #[cfg(test)]
 #[must_use]
 pub fn is_encrypted_zip(path: &Path) -> bool {
-    preview::inspect_zip_precheck(path).is_some_and(|info| info.has_encrypted)
+    zip_index::inspect_zip_precheck(path).is_some_and(|info| info.has_encrypted)
 }
 
 /// Compresses one or more entries into a Finder-compatible `.zip` archive in `dst_dir` off the
@@ -153,9 +152,9 @@ pub fn compress_entries_with_progress(
     control: &TransferControl,
     mut on_progress: impl FnMut(&TransferProgress),
 ) -> OpOutcome {
-    if sources.is_empty() {
+    let Some(first_source) = sources.first() else {
         return OpOutcome::Error("No items selected to compress".to_owned());
-    }
+    };
     if control.is_cancelled() {
         return OpOutcome::Cancelled;
     }
@@ -180,7 +179,7 @@ pub fn compress_entries_with_progress(
         if let Err(err) = fs::symlink_metadata(src) {
             return OpOutcome::Error(format!(
                 "Cannot compress \"{}\": {}",
-                display_name(src),
+                entry_display_name(src),
                 ops::concise_io_error(&err)
             ));
         }
@@ -189,14 +188,14 @@ pub fn compress_entries_with_progress(
     let bytes_total = match ops::prescan_entries_total_bytes(sources, control) {
         Ok(total) => total.filter(|&b| b > 0),
         Err(TransferError::Cancelled) => return OpOutcome::Cancelled,
-        Err(TransferError::Io(_)) => None,
+        Err(TransferError::DestinationAlreadyExists(_) | TransferError::Io(_)) => None,
     };
 
     let preferred_name = default_compress_name(sources);
-    let stage_zip_path = ops::unique_temp_path(dst_dir, ".zeropane-zip").with_extension("zip");
+    let stage_zip_path = ops::unique_temp_path_with_suffix(dst_dir, ".zeropane-zip", ".zip");
     let mut stage_zip_guard = TempPathGuard::new(stage_zip_path.clone());
 
-    let single_meta = fs::symlink_metadata(&sources[0]).ok();
+    let single_meta = fs::symlink_metadata(first_source).ok();
     let needs_stage_dir = sources.len() > 1
         || single_meta
             .as_ref()
@@ -220,7 +219,7 @@ pub fn compress_entries_with_progress(
                 OsStr::new("-k"),
                 OsStr::new("--sequesterRsrc"),
                 OsStr::new("--keepParent"),
-                sources[0].as_os_str(),
+                first_source.as_os_str(),
                 stage_zip_path.as_os_str(),
             ],
             bytes_total,
@@ -236,7 +235,7 @@ pub fn compress_entries_with_progress(
                 OsStr::new("-c"),
                 OsStr::new("-k"),
                 OsStr::new("--sequesterRsrc"),
-                sources[0].as_os_str(),
+                first_source.as_os_str(),
                 stage_zip_path.as_os_str(),
             ],
             bytes_total,
@@ -325,7 +324,7 @@ pub fn extract_archive_with_progress(
     control: &TransferControl,
     mut on_progress: impl FnMut(&TransferProgress),
 ) -> OpOutcome {
-    let archive_name = display_name(archive_path);
+    let archive_name = entry_display_name(archive_path);
     if control.is_cancelled() {
         return OpOutcome::Cancelled;
     }
@@ -352,7 +351,7 @@ pub fn extract_archive_with_progress(
     };
 
     let mut bytes_total = None;
-    if let Some(precheck) = preview::inspect_zip_precheck(archive_path) {
+    if let Some(precheck) = zip_index::inspect_zip_precheck(archive_path) {
         if precheck.has_encrypted {
             return OpOutcome::Error(format!(
                 "Cannot extract \"{archive_name}\": password-protected .zip archives are not supported"
@@ -407,7 +406,7 @@ pub fn extract_archive_with_progress(
     match top_entries.as_slice() {
         [] => OpOutcome::NoOp(format!("\"{archive_name}\" is empty")),
         [only_entry] => {
-            let entry_name = display_name(only_entry);
+            let entry_name = entry_display_name(only_entry);
             let is_dir = fs::symlink_metadata(only_entry).is_ok_and(|meta| meta.is_dir());
             match publish_staged_entry(only_entry, parent_dir, &entry_name, is_dir) {
                 Ok(output_path) => OpOutcome::Extracted {
@@ -422,12 +421,7 @@ pub fn extract_archive_with_progress(
         }
         _ => {
             let folder_name = default_extract_folder_name(&archive_name);
-            let Some(stage_path) = stage_dir_guard.path().map(Path::to_path_buf) else {
-                return OpOutcome::Error(format!(
-                    "Could not extract \"{archive_name}\": staging folder unavailable"
-                ));
-            };
-            match publish_staged_entry(&stage_path, parent_dir, &folder_name, true) {
+            match publish_staged_entry(&stage_dir_path, parent_dir, &folder_name, true) {
                 Ok(output_path) => {
                     stage_dir_guard.disarm();
                     OpOutcome::Extracted {
@@ -467,7 +461,6 @@ fn publish_staged_entry(
     preferred_name: &str,
     is_dir: bool,
 ) -> io::Result<PathBuf> {
-    let staged_is_symlink = fs::symlink_metadata(staged).is_ok_and(|m| m.file_type().is_symlink());
     let mut candidate = dst_dir.join(preferred_name);
 
     for _ in 0..1_000 {
@@ -475,30 +468,27 @@ fn publish_staged_entry(
             candidate = ops::unique_sibling_path(dst_dir, preferred_name, is_dir);
         }
 
-        if !is_dir && !staged_is_symlink {
-            match fs::hard_link(staged, &candidate) {
-                Ok(()) => {
-                    let _ = fs::remove_file(staged);
-                    return Ok(candidate);
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+        match macos_clone::try_rename_excl(staged, &candidate) {
+            Ok(RenameExclAttempt::Renamed) => return Ok(candidate),
+            Ok(RenameExclAttempt::Unsupported) => {
+                // Non-APFS fallback (e.g. exFAT): re-check before `fs::rename`.
+                if fs::symlink_metadata(&candidate).is_ok() {
                     candidate = ops::unique_sibling_path(dst_dir, preferred_name, is_dir);
                     continue;
                 }
-                Err(_) => {
-                    // Fall back to rename on filesystems that do not support hard links (e.g. exFAT).
-                    if fs::symlink_metadata(&candidate).is_ok() {
+                match fs::rename(staged, &candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+                        ) =>
+                    {
                         candidate = ops::unique_sibling_path(dst_dir, preferred_name, is_dir);
-                        continue;
                     }
-                    fs::rename(staged, &candidate)?;
-                    return Ok(candidate);
+                    Err(err) => return Err(err),
                 }
             }
-        }
-
-        match fs::rename(staged, &candidate) {
-            Ok(()) => return Ok(candidate),
             Err(err)
                 if matches!(
                     err.kind(),
@@ -606,8 +596,8 @@ fn run_command_cancellable(
                         let text = String::from_utf8_lossy(&line_buf);
                         match parse_ditto_verbose_line(&text) {
                             DittoVerboseLine::Bytes { bytes, is_macosx } => {
-                                stderr_bytes_counter.fetch_add(bytes, Ordering::Relaxed);
                                 if !is_macosx {
+                                    stderr_bytes_counter.fetch_add(bytes, Ordering::Relaxed);
                                     stderr_files_counter.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
@@ -659,8 +649,9 @@ fn run_command_cancellable(
         if cur_bytes != last_bytes || cur_files != last_files {
             last_bytes = cur_bytes;
             last_files = cur_files;
+            let reported_bytes = bytes_total.map_or(cur_bytes, |total| cur_bytes.min(total));
             on_progress(&TransferProgress {
-                bytes_done: cur_bytes,
+                bytes_done: reported_bytes,
                 bytes_total,
                 files_done: cur_files,
                 current_entry_name: None,
@@ -699,15 +690,19 @@ fn run_command_cancellable(
 }
 
 fn format_command_stderr(error_text: &str, status: ExitStatus) -> String {
-    let first_line = error_text
+    let selected = error_text
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|line| line.starts_with("ditto:"))
+        .or_else(|| {
+            error_text
+                .lines()
+                .map(str::trim)
+                .rev()
+                .find(|line| !line.is_empty())
+        })
         .unwrap_or("");
-    let cleaned = first_line
-        .strip_prefix("ditto:")
-        .map(str::trim)
-        .unwrap_or(first_line);
+    let cleaned = selected.strip_prefix("ditto:").map_or(selected, str::trim);
     if !cleaned.is_empty() {
         return cleaned.to_owned();
     }
@@ -734,12 +729,6 @@ fn map_exec_error(verb: &str, target_name: &str, err: ArchiveExecError) -> OpOut
             }
         }
     }
-}
-
-fn display_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
 }
 
 #[cfg(test)]
@@ -1119,23 +1108,26 @@ mod tests {
         );
         assert!(!dir.path().join("doc.zip").exists());
 
-        // Mid-process cancellation kills the child promptly via `run_command_cancellable`.
+        // Mid-process cancellation kills a live child promptly once it has started running
+        // (synchronized via stderr progress output — zero wall-clock sleep race).
         let mid_control = TransferControl::new();
         let trigger = mid_control.clone();
-        let handle = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(60));
-            trigger.cancel();
-        });
         let started = std::time::Instant::now();
         let res = run_command_cancellable(
-            Path::new("/bin/sleep"),
-            &[OsStr::new("5")],
+            Path::new("/bin/sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new("echo '1 bytes for ready' >&2; exec /bin/sleep 5"),
+            ],
             None,
             &mid_control,
-            &mut |_| {},
+            &mut |progress| {
+                if progress.files_done >= 1 {
+                    trigger.cancel();
+                }
+            },
         );
         let elapsed = started.elapsed();
-        handle.join().expect("join trigger");
         assert!(matches!(res, Err(ArchiveExecError::Cancelled)));
         assert!(
             elapsed < Duration::from_secs(2),

@@ -1,4 +1,5 @@
-//! Isolated macOS FFI boundary for Darwin's APFS Copy-on-Write `clonefile(2)` syscall.
+//! Isolated macOS FFI boundary for Darwin's APFS Copy-on-Write `clonefile(2)` and exclusive
+//! atomic `renamex_np(2)` (`RENAME_EXCL`) syscalls.
 //!
 //! All other modules in zeropane remain strictly safe Rust under crate-wide `#![deny(unsafe_code)]`.
 
@@ -14,6 +15,9 @@ const CLONE_NOOWNERCOPY: u32 = 0x0002;
 /// Flags passed to `clonefile(2)` for safe regular-file cloning.
 const CLONE_FLAGS: u32 = CLONE_NOFOLLOW | CLONE_NOOWNERCOPY;
 
+/// Fail with `EEXIST` if the destination path already exists (`<sys/stdio.h>`).
+const RENAME_EXCL: u32 = 0x0000_0004;
+
 // macOS Darwin errno values from `<sys/errno.h>`.
 const EXDEV: i32 = 18;
 const ENOTSUP: i32 = 45;
@@ -22,12 +26,13 @@ const EOPNOTSUPP: i32 = 102;
 
 #[expect(
     unsafe_code,
-    reason = "Declare macOS Darwin clonefile(2) syscall from libSystem"
+    reason = "Declare macOS Darwin clonefile(2) and renamex_np(2) syscalls from libSystem"
 )]
-// SAFETY: `clonefile` is exported by macOS `libSystem` since macOS 10.12 (zeropane targets macOS
-// 13+) with C signature `int clonefile(const char *src, const char *dst, uint32_t flags)`.
+// SAFETY: `clonefile` and `renamex_np` are exported by macOS `libSystem` since macOS 10.12
+// (zeropane targets macOS 13+) with exact C signatures from `<sys/clonefile.h>` and `<sys/stdio.h>`.
 unsafe extern "C" {
     fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+    fn renamex_np(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
 }
 
 /// Non-fatal outcome of attempting an APFS Copy-on-Write file clone.
@@ -39,6 +44,15 @@ pub enum CloneAttempt {
     Unsupported,
     /// Source and destination reside on different devices (`EXDEV`).
     CrossDevice,
+}
+
+/// Non-fatal outcome of attempting an atomic non-overwriting `renamex_np(RENAME_EXCL)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameExclAttempt {
+    /// Entry was renamed atomically without overwriting any existing destination.
+    Renamed,
+    /// Underlying filesystem does not support `RENAME_EXCL` (`ENOTSUP` / `EOPNOTSUPP` / `ENOSYS`).
+    Unsupported,
 }
 
 /// Attempts to create `dst` as a Copy-on-Write APFS clone of `src` using Darwin's `clonefile(2)`.
@@ -68,6 +82,38 @@ pub fn try_clone_file(src: &Path, dst: &Path) -> io::Result<CloneAttempt> {
     }
 
     classify_clone_error(io::Error::last_os_error())
+}
+
+/// Attempts an atomic non-overwriting rename using Darwin's `renamex_np(src, dst, RENAME_EXCL)`.
+///
+/// - Returns `Ok(RenameExclAttempt::Renamed)` on success.
+/// - Returns `Ok(RenameExclAttempt::Unsupported)` when the underlying filesystem does not support
+///   `RENAME_EXCL` (e.g., exFAT), allowing callers to fall back after an existence check.
+/// - Returns `Err(io::Error)` for `AlreadyExists` (destination concurrently exists),
+///   `CrossesDevices` (`EXDEV`), or any other OS failure.
+pub fn try_rename_excl(src: &Path, dst: &Path) -> io::Result<RenameExclAttempt> {
+    let src_c = path_to_cstring(src)?;
+    let dst_c = path_to_cstring(dst)?;
+
+    #[expect(
+        unsafe_code,
+        reason = "Invoke macOS Darwin renamex_np(2) with validated CString paths"
+    )]
+    // SAFETY: `src_c` and `dst_c` are valid, NUL-terminated `CString` values kept alive for the
+    // entire synchronous `renamex_np(2)` syscall, and `RENAME_EXCL` is documented in `<sys/stdio.h>`.
+    let rc = unsafe { renamex_np(src_c.as_ptr(), dst_c.as_ptr(), RENAME_EXCL) };
+
+    if rc == 0 {
+        return Ok(RenameExclAttempt::Renamed);
+    }
+
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::Unsupported
+        || matches!(err.raw_os_error(), Some(ENOTSUP | EOPNOTSUPP | ENOSYS))
+    {
+        return Ok(RenameExclAttempt::Unsupported);
+    }
+    Err(err)
 }
 
 fn path_to_cstring(path: &Path) -> io::Result<CString> {
@@ -101,7 +147,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        CloneAttempt, ENOSYS, ENOTSUP, EOPNOTSUPP, EXDEV, classify_clone_error, try_clone_file,
+        CloneAttempt, ENOSYS, ENOTSUP, EOPNOTSUPP, EXDEV, RenameExclAttempt, classify_clone_error,
+        try_clone_file, try_rename_excl,
     };
     use crate::test_support::TestDir;
 
@@ -225,5 +272,36 @@ mod tests {
         let perm = classify_clone_error(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
             .expect_err("PermissionDenied must remain hard error");
         assert_eq!(perm.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn try_rename_excl_renames_when_free_and_refuses_overwrite() {
+        let root = TestDir::new("rename-excl");
+        let src = root.join("src.txt");
+        let existing = root.join("existing.txt");
+        let free = root.join("free.txt");
+
+        fs::write(&src, b"incoming").expect("write src");
+        fs::write(&existing, b"keep").expect("write existing");
+
+        match try_rename_excl(&src, &existing) {
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::AlreadyExists),
+            Ok(RenameExclAttempt::Unsupported) => {}
+            Ok(RenameExclAttempt::Renamed) => {
+                panic!("RENAME_EXCL must never overwrite an existing file");
+            }
+        }
+        assert_eq!(fs::read(&existing).expect("existing preserved"), b"keep");
+        assert!(src.exists());
+
+        match try_rename_excl(&src, &free).expect("rename to free dst") {
+            RenameExclAttempt::Renamed => {
+                assert!(!src.exists());
+                assert_eq!(fs::read(&free).expect("read renamed"), b"incoming");
+            }
+            RenameExclAttempt::Unsupported => {
+                assert!(src.exists());
+            }
+        }
     }
 }

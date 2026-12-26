@@ -227,7 +227,7 @@ enum LaunchStrategy {
     /// Standard macOS bundle open: `open -a <app_path> <dir>`.
     OpenDirectoryArg,
     /// Alacritty requires an explicit working-directory flag:
-    /// `open -a <app_path> --args --working-directory <dir>`.
+    /// `open -n -a <app_path> --args --working-directory <dir>`.
     AlacrittyWorkingDirectory,
 }
 
@@ -253,7 +253,13 @@ impl fmt::Display for TerminalLaunchError {
                 f,
                 "Could not open {display_name} (app not found) — change in zeropane > Terminal App…"
             ),
-            Self::DirNotFound { .. } => f.write_str("Could not open terminal: folder not found"),
+            Self::DirNotFound { dir } => {
+                write!(
+                    f,
+                    "Could not open terminal: folder not found ({})",
+                    dir.display()
+                )
+            }
             Self::LaunchFailed {
                 display_name,
                 detail,
@@ -425,6 +431,7 @@ fn build_open_args(app_path: &Path, dir: &Path, strategy: LaunchStrategy) -> Vec
             dir.as_os_str().to_os_string(),
         ],
         LaunchStrategy::AlacrittyWorkingDirectory => vec![
+            OsString::from("-n"),
             OsString::from("-a"),
             app_path.as_os_str().to_os_string(),
             OsString::from("--args"),
@@ -683,6 +690,7 @@ mod tests {
         assert_eq!(
             alacritty_args,
             vec![
+                OsString::from("-n"),
                 OsString::from("-a"),
                 OsString::from("/Applications/Alacritty.app"),
                 OsString::from("--args"),

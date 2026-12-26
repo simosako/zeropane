@@ -5,7 +5,7 @@
 //! temporary file before atomically replacing the target via `std::fs::rename`.
 
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,7 +100,10 @@ pub fn save_to_path(path: &Path, state: &PersistedState) -> io::Result<()> {
     let temp_path = parent.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
 
     let write_result = (|| -> io::Result<()> {
-        let mut file = File::create(&temp_path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
         file.write_all(serialized.as_bytes())?;
         file.sync_all()?;
         Ok(())
@@ -169,15 +172,15 @@ fn parse_state(contents: &str) -> PersistedState {
     let mut state = PersistedState::default();
 
     for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
+        let Some((key, raw_value)) = trimmed_start.split_once('=') else {
             continue;
         };
         let key = key.trim();
-        let value = value.trim();
+        let value = raw_value.trim();
 
         match key {
             "version" => {
@@ -195,7 +198,7 @@ fn parse_state(contents: &str) -> PersistedState {
                 }
             }
             "terminal_app" => {
-                if let Some(unescaped) = unescape_value(value)
+                if let Some(unescaped) = unescape_value(raw_value)
                     && let Some(pref) = TerminalPreference::from_config_value(&unescaped)
                 {
                     state.terminal_app = pref;
@@ -207,12 +210,12 @@ fn parse_state(contents: &str) -> PersistedState {
                 }
             }
             "left_dir" => {
-                if let Some(path) = parse_non_empty_path(value) {
+                if let Some(path) = parse_non_empty_path(raw_value) {
                     state.left_dir = Some(path);
                 }
             }
             "right_dir" => {
-                if let Some(path) = parse_non_empty_path(value) {
+                if let Some(path) = parse_non_empty_path(raw_value) {
                     state.right_dir = Some(path);
                 }
             }
@@ -228,7 +231,7 @@ fn parse_state(contents: &str) -> PersistedState {
             }
             "bookmark" => {
                 if state.bookmarks.len() < MAX_BOOKMARKS
-                    && let Some(path) = parse_non_empty_path(value)
+                    && let Some(path) = parse_non_empty_path(raw_value)
                     && !state.bookmarks.iter().any(|existing| existing == &path)
                 {
                     state.bookmarks.push(path);
@@ -285,7 +288,8 @@ fn parse_non_empty_path(raw: &str) -> Option<PathBuf> {
     if unescaped.is_empty() {
         return None;
     }
-    Some(PathBuf::from(unescaped))
+    let path = PathBuf::from(unescaped);
+    path.is_absolute().then_some(path)
 }
 
 fn escape_value(raw: &str) -> String {
@@ -366,9 +370,16 @@ mod tests {
             terminal_app: TerminalPreference::Custom(PathBuf::from(
                 "/Users/demo/アプリ/My Terminal.app",
             )),
+            left_dir: Some(PathBuf::from("/Users/demo/Trailing Space ")),
+            bookmarks: vec![PathBuf::from("/Users/demo/Folder With Trailing Space ")],
             ..original
         };
         assert_eq!(parse_state(&serialize_state(&custom)), custom);
+
+        // Relative paths in persisted state are rejected safely.
+        let relative = parse_state("left_dir=relative/dir\nbookmark=rel/bm\n");
+        assert_eq!(relative.left_dir, None);
+        assert!(relative.bookmarks.is_empty());
     }
 
     #[test]

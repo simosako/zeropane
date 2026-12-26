@@ -1,11 +1,14 @@
 //! Lightweight macOS Finder integration helpers: plain-text POSIX path formatting and
 //! off-UI-thread `/usr/bin/open` / `/usr/bin/open -R` launching.
 
+#[cfg(test)]
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::fs::entry_display_name;
 
 /// Maximum number of entries passed directly to `/usr/bin/open -R` in one batch.
 ///
@@ -31,10 +34,7 @@ impl fmt::Display for FinderLaunchError {
         match self {
             Self::NoTargets => write!(f, "Cannot reveal in Finder: no item selected"),
             Self::PathNotFound { path } => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy())
-                    .unwrap_or_else(|| path.to_string_lossy());
+                let name = entry_display_name(path);
                 write!(f, "Cannot reveal in Finder: \"{name}\" no longer exists")
             }
             Self::DirNotFound { dir } => {
@@ -76,8 +76,9 @@ pub fn format_paths_for_clipboard(paths: &[PathBuf]) -> String {
 }
 
 /// Builds the argument vector for `/usr/bin/open` to reveal `paths` in macOS Finder (`-R`).
+#[cfg(test)]
 #[must_use]
-pub fn build_reveal_args(paths: &[PathBuf]) -> Vec<OsString> {
+fn build_reveal_args(paths: &[PathBuf]) -> Vec<OsString> {
     let mut args = Vec::with_capacity(paths.len() + 1);
     args.push(OsString::from("-R"));
     for path in paths {
@@ -87,8 +88,9 @@ pub fn build_reveal_args(paths: &[PathBuf]) -> Vec<OsString> {
 }
 
 /// Builds the argument vector for `/usr/bin/open` to open directory `dir` in macOS Finder.
+#[cfg(test)]
 #[must_use]
-pub fn build_open_dir_args(dir: &Path) -> Vec<OsString> {
+fn build_open_dir_args(dir: &Path) -> Vec<OsString> {
     vec![dir.as_os_str().to_os_string()]
 }
 
@@ -116,9 +118,8 @@ fn validate_open_dir_target(dir: &Path) -> Result<(), FinderLaunchError> {
     Ok(())
 }
 
-fn run_open(args: &[OsString]) -> Result<(), FinderLaunchError> {
-    let output = Command::new("/usr/bin/open")
-        .args(args)
+fn run_open_command(cmd: &mut Command) -> Result<(), FinderLaunchError> {
+    let output = cmd
         .output()
         .map_err(|err| FinderLaunchError::LaunchFailed {
             detail: err.to_string(),
@@ -143,15 +144,17 @@ fn run_open(args: &[OsString]) -> Result<(), FinderLaunchError> {
 /// Reveals `paths` in macOS Finder via `/usr/bin/open -R`. Intended to run off the UI thread.
 pub fn reveal_in_finder(paths: &[PathBuf]) -> Result<(), FinderLaunchError> {
     validate_reveal_targets(paths)?;
-    let args = build_reveal_args(paths);
-    run_open(&args)
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.arg("-R").args(paths);
+    run_open_command(&mut cmd)
 }
 
 /// Opens `dir` in macOS Finder via `/usr/bin/open`. Intended to run off the UI thread.
 pub fn open_dir_in_finder(dir: &Path) -> Result<(), FinderLaunchError> {
     validate_open_dir_target(dir)?;
-    let args = build_open_dir_args(dir);
-    run_open(&args)
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.arg(dir);
+    run_open_command(&mut cmd)
 }
 
 #[cfg(test)]

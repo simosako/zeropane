@@ -74,6 +74,147 @@ where
     calculate_dir_size_with_offset(root, control, 0, 0, &mut last_emit, &mut on_progress)
 }
 
+/// Number of directory entries visited between `Instant::elapsed()` checks so progress emission
+/// stays responsive even in symlink-heavy or empty-directory trees without calling `Instant::now()`
+/// on every single file.
+const PROGRESS_CHECK_STRIDE: u64 = 128;
+
+struct ProgressTracker<'a, F> {
+    last_emit: &'a mut Instant,
+    visited: u64,
+    on_progress: &'a mut F,
+}
+
+impl<'a, F: FnMut(DirSizeProgress)> ProgressTracker<'a, F> {
+    fn new(last_emit: &'a mut Instant, on_progress: &'a mut F) -> Self {
+        Self {
+            last_emit,
+            visited: 0,
+            on_progress,
+        }
+    }
+
+    fn tick(&mut self, bytes_so_far: u64, files_so_far: u64) {
+        self.visited = self.visited.wrapping_add(1);
+        if self.visited.is_multiple_of(PROGRESS_CHECK_STRIDE)
+            && self.last_emit.elapsed() >= DIR_SIZE_PROGRESS_INTERVAL
+        {
+            *self.last_emit = Instant::now();
+            (self.on_progress)(DirSizeProgress {
+                bytes_so_far,
+                files_so_far,
+            });
+        }
+    }
+}
+
+/// Shared iterative DFS walker over `root_dir`, accumulating into `local` (with `local_inodes`
+/// hardlink dedup) and optionally into `pane_total` (with `pane_inodes` global hardlink dedup).
+///
+/// Uses `DirEntry::file_type()` and `DirEntry::metadata()` (which calls `lstat` on macOS without
+/// allocating a `PathBuf`), allocating a `PathBuf` only for same-device subdirectories pushed onto
+/// the DFS stack.
+#[allow(clippy::too_many_arguments)]
+fn walk_directory_subtree<F>(
+    root_dir: PathBuf,
+    root_dev: u64,
+    control: &TransferControl,
+    local: &mut DirSizeResult,
+    local_inodes: &mut HashSet<(u64, u64)>,
+    mut pane_total: Option<(&mut DirSizeResult, &mut HashSet<(u64, u64)>)>,
+    bytes_offset: u64,
+    files_offset: u64,
+    tracker: &mut ProgressTracker<'_, F>,
+) -> Option<()>
+where
+    F: FnMut(DirSizeProgress),
+{
+    let mut stack: Vec<PathBuf> = vec![root_dir];
+
+    while let Some(dir) = stack.pop() {
+        if control.is_cancelled() {
+            return None;
+        }
+
+        let Ok(entries) = fs::read_dir(&dir) else {
+            local.skipped_dirs = local.skipped_dirs.saturating_add(1);
+            if let Some((total, _)) = pane_total.as_mut() {
+                total.skipped_dirs = total.skipped_dirs.saturating_add(1);
+            }
+            continue;
+        };
+
+        for entry_res in entries {
+            if control.is_cancelled() {
+                return None;
+            }
+
+            let Ok(entry) = entry_res else {
+                local.skipped_dirs = local.skipped_dirs.saturating_add(1);
+                if let Some((total, _)) = pane_total.as_mut() {
+                    total.skipped_dirs = total.skipped_dirs.saturating_add(1);
+                }
+                continue;
+            };
+
+            // Fast path: `dirent.d_type` skips symlinks with zero syscalls and zero allocations.
+            if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                let (cur_bytes, cur_files) = match pane_total.as_ref() {
+                    Some((total, _)) => (total.bytes, total.file_count),
+                    None => (
+                        bytes_offset.saturating_add(local.bytes),
+                        files_offset.saturating_add(local.file_count),
+                    ),
+                };
+                tracker.tick(cur_bytes, cur_files);
+                continue;
+            }
+
+            // `DirEntry::metadata()` uses `lstat` on Unix/macOS without allocating a `PathBuf`.
+            let Ok(meta) = entry.metadata() else {
+                local.skipped_dirs = local.skipped_dirs.saturating_add(1);
+                if let Some((total, _)) = pane_total.as_mut() {
+                    total.skipped_dirs = total.skipped_dirs.saturating_add(1);
+                }
+                continue;
+            };
+
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                if meta.dev() == root_dev {
+                    stack.push(entry.path());
+                }
+            } else if ft.is_file() {
+                let len = meta.len();
+                let nlink = meta.nlink();
+                let inode_key = (meta.dev(), meta.ino());
+
+                if nlink == 1 || local_inodes.insert(inode_key) {
+                    local.bytes = local.bytes.saturating_add(len);
+                    local.file_count = local.file_count.saturating_add(1);
+                }
+                if let Some((total, total_inodes)) = pane_total.as_mut()
+                    && (nlink == 1 || total_inodes.insert(inode_key))
+                {
+                    total.bytes = total.bytes.saturating_add(len);
+                    total.file_count = total.file_count.saturating_add(1);
+                }
+            }
+
+            let (cur_bytes, cur_files) = match pane_total.as_ref() {
+                Some((total, _)) => (total.bytes, total.file_count),
+                None => (
+                    bytes_offset.saturating_add(local.bytes),
+                    files_offset.saturating_add(local.file_count),
+                ),
+            };
+            tracker.tick(cur_bytes, cur_files);
+        }
+    }
+
+    Some(())
+}
+
 fn calculate_dir_size_with_offset<F>(
     root: &Path,
     control: &TransferControl,
@@ -113,63 +254,19 @@ where
     let root_dev = root_meta.dev();
     let mut result = DirSizeResult::default();
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    let mut tracker = ProgressTracker::new(last_emit, on_progress);
 
-    while let Some(dir) = stack.pop() {
-        if control.is_cancelled() {
-            return None;
-        }
-
-        let entries = match fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(_) => {
-                result.skipped_dirs = result.skipped_dirs.saturating_add(1);
-                continue;
-            }
-        };
-
-        for entry_res in entries {
-            if control.is_cancelled() {
-                return None;
-            }
-
-            let Ok(entry) = entry_res else {
-                result.skipped_dirs = result.skipped_dirs.saturating_add(1);
-                continue;
-            };
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                result.skipped_dirs = result.skipped_dirs.saturating_add(1);
-                continue;
-            };
-
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                if meta.dev() == root_dev {
-                    stack.push(path);
-                }
-                continue;
-            }
-            if ft.is_file() {
-                if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
-                    continue;
-                }
-                result.bytes = result.bytes.saturating_add(meta.len());
-                result.file_count = result.file_count.saturating_add(1);
-            }
-
-            if last_emit.elapsed() >= DIR_SIZE_PROGRESS_INTERVAL {
-                *last_emit = Instant::now();
-                on_progress(DirSizeProgress {
-                    bytes_so_far: bytes_offset.saturating_add(result.bytes),
-                    files_so_far: files_offset.saturating_add(result.file_count),
-                });
-            }
-        }
-    }
+    walk_directory_subtree(
+        root.to_path_buf(),
+        root_dev,
+        control,
+        &mut result,
+        &mut seen_inodes,
+        None,
+        bytes_offset,
+        files_offset,
+        &mut tracker,
+    )?;
 
     Some(result)
 }
@@ -244,23 +341,20 @@ where
     let root_dev = root_meta.dev();
     let mut total = DirSizeResult::default();
     let mut total_seen_inodes: HashSet<(u64, u64)> = HashSet::new();
-    let mut child_seen_inodes: HashSet<(usize, u64, u64)> = HashSet::new();
+    let mut child_seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut child_buckets: Vec<(PathBuf, DirSizeResult)> = Vec::new();
-    let mut stack: Vec<(PathBuf, usize)> = Vec::new();
     let mut last_emit = Instant::now();
+    let mut tracker = ProgressTracker::new(&mut last_emit, &mut on_progress);
 
-    let top_entries = match fs::read_dir(cwd) {
-        Ok(rd) => rd,
-        Err(_) => {
-            return Some(PaneDirSizeResult {
-                total: DirSizeResult {
-                    bytes: 0,
-                    file_count: 0,
-                    skipped_dirs: 1,
-                },
-                child_sizes: Vec::new(),
-            });
-        }
+    let Ok(top_entries) = fs::read_dir(cwd) else {
+        return Some(PaneDirSizeResult {
+            total: DirSizeResult {
+                bytes: 0,
+                file_count: 0,
+                skipped_dirs: 1,
+            },
+            child_sizes: Vec::new(),
+        });
     };
 
     for entry_res in top_entries {
@@ -272,101 +366,47 @@ where
             total.skipped_dirs = total.skipped_dirs.saturating_add(1);
             continue;
         };
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+
+        if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+            tracker.tick(total.bytes, total.file_count);
+            continue;
+        }
+
+        let Ok(meta) = entry.metadata() else {
             total.skipped_dirs = total.skipped_dirs.saturating_add(1);
             continue;
         };
 
         let ft = meta.file_type();
-        if ft.is_symlink() {
-            continue;
-        }
         if ft.is_dir() {
             if meta.dev() == root_dev {
-                let bucket_idx = child_buckets.len();
-                child_buckets.push((path.clone(), DirSizeResult::default()));
-                stack.push((path, bucket_idx));
+                child_buckets.push((entry.path(), DirSizeResult::default()));
             }
-            continue;
-        }
-        if ft.is_file() {
-            if meta.nlink() > 1 && !total_seen_inodes.insert((meta.dev(), meta.ino())) {
-                continue;
-            }
+        } else if ft.is_file()
+            && (meta.nlink() == 1 || total_seen_inodes.insert((meta.dev(), meta.ino())))
+        {
             total.bytes = total.bytes.saturating_add(meta.len());
             total.file_count = total.file_count.saturating_add(1);
         }
+
+        tracker.tick(total.bytes, total.file_count);
     }
 
-    while let Some((dir, bucket_idx)) = stack.pop() {
-        if control.is_cancelled() {
-            return None;
-        }
-
-        let entries = match fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(_) => {
-                total.skipped_dirs = total.skipped_dirs.saturating_add(1);
-                child_buckets[bucket_idx].1.skipped_dirs =
-                    child_buckets[bucket_idx].1.skipped_dirs.saturating_add(1);
-                continue;
-            }
-        };
-
-        for entry_res in entries {
-            if control.is_cancelled() {
-                return None;
-            }
-
-            let Ok(entry) = entry_res else {
-                total.skipped_dirs = total.skipped_dirs.saturating_add(1);
-                child_buckets[bucket_idx].1.skipped_dirs =
-                    child_buckets[bucket_idx].1.skipped_dirs.saturating_add(1);
-                continue;
-            };
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                total.skipped_dirs = total.skipped_dirs.saturating_add(1);
-                child_buckets[bucket_idx].1.skipped_dirs =
-                    child_buckets[bucket_idx].1.skipped_dirs.saturating_add(1);
-                continue;
-            };
-
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                if meta.dev() == root_dev {
-                    stack.push((path, bucket_idx));
-                }
-                continue;
-            }
-            if ft.is_file() {
-                let len = meta.len();
-                let nlink = meta.nlink();
-                let inode_key = (meta.dev(), meta.ino());
-
-                if nlink == 1 || child_seen_inodes.insert((bucket_idx, inode_key.0, inode_key.1)) {
-                    let bucket = &mut child_buckets[bucket_idx].1;
-                    bucket.bytes = bucket.bytes.saturating_add(len);
-                    bucket.file_count = bucket.file_count.saturating_add(1);
-                }
-                if nlink == 1 || total_seen_inodes.insert(inode_key) {
-                    total.bytes = total.bytes.saturating_add(len);
-                    total.file_count = total.file_count.saturating_add(1);
-                }
-            }
-
-            if last_emit.elapsed() >= DIR_SIZE_PROGRESS_INTERVAL {
-                last_emit = Instant::now();
-                on_progress(DirSizeProgress {
-                    bytes_so_far: total.bytes,
-                    files_so_far: total.file_count,
-                });
-            }
-        }
+    // Traverse each immediate child directory sequentially, reusing a single per-child inode set
+    // so completed child buckets retain zero extra tracking memory.
+    for (child_path, bucket) in &mut child_buckets {
+        child_seen_inodes.clear();
+        walk_directory_subtree(
+            child_path.clone(),
+            root_dev,
+            control,
+            bucket,
+            &mut child_seen_inodes,
+            Some((&mut total, &mut total_seen_inodes)),
+            0,
+            0,
+            &mut tracker,
+        )?;
     }
 
     Some(PaneDirSizeResult {

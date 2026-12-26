@@ -34,6 +34,19 @@ impl SortColumn {
             Self::Modified => "Date Modified",
         }
     }
+
+    /// Returns `true` if `self` and `other` represent the same sort column.
+    #[must_use]
+    pub const fn is_same(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Name, Self::Name)
+            | (Self::Size, Self::Size)
+            | (Self::Modified, Self::Modified) => true,
+            (Self::Name, Self::Size | Self::Modified)
+            | (Self::Size, Self::Name | Self::Modified)
+            | (Self::Modified, Self::Name | Self::Size) => false,
+        }
+    }
 }
 
 /// Direction for per-pane entry sorting.
@@ -82,12 +95,7 @@ impl SortSpec {
     /// otherwise switches to `column` with its intuitive default direction.
     #[must_use]
     pub const fn toggled(self, column: SortColumn) -> Self {
-        if matches!(
-            (self.column, column),
-            (SortColumn::Name, SortColumn::Name)
-                | (SortColumn::Size, SortColumn::Size)
-                | (SortColumn::Modified, SortColumn::Modified)
-        ) {
+        if self.column.is_same(column) {
             Self {
                 column,
                 direction: self.direction.reversed(),
@@ -254,10 +262,10 @@ fn compare_entries_with_spec(a: &DirEntry, b: &DirEntry, spec: SortSpec) -> Orde
     let directed = match spec.column {
         SortColumn::Name => {
             let ord = compare_names_case_insensitive(&a.name, &b.name);
-            match spec.direction {
+            return match spec.direction {
                 SortDirection::Ascending => ord,
                 SortDirection::Descending => ord.reverse(),
-            }
+            };
         }
         SortColumn::Size => match (a.size_bytes, b.size_bytes) {
             (Some(sa), Some(sb)) => match spec.direction {
@@ -269,13 +277,16 @@ fn compare_entries_with_spec(a: &DirEntry, b: &DirEntry, spec: SortSpec) -> Orde
             (None, Some(_)) => Ordering::Greater,
             (None, None) => Ordering::Equal,
         },
-        SortColumn::Modified => {
-            let ord = a.modified_at.cmp(&b.modified_at);
-            match spec.direction {
-                SortDirection::Ascending => ord,
-                SortDirection::Descending => ord.reverse(),
-            }
-        }
+        SortColumn::Modified => match (a.modified_at, b.modified_at) {
+            (Some(ma), Some(mb)) => match spec.direction {
+                SortDirection::Ascending => ma.cmp(&mb),
+                SortDirection::Descending => mb.cmp(&ma),
+            },
+            // Always place entries with known timestamps ahead of missing (`--`) timestamps.
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        },
     };
     if directed != Ordering::Equal {
         return directed;
@@ -284,16 +295,29 @@ fn compare_entries_with_spec(a: &DirEntry, b: &DirEntry, spec: SortSpec) -> Orde
     compare_names_case_insensitive(&a.name, &b.name)
 }
 
-/// Case-insensitive name comparison with zero allocations on ASCII filenames.
-fn compare_names_case_insensitive(a: &str, b: &str) -> Ordering {
+/// Case-insensitive name comparison with zero heap allocations for both ASCII and Unicode strings.
+#[must_use]
+pub(crate) fn compare_names_case_insensitive(a: &str, b: &str) -> Ordering {
     let ci = if a.is_ascii() && b.is_ascii() {
         a.bytes()
             .map(|byte| byte.to_ascii_lowercase())
             .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
     } else {
-        a.to_lowercase().cmp(&b.to_lowercase())
+        a.chars()
+            .flat_map(char::to_lowercase)
+            .cmp(b.chars().flat_map(char::to_lowercase))
     };
     ci.then_with(|| a.cmp(b))
+}
+
+/// Returns a human-readable display name for `path`: its final path component, or the full
+/// lossy path string when `path` has no file name (such as `/`).
+#[must_use]
+pub(crate) fn entry_display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// Returns the user's home directory from `HOME`, if set and non-empty.
@@ -391,7 +415,7 @@ pub fn resolve_jump_path(
             .ok_or_else(|| "Home directory is unavailable".to_owned())?
     } else if let Some(rest) = trimmed.strip_prefix("~/") {
         home_dir
-            .map(|home| home.join(rest))
+            .map(|home| home.join(rest.trim_start_matches('/')))
             .ok_or_else(|| "Home directory is unavailable".to_owned())?
     } else {
         let candidate = Path::new(trimmed);
@@ -573,11 +597,11 @@ pub fn format_bytes(bytes: u64) -> String {
 
     if bytes < 1_000 {
         format!("{bytes} B")
-    } else if (bytes as f64) < MB {
+    } else if bytes < 999_950 {
         format!("{:.1} KB", bytes as f64 / KB)
-    } else if (bytes as f64) < GB {
+    } else if bytes < 999_950_000 {
         format!("{:.1} MB", bytes as f64 / MB)
-    } else if (bytes as f64) < TB {
+    } else if bytes < 999_950_000_000 {
         format!("{:.1} GB", bytes as f64 / GB)
     } else {
         format!("{:.1} TB", bytes as f64 / TB)
@@ -1203,6 +1227,69 @@ mod tests {
                 "Calc.app",
                 "Uncalc.app",
             ]
+        );
+    }
+
+    #[test]
+    fn format_bytes_and_tilde_double_slash_and_modified_none_last_handle_edges() {
+        // Rounding boundary promotes cleanly instead of printing "1000.0 KB".
+        assert_eq!(format_bytes(999_949), "999.9 KB");
+        assert_eq!(format_bytes(999_950), "1.0 MB");
+        assert_eq!(format_bytes(999_949_999), "999.9 MB");
+        assert_eq!(format_bytes(999_950_000), "1.0 GB");
+
+        // `~//docs` must stay inside `$HOME` rather than escaping to `/docs`.
+        let home = TestDir::new("fs-tilde-escape");
+        let docs = home.join("docs");
+        fs::create_dir_all(&docs).expect("create docs");
+        assert_eq!(
+            resolve_jump_path("~//docs", home.path(), Some(home.path())),
+            Ok(JumpTarget::Directory(docs))
+        );
+
+        // Missing modification timestamps stay last in both ascending and descending sorts.
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let t2 = UNIX_EPOCH + Duration::from_secs(2_000);
+        let mut entries = vec![
+            DirEntry::from_parts(
+                "no_time.txt".to_owned(),
+                PathBuf::from("/w/no_time.txt"),
+                EntryKind::File,
+                Some(1),
+                "--".to_owned(),
+            ),
+            DirEntry::from_parts(
+                "older.txt".to_owned(),
+                PathBuf::from("/w/older.txt"),
+                EntryKind::File,
+                Some(1),
+                "old".to_owned(),
+            )
+            .with_modified_at(Some(t1)),
+            DirEntry::from_parts(
+                "newer.txt".to_owned(),
+                PathBuf::from("/w/newer.txt"),
+                EntryKind::File,
+                Some(1),
+                "new".to_owned(),
+            )
+            .with_modified_at(Some(t2)),
+        ];
+        sort_entries(
+            &mut entries,
+            SortSpec::new(SortColumn::Modified, SortDirection::Ascending),
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["older.txt", "newer.txt", "no_time.txt"]
+        );
+        sort_entries(
+            &mut entries,
+            SortSpec::new(SortColumn::Modified, SortDirection::Descending),
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["newer.txt", "older.txt", "no_time.txt"]
         );
     }
 }

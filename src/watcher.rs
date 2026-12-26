@@ -24,11 +24,17 @@ struct WatchedDir {
 }
 
 impl WatchedDir {
-    fn new(path: &Path) -> Self {
+    fn new(path: &Path, canonical: Option<&Path>) -> Self {
         Self {
             raw: path.to_path_buf(),
-            canonical: fs::canonicalize(path).ok(),
+            canonical: canonical
+                .map(Path::to_path_buf)
+                .or_else(|| fs::canonicalize(path).ok()),
         }
+    }
+
+    fn watch_key(&self) -> &Path {
+        self.canonical.as_deref().unwrap_or(&self.raw)
     }
 
     fn matches_exact(&self, candidate: &Path) -> bool {
@@ -128,21 +134,30 @@ impl DirWatcher {
         })
     }
 
-    /// Reconciles the watched macOS FSEvents directories to match `left_dir` and `right_dir`.
+    /// Reconciles the watched macOS FSEvents directories to match `left_dir` and `right_dir`,
+    /// reusing precomputed canonical paths when available to avoid redundant `canonicalize` calls.
     ///
-    /// Deduplicates when both panes view the same directory and skips unreadable/missing paths
-    /// gracefully without failing navigation.
-    pub fn set_panes(&mut self, left_dir: &Path, right_dir: &Path) {
-        let left_target = WatchedDir::new(left_dir);
-        let right_target = WatchedDir::new(right_dir);
+    /// Deduplicates when both panes view the same directory (including symlink aliases) and skips
+    /// unreadable/missing paths gracefully without failing navigation.
+    pub fn set_panes_with_canonical(
+        &mut self,
+        left_dir: &Path,
+        left_canonical: Option<&Path>,
+        right_dir: &Path,
+        right_canonical: Option<&Path>,
+    ) {
+        let left_target = WatchedDir::new(left_dir, left_canonical);
+        let right_target = WatchedDir::new(right_dir, right_canonical);
 
         let mut desired: Vec<PathBuf> = Vec::with_capacity(2);
-        let left_exists = left_dir.is_dir();
+        let left_key = left_target.watch_key().to_path_buf();
+        let left_exists = left_key.is_dir();
         if left_exists {
-            desired.push(left_dir.to_path_buf());
+            desired.push(left_key);
         }
-        if right_dir.is_dir() && !(left_exists && left_target.same_dir(&right_target)) {
-            desired.push(right_dir.to_path_buf());
+        let right_key = right_target.watch_key().to_path_buf();
+        if right_key.is_dir() && !(left_exists && left_target.same_dir(&right_target)) {
+            desired.push(right_key);
         }
 
         if let Ok(mut guard) = self.targets.lock() {
@@ -154,7 +169,7 @@ impl DirWatcher {
             return;
         };
 
-        // Unwatch any paths no longer needed by either pane.
+        // Unwatch any canonical paths no longer needed by either pane.
         let mut retained = Vec::with_capacity(desired.len());
         for existing in self.watched_paths.drain(..) {
             if desired.iter().any(|d| d == &existing) {
@@ -164,7 +179,7 @@ impl DirWatcher {
             }
         }
 
-        // Watch newly entered directories (non-recursive).
+        // Watch newly entered canonical directories (non-recursive).
         for path in desired {
             if retained.iter().any(|p| p == &path) {
                 continue;
@@ -175,6 +190,11 @@ impl DirWatcher {
         }
 
         self.watched_paths = retained;
+    }
+
+    #[cfg(test)]
+    pub fn set_panes(&mut self, left_dir: &Path, right_dir: &Path) {
+        self.set_panes_with_canonical(left_dir, None, right_dir, None);
     }
 
     /// Stops the macOS FSEvents stream and shuts down the coalescer worker thread cleanly.
@@ -334,7 +354,7 @@ mod tests {
 
         let handle = spawn_coalescer(
             rx,
-            Duration::from_millis(40),
+            Duration::from_millis(100),
             Arc::new(move |left, right| {
                 calls_clone.fetch_add(1, Ordering::SeqCst);
                 let _ = done_tx.send((left, right));
@@ -363,11 +383,9 @@ mod tests {
 
     #[test]
     fn macos_fsevents_watcher_delivers_external_file_creation_and_stops_cleanly() {
-        let root = TestDir::new("watch-live");
-        let left_dir = root.join("left");
-        let right_dir = root.join("right");
-        fs::create_dir_all(&left_dir).expect("create left");
-        fs::create_dir_all(&right_dir).expect("create right");
+        let ws = crate::test_support::TestWorkspace::new("watch-live");
+        let left_dir = &ws.left;
+        let right_dir = &ws.right;
 
         let (notify_tx, notify_rx) = mpsc::channel();
         let mut watcher =
@@ -375,7 +393,7 @@ mod tests {
                 let _ = notify_tx.send((left, right));
             })
             .expect("create macOS FSEvents watcher");
-        watcher.set_panes(&left_dir, &right_dir);
+        watcher.set_panes(left_dir, right_dir);
 
         // Give macOS FSEvents stream a brief moment to settle initial registration.
         thread::sleep(Duration::from_millis(80));
@@ -384,18 +402,24 @@ mod tests {
         // Creating a direct child in left_dir triggers Left dirty without Right.
         fs::write(left_dir.join("external.txt"), "hello").expect("write external file");
         let mut saw_left = false;
+        let mut saw_right = false;
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if let Ok((left, _right)) = notify_rx.recv_timeout(Duration::from_millis(200))
-                && left
-            {
-                saw_left = true;
-                break;
+            if let Ok((left, right)) = notify_rx.recv_timeout(Duration::from_millis(200)) {
+                saw_right |= right;
+                if left {
+                    saw_left = true;
+                    break;
+                }
             }
         }
         assert!(
             saw_left,
             "expected macOS FSEvents notification for direct child write"
+        );
+        assert!(
+            !saw_right,
+            "writing inside left_dir must not mark unrelated right_dir dirty"
         );
 
         // Clean shutdown must not hang.

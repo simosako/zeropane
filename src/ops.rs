@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::fs::{self as zp_fs, EntryKind};
-use crate::macos_clone::{self, CloneAttempt};
+use crate::fs::{self as zp_fs, EntryKind, entry_display_name};
+use crate::macos_clone::{self, CloneAttempt, RenameExclAttempt};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -62,11 +62,12 @@ pub struct TransferProgress {
     pub current_entry_name: Option<String>,
 }
 
-/// Internal transfer failure distinguishing cooperative user cancellation from OS I/O errors
-/// (including `ErrorKind::Interrupted` / `EINTR`).
+/// Internal transfer failure distinguishing cooperative user cancellation, top-level destination
+/// collisions (which must never remove the pre-existing destination), and OS I/O errors.
 #[derive(Debug)]
 pub(crate) enum TransferError {
     Cancelled,
+    DestinationAlreadyExists(io::Error),
     Io(io::Error),
 }
 
@@ -77,8 +78,15 @@ impl From<io::Error> for TransferError {
 }
 
 impl TransferError {
-    fn is_already_exists(&self) -> bool {
-        matches!(self, Self::Io(err) if err.kind() == io::ErrorKind::AlreadyExists)
+    fn is_destination_already_exists(&self) -> bool {
+        matches!(self, Self::DestinationAlreadyExists(_))
+    }
+
+    fn into_io_error(self) -> Option<io::Error> {
+        match self {
+            Self::Cancelled => None,
+            Self::DestinationAlreadyExists(err) | Self::Io(err) => Some(err),
+        }
     }
 }
 
@@ -174,13 +182,12 @@ fn truncate_menu_name(name: &str, max_chars: usize) -> String {
         return String::new();
     }
     let mut chars = name.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_none() {
-        prefix
-    } else {
-        let shortened: String = name.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{shortened}…")
+    let mut prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        prefix.pop();
+        prefix.push('…');
     }
+    prefix
 }
 
 /// Reversible file operation recorded in the in-memory undo/redo history stacks.
@@ -282,6 +289,19 @@ pub enum HistoryFailureKind {
 pub struct HistoryFailure {
     pub kind: HistoryFailureKind,
     pub message: String,
+}
+
+impl HistoryFailure {
+    fn from_io(err: &io::Error, message: String) -> Self {
+        Self {
+            kind: if err.kind() == io::ErrorKind::NotFound {
+                HistoryFailureKind::Unrecoverable
+            } else {
+                HistoryFailureKind::Retryable
+            },
+            message,
+        }
+    }
 }
 
 /// Outcome returned from an off-thread undo or redo execution.
@@ -533,11 +553,47 @@ pub fn execute_create_folder(parent_dir: &Path, raw_name: &str) -> OpOutcome {
     }
 }
 
+fn is_same_inode(src_meta: &fs::Metadata, dst: &Path) -> bool {
+    let Ok(dst_meta) = fs::symlink_metadata(dst) else {
+        return false;
+    };
+    (src_meta.dev(), src_meta.ino()) == (dst_meta.dev(), dst_meta.ino())
+}
+
 fn is_distinct_existing_entry(src_meta: &fs::Metadata, dst: &Path) -> bool {
     let Ok(dst_meta) = fs::symlink_metadata(dst) else {
         return false;
     };
     (src_meta.dev(), src_meta.ino()) != (dst_meta.dev(), dst_meta.ino())
+}
+
+/// Atomically renames `src` to `dst` without overwriting a distinct existing entry.
+///
+/// Uses Darwin's `renamex_np(RENAME_EXCL)` when supported and falls back to `fs::rename` only on
+/// filesystems returning `ENOTSUP`/`EOPNOTSUPP`/`ENOSYS` (such as exFAT).
+fn rename_exclusive_or_fallback(src: &Path, dst: &Path) -> io::Result<()> {
+    match macos_clone::try_rename_excl(src, dst)? {
+        RenameExclAttempt::Renamed => Ok(()),
+        RenameExclAttempt::Unsupported => {
+            if fs::symlink_metadata(dst).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
+            }
+            fs::rename(src, dst)
+        }
+    }
+}
+
+/// Renames `src` to `dst` in-place, allowing macOS APFS case-only renames on the same inode while
+/// using atomic `RENAME_EXCL` whenever `dst` is not already the same inode as `src`.
+fn rename_in_place_safe(src_meta: &fs::Metadata, src: &Path, dst: &Path) -> io::Result<()> {
+    if is_same_inode(src_meta, dst) {
+        fs::rename(src, dst)
+    } else {
+        rename_exclusive_or_fallback(src, dst)
+    }
 }
 
 /// Returns `true` when renaming `src` to `new_name` in its parent directory would collide with a
@@ -588,11 +644,14 @@ pub fn execute_rename(src: &Path, new_name: &str) -> OpOutcome {
         return OpOutcome::Error(format!("\"{trimmed}\" already exists"));
     }
 
-    match fs::rename(src, &dst) {
+    match rename_in_place_safe(&src_meta, src, &dst) {
         Ok(()) => OpOutcome::Renamed {
             old_path: src.to_path_buf(),
             new_path: dst,
         },
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            OpOutcome::Error(format!("\"{trimmed}\" already exists"))
+        }
         Err(err) => OpOutcome::Error(format!(
             "Could not rename {}: {}",
             entry_display_name(src),
@@ -722,16 +781,14 @@ fn execute_history_move_step(
 ) -> Result<(), HistoryFailure> {
     let verb = direction.infinitive();
     let from_name = entry_display_name(from);
-    let from_meta = fs::symlink_metadata(from).map_err(|err| HistoryFailure {
-        kind: if err.kind() == io::ErrorKind::NotFound {
-            HistoryFailureKind::Unrecoverable
-        } else {
-            HistoryFailureKind::Retryable
-        },
-        message: format!(
-            "Cannot {verb} move of \"{from_name}\": {}",
-            concise_io_error(&err)
-        ),
+    let from_meta = fs::symlink_metadata(from).map_err(|err| {
+        HistoryFailure::from_io(
+            &err,
+            format!(
+                "Cannot {verb} move of \"{from_name}\": {}",
+                concise_io_error(&err)
+            ),
+        )
     })?;
 
     let parent = to.parent().ok_or_else(|| HistoryFailure {
@@ -758,16 +815,21 @@ fn execute_history_move_step(
         });
     }
 
-    move_entry(from, to).map_err(|err| HistoryFailure {
-        kind: if err.kind() == io::ErrorKind::NotFound {
-            HistoryFailureKind::Unrecoverable
+    move_entry(from, to).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                message: format!("\"{}\" already exists", entry_display_name(to)),
+            }
         } else {
-            HistoryFailureKind::Retryable
-        },
-        message: format!(
-            "Cannot {verb} move of \"{from_name}\": {}",
-            concise_io_error(&err)
-        ),
+            HistoryFailure::from_io(
+                &err,
+                format!(
+                    "Cannot {verb} move of \"{from_name}\": {}",
+                    concise_io_error(&err)
+                ),
+            )
+        }
     })
 }
 
@@ -777,17 +839,13 @@ fn execute_history_rename(direction: UndoDirection, from: &Path, to: &Path) -> H
     let from_meta = match fs::symlink_metadata(from) {
         Ok(meta) => meta,
         Err(err) => {
-            return HistoryOutcome::Failed(HistoryFailure {
-                kind: if err.kind() == io::ErrorKind::NotFound {
-                    HistoryFailureKind::Unrecoverable
-                } else {
-                    HistoryFailureKind::Retryable
-                },
-                message: format!(
+            return HistoryOutcome::Failed(HistoryFailure::from_io(
+                &err,
+                format!(
                     "Cannot {verb} rename of \"{from_name}\": {}",
                     concise_io_error(&err)
                 ),
-            });
+            ));
         }
     };
 
@@ -808,22 +866,24 @@ fn execute_history_rename(direction: UndoDirection, from: &Path, to: &Path) -> H
         });
     }
 
-    match fs::rename(from, to) {
+    match rename_in_place_safe(&from_meta, from, to) {
         Ok(()) => HistoryOutcome::Renamed {
             from: from.to_path_buf(),
             to: to.to_path_buf(),
         },
-        Err(err) => HistoryOutcome::Failed(HistoryFailure {
-            kind: if err.kind() == io::ErrorKind::NotFound {
-                HistoryFailureKind::Unrecoverable
-            } else {
-                HistoryFailureKind::Retryable
-            },
-            message: format!(
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                message: format!("\"{}\" already exists", entry_display_name(to)),
+            })
+        }
+        Err(err) => HistoryOutcome::Failed(HistoryFailure::from_io(
+            &err,
+            format!(
                 "Cannot {verb} rename of \"{from_name}\": {}",
                 concise_io_error(&err)
             ),
-        }),
+        )),
     }
 }
 
@@ -838,17 +898,13 @@ fn execute_undo_create_folder(path: &Path) -> HistoryOutcome {
             });
         }
         Err(err) => {
-            return HistoryOutcome::Failed(HistoryFailure {
-                kind: if err.kind() == io::ErrorKind::NotFound {
-                    HistoryFailureKind::Unrecoverable
-                } else {
-                    HistoryFailureKind::Retryable
-                },
-                message: format!(
+            return HistoryOutcome::Failed(HistoryFailure::from_io(
+                &err,
+                format!(
                     "Cannot undo new folder \"{name}\": {}",
                     concise_io_error(&err)
                 ),
-            });
+            ));
         }
     }
 
@@ -867,17 +923,13 @@ fn execute_undo_create_folder(path: &Path) -> HistoryOutcome {
                 message: format!("Cannot undo new folder \"{name}\": folder is not empty"),
             })
         }
-        Err(err) => HistoryOutcome::Failed(HistoryFailure {
-            kind: if err.kind() == io::ErrorKind::NotFound {
-                HistoryFailureKind::Unrecoverable
-            } else {
-                HistoryFailureKind::Retryable
-            },
-            message: format!(
+        Err(err) => HistoryOutcome::Failed(HistoryFailure::from_io(
+            &err,
+            format!(
                 "Cannot undo new folder \"{name}\": {}",
                 concise_io_error(&err)
             ),
-        }),
+        )),
     }
 }
 
@@ -910,17 +962,13 @@ fn execute_redo_create_folder(path: &Path) -> HistoryOutcome {
                 message: format!("\"{name}\" already exists"),
             })
         }
-        Err(err) => HistoryOutcome::Failed(HistoryFailure {
-            kind: if err.kind() == io::ErrorKind::NotFound {
-                HistoryFailureKind::Unrecoverable
-            } else {
-                HistoryFailureKind::Retryable
-            },
-            message: format!(
+        Err(err) => HistoryOutcome::Failed(HistoryFailure::from_io(
+            &err,
+            format!(
                 "Cannot redo new folder \"{name}\": {}",
                 concise_io_error(&err)
             ),
-        }),
+        )),
     }
 }
 
@@ -1016,14 +1064,12 @@ fn trash_entries_with(
 }
 
 fn build_trash_context() -> trash::TrashContext {
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+
     let mut ctx = trash::TrashContext::default();
-    #[cfg(target_os = "macos")]
-    {
-        use trash::macos::{DeleteMethod, TrashContextExtMacos};
-        // Call NSFileManager::trashItemAtURL directly instead of AppleScript/Finder
-        // so Trash works reliably in unsigned builds without TCC Automation prompts.
-        ctx.set_delete_method(DeleteMethod::NsFileManager);
-    }
+    // Call NSFileManager::trashItemAtURL directly instead of AppleScript/Finder
+    // so Trash works reliably in unsigned builds without TCC Automation prompts.
+    ctx.set_delete_method(DeleteMethod::NsFileManager);
     ctx
 }
 
@@ -1054,7 +1100,7 @@ fn perform_fresh_transfer_with(
         )
         .inspect_err(|err| {
             // Never remove a pre-existing destination if a concurrent writer created `dst` first.
-            if !err.is_already_exists() {
+            if !err.is_destination_already_exists() {
                 let _ = remove_partial_entry(dst);
             }
         }),
@@ -1069,12 +1115,14 @@ fn perform_fresh_transfer_with(
             overwritten: false,
         },
         Err(TransferError::Cancelled) => OpOutcome::Cancelled,
-        Err(TransferError::Io(err)) => OpOutcome::Error(format!(
-            "Could not {} {}: {}",
-            kind.infinitive(),
-            entry_display_name(src),
-            concise_io_error(&err)
-        )),
+        Err(TransferError::DestinationAlreadyExists(err) | TransferError::Io(err)) => {
+            OpOutcome::Error(format!(
+                "Could not {} {}: {}",
+                kind.infinitive(),
+                entry_display_name(src),
+                concise_io_error(&err)
+            ))
+        }
     }
 }
 
@@ -1139,11 +1187,13 @@ fn perform_overwrite_transfer_with(
             overwritten: true,
         },
         Err(TransferError::Cancelled) => OpOutcome::Cancelled,
-        Err(TransferError::Io(err)) => OpOutcome::Error(format!(
-            "Could not overwrite {}: {}",
-            entry_display_name(target),
-            concise_io_error(&err)
-        )),
+        Err(TransferError::DestinationAlreadyExists(err) | TransferError::Io(err)) => {
+            OpOutcome::Error(format!(
+                "Could not overwrite {}: {}",
+                entry_display_name(target),
+                concise_io_error(&err)
+            ))
+        }
     }
 }
 
@@ -1186,22 +1236,8 @@ fn perform_staged_move_overwrite_with<F>(
 where
     F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
 {
-    let stage = unique_temp_path(dst_dir, ".zeropane-stage");
-    let backup = unique_temp_path(dst_dir, ".zeropane-backup");
-    if let Err(err) = copy_entry_with_prescan(src, &stage, control, on_progress, cloner) {
-        let _ = remove_partial_entry(&stage);
-        return Err(err);
-    }
-    if control.is_cancelled() {
-        let _ = remove_partial_entry(&stage);
-        return Err(TransferError::Cancelled);
-    }
-    replace_with_backup(target, &backup, || fs::rename(&stage, target))
-        .inspect_err(|_| {
-            let _ = remove_partial_entry(&stage);
-        })
-        .map_err(TransferError::Io)?;
-    remove_entry(src).map_err(TransferError::Io)
+    perform_staged_copy_overwrite_with(src, dst_dir, target, control, on_progress, cloner)?;
+    remove_partial_entry(src).map_err(TransferError::Io)
 }
 
 fn same_device(src: &Path, dst_dir: &Path) -> bool {
@@ -1222,27 +1258,29 @@ fn replace_with_backup(
     fs::rename(target, backup)?;
     match install() {
         Ok(()) => {
-            let _ = remove_entry(backup);
+            let _ = remove_partial_entry(backup);
             Ok(())
         }
         Err(err) => {
-            let _ = remove_entry(target);
-            let _ = fs::rename(backup, target);
+            // Only restore `backup` when `target` is absent; never blindly unlink a concurrently
+            // created entry at `target`.
+            if fs::symlink_metadata(target).is_err() {
+                let _ = fs::rename(backup, target);
+            }
             Err(err)
         }
     }
 }
 
-/// Moves `src` to `dst` using fast atomic `rename` first, falling back to recursive copy + remove
-/// when moving across volumes (`EXDEV`).
+/// Moves `src` to `dst` using fast atomic non-overwriting `renamex_np(RENAME_EXCL)` first,
+/// falling back to recursive copy + remove when moving across volumes (`EXDEV`).
 fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
     let control = TransferControl::new();
     match move_entry_with(src, dst, &control, &mut |_| {}) {
         Ok(()) => Ok(()),
-        Err(TransferError::Io(err)) => Err(err),
-        Err(TransferError::Cancelled) => {
-            Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
-        }
+        Err(err) => Err(err
+            .into_io_error()
+            .unwrap_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))),
     }
 }
 
@@ -1255,7 +1293,7 @@ fn move_entry_with(
     if control.is_cancelled() {
         return Err(TransferError::Cancelled);
     }
-    match fs::rename(src, dst) {
+    match rename_exclusive_or_fallback(src, dst) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => move_entry_cross_device_with(
             src,
@@ -1264,6 +1302,9 @@ fn move_entry_with(
             on_progress,
             &mut macos_clone::try_clone_file,
         ),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            Err(TransferError::DestinationAlreadyExists(err))
+        }
         Err(err) => Err(TransferError::Io(err)),
     }
 }
@@ -1279,7 +1320,7 @@ where
     F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
 {
     copy_entry_with_prescan(src, dst, control, on_progress, cloner).inspect_err(|copy_err| {
-        if !copy_err.is_already_exists() {
+        if !copy_err.is_destination_already_exists() {
             let _ = remove_partial_entry(dst);
         }
     })?;
@@ -1287,7 +1328,7 @@ where
         let _ = remove_partial_entry(dst);
         return Err(TransferError::Cancelled);
     }
-    remove_entry(src).map_err(TransferError::Io)
+    remove_partial_entry(src).map_err(TransferError::Io)
 }
 
 /// Estimates total regular-file bytes to copy under `src` using a bounded, cancellable iterative
@@ -1308,6 +1349,7 @@ fn prescan_total_bytes_with_limits(
     if control.is_cancelled() {
         return Err(TransferError::Cancelled);
     }
+    // Preserve direct `Io` error propagation when the single source path itself is unreadable.
     let meta = fs::symlink_metadata(src)?;
     let file_type = meta.file_type();
     if file_type.is_file() {
@@ -1316,11 +1358,43 @@ fn prescan_total_bytes_with_limits(
     if !file_type.is_dir() {
         return Ok(Some(0));
     }
+    prescan_paths_with_limits(
+        std::slice::from_ref(&src),
+        control,
+        max_entries,
+        max_duration,
+    )
+}
 
+fn prescan_paths_with_limits<P: AsRef<Path>>(
+    sources: &[P],
+    control: &TransferControl,
+    max_entries: usize,
+    max_duration: Duration,
+) -> Result<Option<u64>, TransferError> {
     let started = Instant::now();
-    let mut stack = vec![src.to_path_buf()];
     let mut entries_seen = 0usize;
     let mut total_bytes = 0u64;
+    let mut stack: Vec<PathBuf> = Vec::new();
+
+    for src in sources {
+        if control.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let src_path = src.as_ref();
+        let Ok(meta) = fs::symlink_metadata(src_path) else {
+            return Ok(None);
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_file() {
+            total_bytes = total_bytes.saturating_add(meta.len());
+        } else if file_type.is_dir() {
+            stack.push(src_path.to_path_buf());
+        }
+    }
 
     while let Some(dir) = stack.pop() {
         if control.is_cancelled() {
@@ -1346,13 +1420,12 @@ fn prescan_total_bytes_with_limits(
             let Ok(entry) = entry_res else {
                 return Ok(None);
             };
-            let path = entry.path();
-            let Ok(child_meta) = fs::symlink_metadata(&path) else {
+            let Ok(child_meta) = entry.metadata() else {
                 return Ok(None);
             };
             let child_type = child_meta.file_type();
             if child_type.is_dir() {
-                stack.push(path);
+                stack.push(entry.path());
             } else if child_type.is_file() {
                 total_bytes = total_bytes.saturating_add(child_meta.len());
             }
@@ -1443,9 +1516,30 @@ where
     copy_entry_recursive_with(src, dst, &mut ctx, cloner)
 }
 
+fn map_dst_create_error(err: io::Error, is_top_level: bool) -> TransferError {
+    if is_top_level && err.kind() == io::ErrorKind::AlreadyExists {
+        TransferError::DestinationAlreadyExists(err)
+    } else {
+        TransferError::Io(err)
+    }
+}
+
 fn copy_entry_recursive_with<F>(
     src: &Path,
     dst: &Path,
+    ctx: &mut CopyContext<'_>,
+    cloner: &mut F,
+) -> Result<(), TransferError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
+{
+    copy_entry_recursive_inner(src, dst, true, ctx, cloner)
+}
+
+fn copy_entry_recursive_inner<F>(
+    src: &Path,
+    dst: &Path,
+    is_top_level: bool,
     ctx: &mut CopyContext<'_>,
     cloner: &mut F,
 ) -> Result<(), TransferError>
@@ -1458,7 +1552,8 @@ where
 
     if file_type.is_symlink() {
         let link_target = fs::read_link(src)?;
-        std::os::unix::fs::symlink(link_target, dst)?;
+        std::os::unix::fs::symlink(link_target, dst)
+            .map_err(|err| map_dst_create_error(err, is_top_level))?;
         ctx.progress.current_entry_name = Some(entry_display_name(src));
         ctx.progress.files_done = ctx.progress.files_done.saturating_add(1);
         ctx.emit_progress();
@@ -1466,25 +1561,33 @@ where
     }
 
     if file_type.is_dir() {
-        fs::create_dir(dst)?;
+        fs::create_dir(dst).map_err(|err| map_dst_create_error(err, is_top_level))?;
         for entry_res in fs::read_dir(src)? {
             ctx.check_cancelled()?;
             let entry = entry_res?;
             let child_src = entry.path();
             let child_dst = dst.join(entry.file_name());
-            copy_entry_recursive_with(&child_src, &child_dst, ctx, cloner)?;
+            copy_entry_recursive_inner(&child_src, &child_dst, false, ctx, cloner)?;
         }
         // Apply original directory permissions after populating children so read-only folders copy.
         let _ = fs::set_permissions(dst, meta.permissions());
         return Ok(());
     }
 
-    copy_regular_file_with(src, dst, &meta, ctx, cloner)
+    if !file_type.is_file() {
+        return Err(TransferError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot copy special file",
+        )));
+    }
+
+    copy_regular_file_with(src, dst, is_top_level, &meta, ctx, cloner)
 }
 
 fn copy_regular_file_with<F>(
     src: &Path,
     dst: &Path,
+    is_top_level: bool,
     src_meta: &fs::Metadata,
     ctx: &mut CopyContext<'_>,
     cloner: &mut F,
@@ -1496,7 +1599,7 @@ where
     ctx.progress.current_entry_name = Some(entry_display_name(src));
 
     if src_meta.is_file() && ctx.should_try_clone(src_meta.dev()) {
-        match cloner(src, dst)? {
+        match cloner(src, dst).map_err(|err| map_dst_create_error(err, is_top_level))? {
             CloneAttempt::Cloned => {
                 ctx.progress.bytes_done = ctx.progress.bytes_done.saturating_add(src_meta.len());
                 ctx.progress.files_done = ctx.progress.files_done.saturating_add(1);
@@ -1517,7 +1620,8 @@ where
     let mut writer = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dst)?;
+        .open(dst)
+        .map_err(|err| map_dst_create_error(err, is_top_level))?;
 
     loop {
         ctx.check_cancelled()?;
@@ -1539,6 +1643,9 @@ where
         ctx.emit_progress();
     }
 
+    if let Ok(mtime) = src_meta.modified() {
+        let _ = writer.set_modified(mtime);
+    }
     drop(writer);
     let _ = fs::set_permissions(dst, src_meta.permissions());
     ctx.progress.files_done = ctx.progress.files_done.saturating_add(1);
@@ -1564,64 +1671,7 @@ pub(crate) fn prescan_entries_total_bytes(
     sources: &[PathBuf],
     control: &TransferControl,
 ) -> Result<Option<u64>, TransferError> {
-    let started = Instant::now();
-    let mut entries_seen = 0usize;
-    let mut total_bytes = 0u64;
-    let mut stack: Vec<PathBuf> = Vec::new();
-
-    for src in sources {
-        if control.is_cancelled() {
-            return Err(TransferError::Cancelled);
-        }
-        let Ok(meta) = fs::symlink_metadata(src) else {
-            return Ok(None);
-        };
-        let file_type = meta.file_type();
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_file() {
-            total_bytes = total_bytes.saturating_add(meta.len());
-        } else if file_type.is_dir() {
-            stack.push(src.clone());
-        }
-    }
-
-    while let Some(dir) = stack.pop() {
-        if control.is_cancelled() {
-            return Err(TransferError::Cancelled);
-        }
-        let Ok(read_dir) = fs::read_dir(&dir) else {
-            return Ok(None);
-        };
-        for entry_res in read_dir {
-            if control.is_cancelled() {
-                return Err(TransferError::Cancelled);
-            }
-            entries_seen += 1;
-            if entries_seen > MAX_PRESCAN_ENTRIES {
-                return Ok(None);
-            }
-            if entries_seen.is_multiple_of(256) && started.elapsed() >= MAX_PRESCAN_DURATION {
-                return Ok(None);
-            }
-            let Ok(entry) = entry_res else {
-                return Ok(None);
-            };
-            let path = entry.path();
-            let Ok(child_meta) = fs::symlink_metadata(&path) else {
-                return Ok(None);
-            };
-            let child_type = child_meta.file_type();
-            if child_type.is_dir() {
-                stack.push(path);
-            } else if child_type.is_file() {
-                total_bytes = total_bytes.saturating_add(child_meta.len());
-            }
-        }
-    }
-
-    Ok(Some(total_bytes))
+    prescan_paths_with_limits(sources, control, MAX_PRESCAN_ENTRIES, MAX_PRESCAN_DURATION)
 }
 
 /// Removes a partial destination artifact created by an aborted transfer, relaxing read-only
@@ -1673,24 +1723,22 @@ fn remove_entry(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn unique_temp_path(dir: &Path, prefix: &str) -> PathBuf {
+    unique_temp_path_with_suffix(dir, prefix, "")
+}
+
+pub(crate) fn unique_temp_path_with_suffix(dir: &Path, prefix: &str, suffix: &str) -> PathBuf {
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     for _ in 0..1_000 {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+        let candidate = dir.join(format!("{prefix}-{pid}-{nanos}-{seq}{suffix}"));
         if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
-    dir.join(format!("{prefix}-{pid}-fallback"))
-}
-
-fn entry_display_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
+    dir.join(format!("{prefix}-{pid}-fallback{suffix}"))
 }
 
 pub(crate) fn concise_io_error(err: &io::Error) -> String {
@@ -2287,7 +2335,7 @@ mod tests {
         })
         .expect_err("hard AlreadyExists error must propagate");
 
-        assert!(err.is_already_exists());
+        assert!(err.is_destination_already_exists());
         assert_eq!(
             fs::read(&dst).expect("existing dst preserved"),
             b"existing",
@@ -2791,7 +2839,7 @@ mod tests {
             &mut |_, _| Ok(CloneAttempt::Unsupported),
         )
         .inspect_err(|err| {
-            if !err.is_already_exists() {
+            if !err.is_destination_already_exists() {
                 let _ = remove_partial_entry(&dst_file);
             }
         });
@@ -2941,6 +2989,76 @@ mod tests {
         assert!(
             leftover_temps.is_empty(),
             "staged cancel must not leave temp artifacts: {leftover_temps:?}"
+        );
+    }
+
+    #[test]
+    fn replace_with_backup_cleans_readonly_backup_and_preserves_concurrent_target() {
+        let root = TestDir::new("ops-backup-safety");
+
+        // 1. Overwriting a directory containing 0o555 subdirs cleans up the backup completely.
+        let target_ro = root.join("target-ro");
+        let ro_sub = target_ro.join("locked");
+        fs::create_dir_all(&ro_sub).expect("create ro_sub");
+        fs::write(ro_sub.join("old.txt"), b"old").expect("write old");
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o555)).expect("chmod 555");
+
+        let incoming = root.join("incoming");
+        fs::create_dir_all(&incoming).expect("create incoming");
+        fs::write(incoming.join("new.txt"), b"new").expect("write new");
+
+        let backup = unique_temp_path(root.path(), ".zeropane-backup");
+        replace_with_backup(&target_ro, &backup, || fs::rename(&incoming, &target_ro))
+            .expect("replace ro dir");
+        assert!(target_ro.join("new.txt").is_file());
+        assert!(!backup.exists(), "0o555 backup directory must not leak");
+
+        // 2. On failed install where a concurrent entry appeared at `target`, rollback never
+        //    blindly unlinks the concurrent entry.
+        let target = root.join("race-target.txt");
+        let backup2 = unique_temp_path(root.path(), ".zeropane-backup");
+        fs::write(&target, b"original").expect("write target");
+        let err = replace_with_backup(&target, &backup2, || {
+            fs::write(&target, b"concurrent-writer").expect("simulate concurrent create");
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "race"))
+        })
+        .expect_err("install error must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&target).expect("concurrent entry preserved"),
+            b"concurrent-writer"
+        );
+    }
+
+    #[test]
+    fn fallback_copy_preserves_modification_timestamp() {
+        let root = TestDir::new("ops-fallback-mtime");
+        let src = root.join("src.bin");
+        let dst = root.join("dst.bin");
+        let target_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        {
+            let f = fs::File::create(&src).expect("create src");
+            f.set_modified(target_mtime).expect("set src mtime");
+        }
+
+        let control = TransferControl::new();
+        let mut noop = |_: &TransferProgress| {};
+        copy_entry_with_prescan(&src, &dst, &control, &mut noop, &mut |_, _| {
+            Ok(CloneAttempt::Unsupported)
+        })
+        .expect("fallback copy succeeds");
+
+        let dst_mtime = fs::metadata(&dst)
+            .expect("stat dst")
+            .modified()
+            .expect("dst mtime");
+        let delta = dst_mtime
+            .duration_since(target_mtime)
+            .or_else(|e| Ok::<Duration, ()>(e.duration()))
+            .expect("delta");
+        assert!(
+            delta <= Duration::from_secs(2),
+            "expected preserved mtime within 2s, got delta {delta:?}"
         );
     }
 }
