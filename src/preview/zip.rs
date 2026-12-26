@@ -43,6 +43,33 @@ struct ZipCentralDirectorySpec {
     cd_end_bound: u64,
 }
 
+/// Lightweight metadata extracted from a `.zip` Central Directory without decompressing payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ZipPrecheck {
+    pub is_empty: bool,
+    pub has_encrypted: bool,
+    /// Exact total uncompressed bytes across all Central Directory entries when not capped.
+    pub total_uncompressed: Option<u64>,
+}
+
+/// Fast bounded check inspecting a `.zip` archive's Central Directory to detect empty or
+/// password-protected archives and obtain uncompressed byte totals before spawning `/usr/bin/ditto`.
+#[must_use]
+pub(crate) fn inspect_zip_precheck(path: &Path) -> Option<ZipPrecheck> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let spec = locate_zip_central_directory(&mut file, file_len).ok()?;
+    let cd_capped = spec.cd_size > ARCHIVE_CD_MAX_BYTES as u64;
+    let preview =
+        read_zip_central_directory_with_limits(&mut file, 0, ARCHIVE_CD_MAX_BYTES).ok()?;
+    Some(ZipPrecheck {
+        is_empty: preview.total_entries == 0,
+        has_encrypted: preview.has_encrypted,
+        total_uncompressed: (!cd_capped && preview.total_uncompressed > 0)
+            .then_some(preview.total_uncompressed),
+    })
+}
+
 /// Inspects a `.zip` file off-thread by reading only its Central Directory under strict bounds.
 #[must_use]
 pub(super) fn load_zip_preview(

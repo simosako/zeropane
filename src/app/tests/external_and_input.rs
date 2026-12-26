@@ -12,11 +12,11 @@ use crate::terminal::{TerminalLaunchError, TerminalOption, TerminalPreference};
 
 use super::super::external::FinderDispatch;
 use super::super::input::{
-    CTX_CLEAR_SELECTION, CTX_COPY_CLIPBOARD, CTX_COPY_OPPOSITE, CTX_COPY_PANE_PATH, CTX_COPY_PATH,
-    CTX_NEW_FOLDER, CTX_OPEN, CTX_OPEN_FINDER_PANE, CTX_OPEN_PARENT, CTX_OPEN_TERMINAL_ENTRY,
-    CTX_OPEN_TERMINAL_PANE, CTX_PASTE_COPY, CTX_PASTE_MOVE, CTX_QUICK_LOOK, CTX_REFRESH,
-    CTX_RENAME, CTX_REVEAL_IN_FINDER, CTX_SORT_ASC, CTX_SORT_DESC, CTX_SORT_NAME, CTX_SORT_SIZE,
-    CTX_TOGGLE_HIDDEN, CTX_TRASH,
+    CTX_CLEAR_SELECTION, CTX_COMPRESS, CTX_COPY_CLIPBOARD, CTX_COPY_OPPOSITE, CTX_COPY_PANE_PATH,
+    CTX_COPY_PATH, CTX_EXTRACT, CTX_NEW_FOLDER, CTX_OPEN, CTX_OPEN_FINDER_PANE, CTX_OPEN_PARENT,
+    CTX_OPEN_TERMINAL_ENTRY, CTX_OPEN_TERMINAL_PANE, CTX_PASTE_COPY, CTX_PASTE_MOVE,
+    CTX_QUICK_LOOK, CTX_REFRESH, CTX_RENAME, CTX_REVEAL_IN_FINDER, CTX_SORT_ASC, CTX_SORT_DESC,
+    CTX_SORT_NAME, CTX_SORT_SIZE, CTX_TOGGLE_HIDDEN, CTX_TRASH,
 };
 use super::super::*;
 use super::{
@@ -323,6 +323,30 @@ fn context_menu_builders_set_labels_shortcuts_destructive_checkmarks_and_guards(
         Some("Quick Look")
     );
     assert!(single.find(CTX_RENAME).is_some_and(|i| i.is_enabled()));
+    assert_eq!(
+        single
+            .find(CTX_COMPRESS)
+            .map(|i| (i.title(), i.is_enabled())),
+        Some(("Compress \"Cargo.toml\"", true))
+    );
+    assert!(single.find(CTX_EXTRACT).is_none());
+
+    // Single .zip entry offers Extract instead of Compress.
+    let zip_entry = DirEntry::from_parts(
+        "release.zip".to_owned(),
+        PathBuf::from("/Users/demo/work/release.zip"),
+        EntryKind::File,
+        Some(1024),
+        "1m ago".to_owned(),
+    );
+    let zip_menu = state.build_entry_context_menu(&zip_entry);
+    assert_eq!(
+        zip_menu
+            .find(CTX_EXTRACT)
+            .map(|i| (i.title(), i.is_enabled())),
+        Some(("Extract", true))
+    );
+    assert!(zip_menu.find(CTX_COMPRESS).is_none());
     assert!(
         single
             .find(CTX_COPY_CLIPBOARD)
@@ -356,6 +380,13 @@ fn context_menu_builders_set_labels_shortcuts_destructive_checkmarks_and_guards(
             .find(CTX_COPY_OPPOSITE)
             .is_some_and(|i| !i.is_enabled())
     );
+    assert!(
+        busy_single
+            .find(CTX_COMPRESS)
+            .is_some_and(|i| !i.is_enabled())
+    );
+    let busy_zip = state.build_entry_context_menu(&zip_entry);
+    assert!(busy_zip.find(CTX_EXTRACT).is_some_and(|i| !i.is_enabled()));
     assert!(busy_single.find(CTX_TRASH).is_some_and(|i| !i.is_enabled()));
     assert!(busy_single.find(CTX_OPEN).is_some_and(|i| i.is_enabled()));
 
@@ -363,6 +394,12 @@ fn context_menu_builders_set_labels_shortcuts_destructive_checkmarks_and_guards(
     assert_eq!(
         busy_batch.find(CTX_COPY_OPPOSITE).map(|i| i.title()),
         Some("Copy 3 Items to Opposite Pane")
+    );
+    assert_eq!(
+        busy_batch
+            .find(CTX_COMPRESS)
+            .map(|i| (i.title(), i.is_enabled())),
+        Some(("Compress 3 Items", false))
     );
     assert_eq!(
         busy_batch.find(CTX_TRASH).map(|i| i.title()),
@@ -388,6 +425,8 @@ fn context_menu_builders_set_labels_shortcuts_destructive_checkmarks_and_guards(
     assert!(parent_menu.find(CTX_RENAME).is_none());
     assert!(parent_menu.find(CTX_TRASH).is_none());
     assert!(parent_menu.find(CTX_COPY_OPPOSITE).is_none());
+    assert!(parent_menu.find(CTX_COMPRESS).is_none());
+    assert!(parent_menu.find(CTX_EXTRACT).is_none());
 
     // 3. Pane background menu reflects clipboard count, hidden toggle, sort submenu, and errors.
     let pane_empty = state.build_pane_context_menu(PaneSide::Left, 0);
@@ -1349,7 +1388,7 @@ fn escape_precedence_cancels_active_transfer_after_modals_and_before_preview_and
         },
         control.clone(),
         LiveOpProgress {
-            kind: TransferKind::Copy,
+            kind: OpProgressKind::Copy,
             entry_name: "alpha.txt".to_owned(),
             current_item: 1,
             total_items: 1,
@@ -1405,4 +1444,32 @@ fn escape_precedence_cancels_active_transfer_after_modals_and_before_preview_and
     rt.state.active_op = None;
     send_key(&mut rt, Key::Escape, Mods::default());
     assert!(rt.state.preview.is_none());
+}
+
+#[test]
+fn context_menu_dispatch_runs_compress_and_extract_end_to_end() {
+    let (_root, left, right) = temp_workspace("ctx-archive-dispatch");
+    std::fs::write(left.join("report.txt"), b"quarterly numbers").expect("write report");
+
+    let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+    let report_idx = entry_index(&rt.state.left, "report.txt");
+    rt.state.left.select_index(report_idx);
+
+    rt.update(|s, tx| s.handle_context_menu_action(PaneSide::Left, CTX_COMPRESS, tx));
+    assert!(left.join("report.zip").is_file());
+    assert_eq!(
+        rt.state.left.selected_entry().map(|e| e.name.as_str()),
+        Some("report.zip")
+    );
+
+    rt.update(|s, tx| s.handle_context_menu_action(PaneSide::Left, CTX_EXTRACT, tx));
+    assert!(left.join("report 2.txt").is_file());
+    assert_eq!(
+        std::fs::read(left.join("report 2.txt")).expect("read extracted"),
+        b"quarterly numbers"
+    );
+    assert_eq!(
+        rt.state.left.selected_entry().map(|e| e.name.as_str()),
+        Some("report 2.txt")
+    );
 }

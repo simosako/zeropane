@@ -12,6 +12,7 @@ mod tests;
 pub use classify::classify_path;
 pub use media::{rasterize_pdf_page, synth_pcm_wav_bytes};
 pub use rich::{count_diff_lines, highlight_text_source};
+pub(crate) use zip::inspect_zip_precheck;
 
 use std::fmt::Write as _;
 use std::fs;

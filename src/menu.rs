@@ -58,7 +58,7 @@ pub fn build_native_menu_items_with_quick_access(
     bookmarks: &[PathBuf],
     terminal_app: &TerminalPreference,
 ) -> Vec<MenuItem<AppState>> {
-    let mut items = Vec::with_capacity(19 + quick_access.len() + bookmarks.len() + 1);
+    let mut items = Vec::with_capacity(22 + quick_access.len() + bookmarks.len() + 1);
 
     // Application menu (custom About replacement + on-demand Terminal App selector).
     items.push(MenuItem::about("About zeropane", |_, _| {
@@ -115,6 +115,23 @@ pub fn build_native_menu_items_with_quick_access(
             tx.instant();
         },
     ));
+    items.push(MenuItem::separator().menu("File"));
+    items.push(
+        MenuItem::new("Compress", |state: &mut AppState, tx| {
+            state.trigger_compress_selected(tx);
+            tx.instant();
+        })
+        .id("file-compress")
+        .menu("File"),
+    );
+    items.push(
+        MenuItem::new("Extract", |state: &mut AppState, tx| {
+            state.trigger_extract_selected(tx);
+            tx.instant();
+        })
+        .id("file-extract")
+        .menu("File"),
+    );
 
     // Edit menu (merged cleanly into macOS standard Edit menu).
     items.push(menu_item_with_shortcut(
@@ -385,6 +402,19 @@ mod tests {
             .expect("app-terminal-picker item");
         assert_eq!(app_picker.location(), &MenuLocation::App);
         assert_eq!(app_picker.title(), "Terminal App…");
+
+        for (id, expected_title) in [("file-compress", "Compress"), ("file-extract", "Extract")] {
+            let item = items
+                .iter()
+                .find(|i| i.item_id() == id)
+                .unwrap_or_else(|| panic!("missing menu item {id}"));
+            assert_eq!(item.location(), &MenuLocation::Named("File".to_owned()));
+            assert_eq!(item.title(), expected_title);
+            assert!(
+                item.key_equivalent_shortcut().is_none(),
+                "{id} should not bind a conflicting global shortcut"
+            );
+        }
 
         // Dynamic terminal title updates cleanly when configured to another app.
         let ghostty = TerminalPreference::Known(KnownTerminal::Ghostty);

@@ -61,7 +61,7 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 
 - **Dual-Pane Browsing** — Browse two independent directories side by side and copy or move files directly across panes.
 - **Opposite-Pane Quick Look** — Preview syntax-highlighted source code and plain text (with toggleable line wrapping), scaled images, or file metadata in the opposite pane without losing its directory state.
-- **Native File Operations** — Copy (using APFS Copy-on-Write `clonefile` on the same volume with transparent chunked fallback across volumes or non-APFS filesystems), move, delayed status-bar progress indicator with safe mid-transfer cancellation (`Esc` or `Cancel` button), drag-and-drop (single or multi-selected items in-app and bidirectionally with macOS Finder and other apps using native volume and `⌥`/`⌘`/`⌥⌘` rules with live cursor feedback, keeping screenshots and staged promises Copy-only), inline rename (including APFS case-only renames), create folders, bounded in-memory Undo/Redo (`⌘Z` / `⇧⌘Z`) for recent moves, renames, and empty new folders, resolve destination conflicts inline, use Finder-compatible clipboard copy/paste/move, and delete safely to the macOS Trash.
+- **Native File Operations** — Copy (using APFS Copy-on-Write `clonefile` on the same volume with transparent chunked fallback across volumes or non-APFS filesystems), move, Finder-compatible `.zip` compression and smart extraction via macOS `/usr/bin/ditto` (non-destructive auto-renaming, zero partial output on cancel), delayed status-bar progress indicator with safe mid-operation cancellation (`Esc` or `Cancel` button), drag-and-drop (single or multi-selected items in-app and bidirectionally with macOS Finder and other apps using native volume and `⌥`/`⌘`/`⌥⌘` rules with live cursor feedback, keeping screenshots and staged promises Copy-only), inline rename (including APFS case-only renames), create folders, bounded in-memory Undo/Redo (`⌘Z` / `⇧⌘Z`) for recent moves, renames, and empty new folders, resolve destination conflicts inline, use Finder-compatible clipboard copy/paste/move, and delete safely to the macOS Trash.
 - **Multi-Selection & Context Menus** — Select multiple items per pane for batch operations and use native macOS right-click context menus (including **Open in Terminal** for pane backgrounds and folder rows with a zero-startup-scan `zeropane > Terminal App…` selector supporting macOS Terminal, iTerm2, Ghostty, Warp, WezTerm, kitty, Alacritty, Rio, Hyper, Tabby, or any custom `.app`, **Reveal in Finder** / **Open in Finder** via `⌥⌘R`, and **Copy Path** / **Copy Folder Path** via `⌥⌘C`).
 - **Fast Navigation & Organization** — Navigate with per-pane Back/Forward history, an in-memory quick filter, type-ahead filename jump, Go to Folder path entry, independent per-pane sorting, dotfiles toggle, a Bookmarks & Quick Access popover, and a macOS Dock right-click bookmarks menu that opens folders directly in the left pane.
 - **Live Directory Updates** — Automatically refreshes panes and open Quick Look previews on external file changes via native macOS FSEvents.
@@ -96,7 +96,7 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 | `⌘D` | Toggle bookmark for the active pane's current directory |
 | `⇧⌘H` / `⇧⌘D` / `⇧⌘O` / `⌥⌘L` / `⇧⌘A` | Jump active pane to Home / Desktop / Documents / Downloads / Applications |
 | Dock icon right-click | Open any Quick Access or user-bookmarked folder in the left pane |
-| `Esc` | Cancel an active copy/move transfer, close Quick Look, clear multi-selection or filter, cancel inline input, or dismiss conflict banner |
+| `Esc` | Cancel an active transfer or `.zip` operation, close Quick Look, clear multi-selection or filter, cancel inline input, or dismiss conflict banner |
 
 ### File Operations
 
@@ -109,6 +109,8 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 | Drag out of window | Move, copy, or link (`⌥` Copy, `⌘` Move, `⌥⌘` Alias) single/multi-selected item(s) to macOS Finder, Desktop, or other apps using native Finder volume and modifier rules |
 | Drop from Finder / macOS apps | Move (same volume) or copy (cross-volume / `⌥`; `⌘` forces Move) external files, folders, and `.app` bundles into either pane, a folder row, or `..` with live cursor feedback (screenshots and staged images stay Copy-only) |
 | `⇧⌘N` / `F7` | Create a new folder in the active pane |
+| `File > Compress` / Right-click `Compress` | Compress selected item(s) into a Finder-compatible `.zip` (`<stem>.zip` / `Archive.zip`, auto-renamed on collision, `Esc` cancels) |
+| `File > Extract` / Right-click `Extract` | Extract selected `.zip` archive in the active pane with smart unwrapping and non-destructive auto-renaming (`Esc` cancels) |
 | `⌃⌘T` | Open the active pane's current directory in the configured macOS terminal (`zeropane > Terminal App…` to switch) |
 | `⌥⌘R` | Reveal selected item(s) in macOS Finder (or open the active pane's current directory when no entry is selected) |
 | `F8` / `⌘⌫` | Move selected item(s) to the macOS Trash |

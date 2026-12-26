@@ -19,6 +19,8 @@ pub(super) const CTX_QUICK_LOOK: &str = "quick-look";
 pub(super) const CTX_RENAME: &str = "rename";
 pub(super) const CTX_COPY_OPPOSITE: &str = "copy-opposite";
 pub(super) const CTX_MOVE_OPPOSITE: &str = "move-opposite";
+pub(super) const CTX_COMPRESS: &str = "compress";
+pub(super) const CTX_EXTRACT: &str = "extract";
 pub(super) const CTX_COPY_CLIPBOARD: &str = "copy-clipboard";
 pub(super) const CTX_COPY_PATH: &str = "copy-path";
 pub(super) const CTX_COPY_PANE_PATH: &str = "copy-pane-path";
@@ -172,27 +174,38 @@ impl AppState {
                 None,
             ));
         }
-        menu.item(popup_item(
-            CTX_REVEAL_IN_FINDER,
-            "Reveal in Finder",
-            Some("alt+cmd+r"),
-        ))
-        .separator()
-        .item(popup_item(CTX_RENAME, "Rename", Some("f2")).enabled(can_mutate))
-        .item(
-            popup_item(CTX_COPY_OPPOSITE, "Copy to Opposite Pane", Some("f5")).enabled(can_mutate),
-        )
-        .item(
-            popup_item(CTX_MOVE_OPPOSITE, "Move to Opposite Pane", Some("f6")).enabled(can_mutate),
-        )
-        .item(popup_item(CTX_COPY_CLIPBOARD, "Copy", Some("cmd+c")))
-        .item(popup_item(CTX_COPY_PATH, "Copy Path", Some("alt+cmd+c")))
-        .separator()
-        .item(
-            popup_item(CTX_TRASH, "Move to Trash", Some("cmd+backspace"))
-                .enabled(can_mutate)
-                .destructive(true),
-        )
+        let mut menu = menu
+            .item(popup_item(
+                CTX_REVEAL_IN_FINDER,
+                "Reveal in Finder",
+                Some("alt+cmd+r"),
+            ))
+            .separator()
+            .item(popup_item(CTX_RENAME, "Rename", Some("f2")).enabled(can_mutate))
+            .item(
+                popup_item(CTX_COPY_OPPOSITE, "Copy to Opposite Pane", Some("f5"))
+                    .enabled(can_mutate),
+            )
+            .item(
+                popup_item(CTX_MOVE_OPPOSITE, "Move to Opposite Pane", Some("f6"))
+                    .enabled(can_mutate),
+            );
+        if crate::archive::is_zip_entry(entry) {
+            menu = menu.item(popup_item(CTX_EXTRACT, "Extract", None).enabled(can_mutate));
+        } else {
+            menu = menu.item(
+                popup_item(CTX_COMPRESS, format!("Compress \"{}\"", entry.name), None)
+                    .enabled(can_mutate),
+            );
+        }
+        menu.item(popup_item(CTX_COPY_CLIPBOARD, "Copy", Some("cmd+c")))
+            .item(popup_item(CTX_COPY_PATH, "Copy Path", Some("alt+cmd+c")))
+            .separator()
+            .item(
+                popup_item(CTX_TRASH, "Move to Trash", Some("cmd+backspace"))
+                    .enabled(can_mutate)
+                    .destructive(true),
+            )
     }
 
     /// Builds a native macOS context menu for an active multi-selection of `count` entries.
@@ -221,6 +234,10 @@ impl AppState {
                     Some("f6"),
                 )
                 .enabled(can_mutate),
+            )
+            .item(
+                popup_item(CTX_COMPRESS, format!("Compress {count} Items"), None)
+                    .enabled(can_mutate),
             )
             .item(popup_item(
                 CTX_COPY_CLIPBOARD,
@@ -414,6 +431,12 @@ impl AppState {
             }
             CTX_MOVE_OPPOSITE => {
                 self.trigger_cross_pane_transfer(TransferKind::Move, tx);
+            }
+            CTX_COMPRESS => {
+                self.trigger_compress_selected(tx);
+            }
+            CTX_EXTRACT => {
+                self.trigger_extract_selected(tx);
             }
             CTX_COPY_CLIPBOARD => {
                 self.copy_selected_to_clipboard(tx);

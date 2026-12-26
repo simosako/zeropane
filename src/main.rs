@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod app;
+mod archive;
 mod branding;
 mod finder;
 mod fs;
@@ -32,7 +33,7 @@ use rune_kit_core::diff::{self, DiffMode};
 use crate::app::{
     ActiveDragState, ActiveOp, AppState, BatchProgress, ConflictPrompt, DragSourceItem, DropTarget,
     ExternalDropState, FileDragPayload, HoveredDropTarget, LiveOpProgress, NewFolderMeta,
-    PathJumpMeta, QueuedTransfer, QuickAccessItem, QuickAccessKind, RenameMeta,
+    OpProgressKind, PathJumpMeta, QueuedTransfer, QuickAccessItem, QuickAccessKind, RenameMeta,
 };
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
 use crate::ops::{ConflictInfo, TransferControl, TransferItem, TransferKind};
@@ -996,7 +997,7 @@ fn scene_op_progress(state: &mut AppState) {
         },
         TransferControl::new(),
         LiveOpProgress {
-            kind: TransferKind::Copy,
+            kind: OpProgressKind::Copy,
             entry_name: "archive.iso".to_owned(),
             current_item: 1,
             total_items: 1,

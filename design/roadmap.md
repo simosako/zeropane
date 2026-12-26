@@ -236,16 +236,20 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 - Added cooperative cancellation via `Escape` (below conflict banners and modal popovers) or the status bar `Cancel (Esc)` button, with safe partial-artifact cleanup (including read-only nested directories), source preservation on cross-volume move cancel, staged `.zeropane-stage` overwrite protection, and completed-move undo history retention for cancelled batches.
 - Added a delayed (`200 ms` one-shot wakeup) compact status-bar progress track and `Cancel (Esc)` control with throttled (`100 ms`) worker updates, static indeterminate fallback (zero continuous GPU animation), and a deterministic `op-progress` devtools scene.
 
+### Change 33: `zip-compress-and-extract` *(Completed & Archived)*
+**Goal**: Finder-compatible `.zip` compression and smart extraction in the active pane via macOS `/usr/bin/ditto` with live progress and zero new crate dependencies.
+- Added `src/archive.rs` wrapping `/usr/bin/ditto -V` off the UI thread with Finder-compatible `--sequesterRsrc` preservation, single-file vs directory/bundle `--keepParent` handling, APFS `clonefile(2)`-backed multi-item staging (`Archive.zip`), Archive Utility-style smart unwrapping, non-destructive sibling auto-renaming (` 2.zip` / ` 2`), and fast Central Directory pre-checks for empty and password-protected archives.
+- Streamed real-time byte and file progress from `ditto -V` (using bounded pre-scan totals for Compress and ZIP Central Directory `total_uncompressed` for Extract) into the shared `200 ms` delayed status-bar progress indicator and `Cancel (Esc)` control, killing `ditto` promptly and removing hidden staging trees on cancel.
+- Added `Compress "<name>"`, `Compress N Items`, and `Extract` to row context menus and `File -> Compress` / `File -> Extract` to the native macOS menu bar while preserving native `Enter` / double-click `open_path` behavior.
+
 ---
 
 ## Planned Roadmap (In Priority Order)
 
-1. **`.zip` Compress & Extract via `ditto`**
-   - Add Finder-compatible `.zip` compression and extraction in the active pane off the UI thread via macOS `/usr/bin/ditto`, reusing the shared progress/cancellation model and non-destructive naming.
-2. **Read-Only Virtual `.zip` Browsing & Selective Extraction**
+1. **Read-Only Virtual `.zip` Browsing & Selective Extraction**
    - Allow entering a `.zip` archive in a pane as a read-only virtual folder (Midnight Commander style) to browse subdirectories, Quick Look individual files inside the archive in the opposite pane, and copy selected files or subfolders directly to the opposite pane (`F5` / drag-and-drop) with conflict handling and cancellation.
    - Build on the existing pure-Rust ZIP/ZIP64 Central Directory parser with bounded on-demand single-entry decompression and strict read-only guards for mutating operations.
-3. **On-Demand Directory Size Calculation**
+2. **On-Demand Directory Size Calculation**
    - Add user-triggered, off-UI-thread directory size calculation (zero background polling) with immediate cancellation on directory change, refresh, or FSEvents updates.
-4. **macOS `QLThumbnailGenerator` Integration in Quick Look**
+3. **macOS `QLThumbnailGenerator` Integration in Quick Look**
    - Generate on-demand macOS Quick Look thumbnails for third-party documents and unsupported container formats (e.g., Office, iWork, PSD) while preserving low memory usage and strict FFI isolation.

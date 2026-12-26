@@ -27,7 +27,9 @@ pub use external::FinderLaunchRequest;
 pub use external::TerminalPickerState;
 #[cfg(test)]
 pub use operations::PROGRESS_SHOW_DELAY;
-pub use operations::{ActiveOp, BatchProgress, ConflictPrompt, LiveOpProgress, QueuedTransfer};
+pub use operations::{
+    ActiveOp, BatchProgress, ConflictPrompt, LiveOpProgress, OpProgressKind, QueuedTransfer,
+};
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

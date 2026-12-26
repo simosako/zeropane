@@ -2652,7 +2652,7 @@ fn status_bar_progress_indicator_handles_delay_determinate_indeterminate_cancel_
         },
         control.clone(),
         crate::app::LiveOpProgress {
-            kind: TransferKind::Copy,
+            kind: crate::app::OpProgressKind::Copy,
             entry_name: "archive.iso".to_owned(),
             current_item: 1,
             total_items: 1,
@@ -2750,7 +2750,7 @@ fn status_bar_progress_indicator_handles_delay_determinate_indeterminate_cancel_
         },
         esc_control.clone(),
         crate::app::LiveOpProgress {
-            kind: TransferKind::Move,
+            kind: crate::app::OpProgressKind::Move,
             entry_name: "movie.mov".to_owned(),
             current_item: 1,
             total_items: 1,
@@ -2780,5 +2780,140 @@ fn status_bar_progress_indicator_handles_delay_determinate_indeterminate_cancel_
     assert!(
         !polled_changed,
         "settled window after operation completion must produce zero idle poll redraws"
+    );
+}
+
+#[test]
+fn status_bar_archive_progress_renders_indeterminate_cancels_and_settles_with_zero_idle_redraws() {
+    let mut rt = runtime(sample_state());
+
+    // 1. Multi-item Compress starts hidden before the 200ms reveal delay.
+    let compress_ctrl = crate::ops::TransferControl::new();
+    rt.state.status_notice = Some("Compressing 3 items…".to_owned());
+    rt.state.active_op = Some(crate::app::ActiveOp::for_archive(
+        10,
+        compress_ctrl.clone(),
+        crate::app::LiveOpProgress {
+            kind: crate::app::OpProgressKind::Compress,
+            entry_name: "src".to_owned(),
+            current_item: 1,
+            total_items: 3,
+            bytes_done: 0,
+            bytes_total: None,
+            files_done: 0,
+        },
+        false,
+    ));
+    rt.frame(0.0);
+    assert!(rt.find("op-progress-track").is_none());
+    assert!(rt.find("op-cancel-btn").is_none());
+    assert_eq!(format_status_summary(&rt.state), "Compressing 3 items…");
+
+    // 2. After the 200ms reveal delay, static indeterminate track and Cancel (Esc) render inline.
+    rt.state.active_op.as_mut().expect("active op").started_at = std::time::Instant::now()
+        - crate::app::PROGRESS_SHOW_DELAY
+        - std::time::Duration::from_millis(10);
+    let mut revealed = false;
+    rt.update(|s, tx| {
+        revealed = s.poll(0.0, tx);
+    });
+    assert!(revealed);
+    rt.frame(0.0);
+
+    assert!(rt.find("op-progress-track").is_some());
+    assert!(rt.find("op-cancel-btn").is_some());
+    assert!(rt.find("status-shortcuts").is_none());
+    let fill_rect = rect_of(&rt, "op-progress-fill");
+    assert!((fill_rect[2] - OP_PROGRESS_INDETERMINATE_WIDTH).abs() < 0.5);
+    assert_eq!(format_status_summary(&rt.state), "Compressing 3 items…");
+
+    // Live indeterminate byte/file updates render clearly without changing track width.
+    rt.update(|s, _| {
+        assert!(s.apply_op_progress(
+            10,
+            crate::ops::TransferProgress {
+                bytes_done: 148_000_000,
+                bytes_total: None,
+                files_done: 4_312,
+                current_entry_name: None,
+            },
+        ));
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        format_status_summary(&rt.state),
+        "Compressing 3 items — 148.0 MB (4312 files)"
+    );
+
+    // Live determinate updates scale the fill bar proportionally for Compress.
+    rt.update(|s, _| {
+        assert!(s.apply_op_progress(
+            10,
+            crate::ops::TransferProgress {
+                bytes_done: 150_000_000,
+                bytes_total: Some(300_000_000),
+                files_done: 4_500,
+                current_entry_name: None,
+            },
+        ));
+    });
+    rt.frame(0.0);
+    let det_fill = rect_of(&rt, "op-progress-fill");
+    assert!((det_fill[2] - (OP_PROGRESS_TRACK_WIDTH * 0.5)).abs() < 1.0);
+    assert_eq!(
+        format_status_summary(&rt.state),
+        "Compressing 3 items — 50% (150.0 MB / 300.0 MB)"
+    );
+
+    // Clicking Cancel transitions to Cancelling… and sets TransferControl.
+    rt.click("op-cancel-btn");
+    rt.frame(0.0);
+    assert!(compress_ctrl.is_cancelled());
+    assert_eq!(format_status_summary(&rt.state), "Cancelling…");
+
+    // 3. Visible Extract operation renders determinate progress and cancels via Escape.
+    let extract_ctrl = crate::ops::TransferControl::new();
+    let extract_ctrl_for_op = extract_ctrl.clone();
+    rt.update(|s, _| {
+        s.active_op = Some(crate::app::ActiveOp::for_archive(
+            11,
+            extract_ctrl_for_op,
+            crate::app::LiveOpProgress {
+                kind: crate::app::OpProgressKind::Extract,
+                entry_name: "release.zip".to_owned(),
+                current_item: 1,
+                total_items: 1,
+                bytes_done: 180_000_000,
+                bytes_total: Some(250_000_000),
+                files_done: 120,
+            },
+            true,
+        ));
+    });
+    rt.frame(0.0);
+    let ext_fill = rect_of(&rt, "op-progress-fill");
+    assert!((ext_fill[2] - (OP_PROGRESS_TRACK_WIDTH * 0.72)).abs() < 1.0);
+    assert_eq!(
+        format_status_summary(&rt.state),
+        "Extracting \"release.zip\" — 72% (180.0 MB / 250.0 MB)"
+    );
+    press_key(&mut rt, Key::Escape, Mods::default());
+    assert!(extract_ctrl.is_cancelled());
+    assert_eq!(format_status_summary(&rt.state), "Cancelling…");
+
+    // 4. Settling restores shortcut hints and produces zero idle redraws.
+    rt.update(|s, tx| s.finish_op_outcome(crate::ops::OpOutcome::Cancelled, tx));
+    rt.frame(0.0);
+    assert!(rt.state.active_op.is_none());
+    assert!(rt.find("op-progress-track").is_none());
+    assert!(rt.find("status-shortcuts").is_some());
+
+    let mut polled_changed = true;
+    rt.update(|s, tx| {
+        polled_changed = s.poll(1.0, tx);
+    });
+    assert!(
+        !polled_changed,
+        "settled window after archive cancel must produce zero idle poll redraws"
     );
 }

@@ -65,7 +65,7 @@ pub struct TransferProgress {
 /// Internal transfer failure distinguishing cooperative user cancellation from OS I/O errors
 /// (including `ErrorKind::Interrupted` / `EINTR`).
 #[derive(Debug)]
-enum TransferError {
+pub(crate) enum TransferError {
     Cancelled,
     Io(io::Error),
 }
@@ -327,6 +327,16 @@ pub enum OpOutcome {
     },
     /// New directory was created cleanly at `path`.
     CreatedFolder { path: PathBuf },
+    /// One or more entries were compressed into a `.zip` archive at `output_path`.
+    Archived {
+        output_path: PathBuf,
+        item_count: usize,
+    },
+    /// A `.zip` archive was extracted cleanly to `output_path`.
+    Extracted {
+        output_path: PathBuf,
+        archive_name: String,
+    },
     /// Operation was a safe no-op with a concise user-facing message.
     NoOp(String),
     /// Destination conflict detected (or appeared concurrently before write).
@@ -435,7 +445,7 @@ pub fn unique_sibling_path(dst_dir: &Path, name: &str, is_dir: bool) -> PathBuf 
 
 /// Splits `name` into `(stem, suffix)` preserving file extensions and macOS `.app` suffixes.
 #[must_use]
-fn split_name_for_duplicate(name: &str, is_dir: bool) -> (&str, &str) {
+pub(crate) fn split_name_for_duplicate(name: &str, is_dir: bool) -> (&str, &str) {
     if is_dir {
         if zp_fs::is_app_bundle_name(name) {
             let split_at = name.len() - 4;
@@ -1536,9 +1546,87 @@ where
     Ok(())
 }
 
+/// Copies `src` into a temporary staging destination `dst` using APFS `clonefile(2)` when
+/// available (falling back to chunked copying on non-APFS volumes) while respecting `control`.
+pub(crate) fn copy_entry_for_staging(
+    src: &Path,
+    dst: &Path,
+    control: &TransferControl,
+) -> Result<(), TransferError> {
+    let mut noop_progress = |_progress: &TransferProgress| {};
+    let mut ctx = CopyContext::for_destination(dst, None, control, &mut noop_progress);
+    copy_entry_recursive_with(src, dst, &mut ctx, &mut macos_clone::try_clone_file)
+}
+
+/// Bounded, cancellable byte pre-scan across one or more filesystem entries sharing the
+/// `MAX_PRESCAN_ENTRIES` / `MAX_PRESCAN_DURATION` budget (returns `Ok(None)` when exceeded).
+pub(crate) fn prescan_entries_total_bytes(
+    sources: &[PathBuf],
+    control: &TransferControl,
+) -> Result<Option<u64>, TransferError> {
+    let started = Instant::now();
+    let mut entries_seen = 0usize;
+    let mut total_bytes = 0u64;
+    let mut stack: Vec<PathBuf> = Vec::new();
+
+    for src in sources {
+        if control.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let Ok(meta) = fs::symlink_metadata(src) else {
+            return Ok(None);
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_file() {
+            total_bytes = total_bytes.saturating_add(meta.len());
+        } else if file_type.is_dir() {
+            stack.push(src.clone());
+        }
+    }
+
+    while let Some(dir) = stack.pop() {
+        if control.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            return Ok(None);
+        };
+        for entry_res in read_dir {
+            if control.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            entries_seen += 1;
+            if entries_seen > MAX_PRESCAN_ENTRIES {
+                return Ok(None);
+            }
+            if entries_seen.is_multiple_of(256) && started.elapsed() >= MAX_PRESCAN_DURATION {
+                return Ok(None);
+            }
+            let Ok(entry) = entry_res else {
+                return Ok(None);
+            };
+            let path = entry.path();
+            let Ok(child_meta) = fs::symlink_metadata(&path) else {
+                return Ok(None);
+            };
+            let child_type = child_meta.file_type();
+            if child_type.is_dir() {
+                stack.push(path);
+            } else if child_type.is_file() {
+                total_bytes = total_bytes.saturating_add(child_meta.len());
+            }
+        }
+    }
+
+    Ok(Some(total_bytes))
+}
+
 /// Removes a partial destination artifact created by an aborted transfer, relaxing read-only
 /// directory permissions if needed so nested `0o555` subdirectories never leak on cancel.
-fn remove_partial_entry(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_partial_entry(path: &Path) -> io::Result<()> {
     match remove_entry(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
@@ -1584,7 +1672,7 @@ fn remove_entry(path: &Path) -> io::Result<()> {
     }
 }
 
-fn unique_temp_path(dir: &Path, prefix: &str) -> PathBuf {
+pub(crate) fn unique_temp_path(dir: &Path, prefix: &str) -> PathBuf {
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1605,7 +1693,7 @@ fn entry_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn concise_io_error(err: &io::Error) -> String {
+pub(crate) fn concise_io_error(err: &io::Error) -> String {
     match err.kind() {
         io::ErrorKind::NotFound => "not found".to_owned(),
         io::ErrorKind::PermissionDenied => "permission denied".to_owned(),

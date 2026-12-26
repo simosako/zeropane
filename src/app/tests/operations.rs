@@ -482,7 +482,7 @@ fn batch_conflict_resolution_supports_skip_apply_to_all_cancel_and_same_dir_guar
             },
             TransferControl::new(),
             LiveOpProgress {
-                kind: TransferKind::Copy,
+                kind: OpProgressKind::Copy,
                 entry_name: "a.txt".to_owned(),
                 current_item: 1,
                 total_items: 2,
@@ -1024,7 +1024,7 @@ fn active_op_delayed_reveal_stale_op_id_and_live_progress_updates() {
     let control = TransferControl::new();
     let batch = BatchProgress::single(TransferKind::Copy);
     let live = LiveOpProgress {
-        kind: TransferKind::Copy,
+        kind: OpProgressKind::Copy,
         entry_name: "archive.iso".to_owned(),
         current_item: 1,
         total_items: 1,
@@ -1155,7 +1155,7 @@ fn cancel_active_op_and_cancelled_outcome_discard_remaining_refresh_panes_and_pr
         },
         control.clone(),
         LiveOpProgress {
-            kind: TransferKind::Move,
+            kind: OpProgressKind::Move,
             entry_name: "b.txt".to_owned(),
             current_item: 2,
             total_items: 3,
@@ -1210,7 +1210,7 @@ fn cancel_active_op_and_cancelled_outcome_discard_remaining_refresh_panes_and_pr
         },
         race_control,
         LiveOpProgress {
-            kind: TransferKind::Move,
+            kind: OpProgressKind::Move,
             entry_name: "b.txt".to_owned(),
             current_item: 1,
             total_items: 2,
@@ -1244,5 +1244,192 @@ fn cancel_active_op_and_cancelled_outcome_discard_remaining_refresh_panes_and_pr
     assert_eq!(
         rt.state.status_notice.as_deref(),
         Some("Operation cancelled (1 item moved before cancelling)")
+    );
+}
+
+#[test]
+fn archive_live_progress_and_app_state_compress_extract_flows() {
+    let (_root, left, right) = temp_workspace("app-archive-ops");
+    std::fs::write(left.join("notes.md"), b"hello archive").expect("write notes");
+    std::fs::write(left.join("data.txt"), b"data body").expect("write data");
+    std::fs::create_dir(left.join("folder")).expect("create folder");
+    std::fs::write(left.join("folder/inner.txt"), b"inner").expect("write inner");
+
+    // 1. LiveOpProgress summary & fraction formatting for Compress / Extract.
+    let single_compress = LiveOpProgress {
+        kind: OpProgressKind::Compress,
+        entry_name: "notes.md".to_owned(),
+        current_item: 1,
+        total_items: 1,
+        bytes_done: 0,
+        bytes_total: None,
+        files_done: 0,
+    };
+    assert_eq!(single_compress.fraction(), None);
+    assert_eq!(
+        single_compress.format_summary(),
+        "Compressing \"notes.md\"…"
+    );
+
+    let multi_compress = LiveOpProgress {
+        kind: OpProgressKind::Compress,
+        entry_name: "notes.md".to_owned(),
+        current_item: 1,
+        total_items: 3,
+        bytes_done: 0,
+        bytes_total: None,
+        files_done: 0,
+    };
+    assert_eq!(multi_compress.fraction(), None);
+    assert_eq!(multi_compress.format_summary(), "Compressing 3 items…");
+
+    let extract_live = LiveOpProgress {
+        kind: OpProgressKind::Extract,
+        entry_name: "notes.zip".to_owned(),
+        current_item: 1,
+        total_items: 1,
+        bytes_done: 0,
+        bytes_total: None,
+        files_done: 0,
+    };
+    assert_eq!(extract_live.fraction(), None);
+    assert_eq!(extract_live.format_summary(), "Extracting \"notes.zip\"…");
+
+    // 2. ActiveOp::for_archive delayed reveal & cancellation behavior.
+    let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+    let archive_ctrl = TransferControl::new();
+    rt.state.active_op = Some(ActiveOp::for_archive(
+        42,
+        archive_ctrl.clone(),
+        extract_live,
+        false,
+    ));
+    assert!(!rt.state.poll_op_progress());
+    assert!(
+        rt.state
+            .active_op
+            .as_ref()
+            .is_some_and(|op| !op.shows_progress_bar())
+    );
+    rt.state.active_op.as_mut().expect("active op").started_at =
+        Instant::now() - PROGRESS_SHOW_DELAY - Duration::from_millis(10);
+    assert!(rt.state.poll_op_progress());
+    assert!(
+        rt.state
+            .active_op
+            .as_ref()
+            .is_some_and(ActiveOp::shows_progress_bar)
+    );
+    assert!(rt.state.cancel_active_op());
+    assert!(archive_ctrl.is_cancelled());
+    rt.update(|s, tx| s.finish_op_outcome(OpOutcome::Cancelled, tx));
+    assert!(rt.state.active_op.is_none());
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Operation cancelled")
+    );
+
+    // 3. Parent row refuses Compress and Extract safely.
+    assert!(rt.state.left.select_index(0));
+    assert_eq!(
+        rt.state.left.selected_entry().map(|e| e.kind),
+        Some(EntryKind::Parent)
+    );
+    rt.update(|s, tx| s.trigger_compress_selected(tx));
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Cannot compress parent directory (..)")
+    );
+    rt.update(|s, tx| s.trigger_extract_selected(tx));
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Cannot extract parent directory (..)")
+    );
+
+    // 4. Single-file compress creates notes.zip, selects it, clears redo_stack, leaves undo empty.
+    let notes_idx = rt
+        .state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "notes.md")
+        .expect("notes.md index");
+    rt.state.left.select_index(notes_idx);
+    rt.state.redo_stack.push(UndoEntry::CreateFolder {
+        path: left.join("stale"),
+    });
+    rt.update(|s, tx| s.trigger_compress_selected(tx));
+    assert!(left.join("notes.zip").is_file());
+    assert!(rt.state.redo_stack.is_empty());
+    assert!(rt.state.undo_stack.is_empty());
+    assert_eq!(
+        rt.state.left.selected_entry().map(|e| e.name.as_str()),
+        Some("notes.zip")
+    );
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Compressed \"notes.md\" to \"notes.zip\"")
+    );
+
+    // 5. Extracting notes.zip extracts non-destructively (notes 2.md) and selects output.
+    rt.state.redo_stack.push(UndoEntry::CreateFolder {
+        path: left.join("stale2"),
+    });
+    rt.update(|s, tx| s.trigger_extract_selected(tx));
+    assert!(left.join("notes 2.md").is_file());
+    assert!(rt.state.redo_stack.is_empty());
+    assert!(rt.state.undo_stack.is_empty());
+    assert_eq!(
+        rt.state.left.selected_entry().map(|e| e.name.as_str()),
+        Some("notes 2.md")
+    );
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Extracted \"notes.zip\" to \"notes 2.md\"")
+    );
+
+    // 6. Extracting a non-.zip entry reports concise notice without mutating disk.
+    rt.update(|s, tx| s.trigger_extract_selected(tx));
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("\"notes 2.md\" is not a .zip archive")
+    );
+
+    // 7. Multi-selection compress creates Archive.zip and clears multi-selection.
+    let data_idx = rt
+        .state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "data.txt")
+        .expect("data.txt index");
+    let folder_idx = rt
+        .state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "folder")
+        .expect("folder index");
+    rt.state.left.select_index(folder_idx);
+    rt.state.left.toggle_selection_at(data_idx);
+    assert_eq!(rt.state.left.action_target_count(), 2);
+
+    // Multi-selection refuses Extract with concise notice.
+    rt.update(|s, tx| s.trigger_extract_selected(tx));
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Select a single .zip archive to extract")
+    );
+
+    rt.update(|s, tx| s.trigger_compress_selected(tx));
+    assert!(left.join("Archive.zip").is_file());
+    assert_eq!(rt.state.left.action_target_count(), 1);
+    assert_eq!(
+        rt.state.left.selected_entry().map(|e| e.name.as_str()),
+        Some("Archive.zip")
+    );
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Compressed 2 items to \"Archive.zip\"")
     );
 }

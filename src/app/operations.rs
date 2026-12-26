@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 
 use rune::{ClipboardContent, StandardUndoItem, StandardUndoState, Tx};
 
+use crate::archive;
 use crate::fs::{self, EntryKind};
 use crate::ops::{
     self, ConflictInfo, ConflictResolution, HistoryFailure, HistoryFailureKind, HistoryOutcome,
     MoveRecord, OpOutcome, TransferControl, TransferItem, TransferKind, TransferProgress,
     UndoDirection, UndoEntry,
 };
-use crate::pane::PaneSide;
+use crate::pane::{PaneLoadState, PaneSide};
 
 use super::{
     AppState, MAX_UNDO_HISTORY, path_is_same_or_descendant, rewrite_path_prefix, same_directory,
@@ -106,10 +107,42 @@ impl BatchProgress {
     }
 }
 
-/// Live progress snapshot displayed in the bottom status bar for long-running transfers.
+/// High-level operation verb displayed in the bottom status bar during long-running operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpProgressKind {
+    Copy,
+    Move,
+    Compress,
+    Extract,
+}
+
+impl OpProgressKind {
+    /// Progressive verb for busy status notices (e.g., `"Copying"`, `"Compressing"`).
+    #[must_use]
+    pub const fn progressive(self) -> &'static str {
+        match self {
+            Self::Copy => "Copying",
+            Self::Move => "Moving",
+            Self::Compress => "Compressing",
+            Self::Extract => "Extracting",
+        }
+    }
+}
+
+impl From<TransferKind> for OpProgressKind {
+    fn from(kind: TransferKind) -> Self {
+        match kind {
+            TransferKind::Copy => Self::Copy,
+            TransferKind::Move => Self::Move,
+        }
+    }
+}
+
+/// Live progress snapshot displayed in the bottom status bar for long-running transfers and
+/// archive operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveOpProgress {
-    pub kind: TransferKind,
+    pub kind: OpProgressKind,
     pub entry_name: String,
     pub current_item: usize,
     pub total_items: usize,
@@ -136,7 +169,11 @@ impl LiveOpProgress {
     /// or `None` when total progress is indeterminate.
     #[must_use]
     pub fn fraction(&self) -> Option<f32> {
-        if self.total_items <= 1 {
+        if matches!(
+            self.kind,
+            OpProgressKind::Compress | OpProgressKind::Extract
+        ) || self.total_items <= 1
+        {
             let total = self.bytes_total.filter(|&t| t > 0)?;
             let done = self.bytes_done.min(total);
             #[allow(clippy::cast_possible_truncation)]
@@ -156,19 +193,28 @@ impl LiveOpProgress {
         }
     }
 
-    /// Formats a concise status-bar transfer summary (determinate or indeterminate).
+    /// Formats a concise status-bar summary (determinate or indeterminate).
     #[must_use]
     pub fn format_summary(&self) -> String {
-        let prefix = if self.total_items > 1 {
-            format!(
-                "{} {}/{} \"{}\"",
-                self.kind.progressive(),
-                self.current_item,
-                self.total_items,
-                self.entry_name
-            )
-        } else {
-            format!("{} \"{}\"", self.kind.progressive(), self.entry_name)
+        let prefix = match self.kind {
+            OpProgressKind::Compress if self.total_items > 1 => {
+                format!("Compressing {} items", self.total_items)
+            }
+            OpProgressKind::Compress | OpProgressKind::Extract => {
+                format!("{} \"{}\"", self.kind.progressive(), self.entry_name)
+            }
+            OpProgressKind::Copy | OpProgressKind::Move if self.total_items > 1 => {
+                format!(
+                    "{} {}/{} \"{}\"",
+                    self.kind.progressive(),
+                    self.current_item,
+                    self.total_items,
+                    self.entry_name
+                )
+            }
+            OpProgressKind::Copy | OpProgressKind::Move => {
+                format!("{} \"{}\"", self.kind.progressive(), self.entry_name)
+            }
         };
 
         if let Some(total) = self.bytes_total.filter(|&t| t > 0) {
@@ -244,6 +290,27 @@ impl ActiveOp {
             active_step: Some(active_step),
             control: Some(control),
             started_at,
+            progress_visible,
+            cancelling: false,
+            live_progress: Some(live_progress),
+        }
+    }
+
+    /// Constructs a cancellable archive (`Compress` / `Extract`) `ActiveOp`.
+    #[must_use]
+    pub fn for_archive(
+        op_id: u64,
+        control: TransferControl,
+        live_progress: LiveOpProgress,
+        progress_visible: bool,
+    ) -> Self {
+        Self {
+            op_id,
+            remaining: VecDeque::new(),
+            progress: None,
+            active_step: None,
+            control: Some(control),
+            started_at: Instant::now(),
             progress_visible,
             cancelling: false,
             live_progress: Some(live_progress),
@@ -367,6 +434,186 @@ impl AppState {
             })
             .collect();
         self.start_transfer_queue(queue, Some(self.active), tx);
+    }
+
+    /// Compresses the active pane's selected entry (or all multi-selected entries) into a
+    /// Finder-compatible `.zip` archive in the active pane's current directory off the UI thread.
+    pub fn trigger_compress_selected(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        if !self.ensure_not_busy() {
+            return;
+        }
+        if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
+            self.status_notice = Some("Cannot compress in an unreadable folder".to_owned());
+            return;
+        }
+        let targets = self.active_pane().action_targets();
+        if targets.is_empty() {
+            if self
+                .active_pane()
+                .selected_entry()
+                .is_some_and(|entry| entry.kind == EntryKind::Parent)
+            {
+                self.status_notice = Some("Cannot compress parent directory (..)".to_owned());
+            } else {
+                self.status_notice = Some("No item selected".to_owned());
+            }
+            return;
+        }
+
+        let sources: Vec<PathBuf> = targets.iter().map(|entry| entry.path.clone()).collect();
+        let dst_dir = self.active_pane().cwd.clone();
+        let total_items = sources.len();
+        let entry_name = targets[0].name.clone();
+        let live_progress = LiveOpProgress {
+            kind: OpProgressKind::Compress,
+            entry_name,
+            current_item: 1,
+            total_items,
+            bytes_done: 0,
+            bytes_total: None,
+            files_done: 0,
+        };
+        let notice = live_progress.format_summary();
+        let op_id = self.allocate_op_id();
+        let control = TransferControl::new();
+        let worker_control = control.clone();
+
+        if self.app_handle.is_some() {
+            tx.wake_after(PROGRESS_SHOW_DELAY);
+        }
+
+        self.status_notice = Some(notice);
+        self.active_op = Some(ActiveOp::for_archive(op_id, control, live_progress, false));
+        self.sync_standard_undo_menu();
+
+        let started_at = Instant::now();
+        let Some(handle) = self.app_handle.clone() else {
+            let outcome = archive::compress_entries_with_progress(
+                &sources,
+                &dst_dir,
+                &worker_control,
+                |_| {},
+            );
+            self.finish_op_outcome(outcome, tx);
+            return;
+        };
+
+        let _ = rune::task::spawn("zeropane compress", move || {
+            let mut last_emit: Option<Instant> = None;
+            let outcome = archive::compress_entries_with_progress(
+                &sources,
+                &dst_dir,
+                &worker_control,
+                |snap| {
+                    if worker_control.is_cancelled() {
+                        return;
+                    }
+                    if started_at.elapsed() < PROGRESS_SHOW_DELAY {
+                        return;
+                    }
+                    if last_emit.is_some_and(|prev| prev.elapsed() < PROGRESS_EMIT_INTERVAL) {
+                        return;
+                    }
+                    last_emit = Some(Instant::now());
+                    let cloned = snap.clone();
+                    handle.update_if(move |state, _tx| state.apply_op_progress(op_id, cloned));
+                },
+            );
+            handle.update_if(move |state, tx| {
+                state.finish_op_outcome(outcome, tx);
+                true
+            });
+        });
+    }
+
+    /// Extracts the active pane's single selected `.zip` archive in place off the UI thread.
+    pub fn trigger_extract_selected(&mut self, tx: &mut Tx) {
+        self.clear_type_ahead();
+        if !self.ensure_not_busy() {
+            return;
+        }
+        if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
+            self.status_notice = Some("Cannot extract in an unreadable folder".to_owned());
+            return;
+        }
+        let targets = self.active_pane().action_targets();
+        if targets.is_empty() {
+            if self
+                .active_pane()
+                .selected_entry()
+                .is_some_and(|entry| entry.kind == EntryKind::Parent)
+            {
+                self.status_notice = Some("Cannot extract parent directory (..)".to_owned());
+            } else {
+                self.status_notice = Some("No .zip archive selected".to_owned());
+            }
+            return;
+        }
+        if targets.len() != 1 {
+            self.status_notice = Some("Select a single .zip archive to extract".to_owned());
+            return;
+        }
+
+        let entry = &targets[0];
+        if !archive::is_zip_entry(entry) {
+            self.status_notice = Some(format!("\"{}\" is not a .zip archive", entry.name));
+            return;
+        }
+
+        let archive_path = entry.path.clone();
+        let live_progress = LiveOpProgress {
+            kind: OpProgressKind::Extract,
+            entry_name: entry.name.clone(),
+            current_item: 1,
+            total_items: 1,
+            bytes_done: 0,
+            bytes_total: None,
+            files_done: 0,
+        };
+        let notice = live_progress.format_summary();
+        let op_id = self.allocate_op_id();
+        let control = TransferControl::new();
+        let worker_control = control.clone();
+
+        if self.app_handle.is_some() {
+            tx.wake_after(PROGRESS_SHOW_DELAY);
+        }
+
+        self.status_notice = Some(notice);
+        self.active_op = Some(ActiveOp::for_archive(op_id, control, live_progress, false));
+        self.sync_standard_undo_menu();
+
+        let started_at = Instant::now();
+        let Some(handle) = self.app_handle.clone() else {
+            let outcome =
+                archive::extract_archive_with_progress(&archive_path, &worker_control, |_| {});
+            self.finish_op_outcome(outcome, tx);
+            return;
+        };
+
+        let _ = rune::task::spawn("zeropane extract", move || {
+            let mut last_emit: Option<Instant> = None;
+            let outcome =
+                archive::extract_archive_with_progress(&archive_path, &worker_control, |snap| {
+                    if worker_control.is_cancelled() {
+                        return;
+                    }
+                    if started_at.elapsed() < PROGRESS_SHOW_DELAY {
+                        return;
+                    }
+                    if last_emit.is_some_and(|prev| prev.elapsed() < PROGRESS_EMIT_INTERVAL) {
+                        return;
+                    }
+                    last_emit = Some(Instant::now());
+                    let cloned = snap.clone();
+                    handle.update_if(move |state, _tx| state.apply_op_progress(op_id, cloned));
+                });
+            handle.update_if(move |state, tx| {
+                state.finish_op_outcome(outcome, tx);
+                true
+            });
+        });
     }
 
     /// Immediately moves the active pane's selected entry (or all multi-selected entries) to the
@@ -848,17 +1095,25 @@ impl AppState {
     /// Applies the outcome of a finished background file operation, refreshes affected panes,
     /// and drains any remaining queued transfers.
     pub fn finish_op_outcome(&mut self, outcome: OpOutcome, tx: &mut Tx) {
-        let (remaining, progress, active_step, was_cancelling) = match self.active_op.take() {
-            Some(op) => {
-                let cancelling = op.cancelling
-                    || op
-                        .control
-                        .as_ref()
-                        .is_some_and(TransferControl::is_cancelled);
-                (op.remaining, op.progress, op.active_step, cancelling)
-            }
-            None => (VecDeque::new(), None, None, false),
-        };
+        let (remaining, progress, active_step, was_cancelling, live_entry_name) =
+            match self.active_op.take() {
+                Some(op) => {
+                    let cancelling = op.cancelling
+                        || op
+                            .control
+                            .as_ref()
+                            .is_some_and(TransferControl::is_cancelled);
+                    let entry_name = op.live_progress.map(|live| live.entry_name);
+                    (
+                        op.remaining,
+                        op.progress,
+                        op.active_step,
+                        cancelling,
+                        entry_name,
+                    )
+                }
+                None => (VecDeque::new(), None, None, false, None),
+            };
 
         match outcome {
             OpOutcome::Conflict(info) => {
@@ -976,6 +1231,32 @@ impl AppState {
                 } else {
                     self.status_notice = Some(format!("Created folder \"{folder_name}\""));
                 }
+            }
+            OpOutcome::Archived {
+                output_path,
+                item_count,
+            } => {
+                self.clear_redo_history();
+                self.active_pane_mut().clear_selection();
+                let out_name = path_display_name(&output_path);
+                self.refresh_panes_after_create(&output_path, &out_name, tx);
+                self.status_notice = Some(if item_count > 1 {
+                    format!("Compressed {item_count} items to \"{out_name}\"")
+                } else if let Some(src_name) = live_entry_name {
+                    format!("Compressed \"{src_name}\" to \"{out_name}\"")
+                } else {
+                    format!("Compressed to \"{out_name}\"")
+                });
+            }
+            OpOutcome::Extracted {
+                output_path,
+                archive_name,
+            } => {
+                self.clear_redo_history();
+                let out_name = path_display_name(&output_path);
+                self.refresh_panes_after_create(&output_path, &out_name, tx);
+                self.status_notice =
+                    Some(format!("Extracted \"{archive_name}\" to \"{out_name}\""));
             }
             OpOutcome::NoOp(msg) => {
                 if was_cancelling {
@@ -1133,7 +1414,7 @@ impl AppState {
         let worker_control = control.clone();
         let batch_started_at = progress.started_at;
         let live_progress = LiveOpProgress {
-            kind: step.kind,
+            kind: OpProgressKind::from(step.kind),
             entry_name: name,
             current_item,
             total_items: progress.total,

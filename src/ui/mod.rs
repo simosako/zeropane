@@ -444,7 +444,7 @@ fn op_progress_controls(p: Palette, op: &ActiveOp, live: &LiveOpProgress, hair: 
     let mut cancel_btn = el()
         .key("op-cancel-btn")
         .role("button")
-        .label("Cancel transfer (Escape)")
+        .label("Cancel operation (Escape)")
         .focusable(enabled)
         .h(20.0)
         .px(8.0)
