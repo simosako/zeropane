@@ -9,7 +9,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 ## Core Technical Decisions
 
 - **Target OS**: macOS only (Apple Metal via Rune, native macOS window chrome, LaunchServices / `Tx::open_path`, macOS Trash, native Dock menu, and AppKit drag-and-drop).
-- **Rune Dependency Strategy**: Pin `rune`, `rune-highlights`, and `rune-kit-core` (`markdown`, `syntax`, `mermaid`, `ansi-log`) to an immutable commit revision (`rev`) — currently on the public [`simosako/rune`](https://github.com/simosako/rune) fork (`cf087c85`, branched from `anomalyco/rune@fe9b5cfd`, requiring no `[patch.crates-io]` overrides) carrying three minimal upstream-tracked patches until merged into `anomalyco/rune`: macOS `DropFeedback`/modifier forwarding (`#11989`), `validateMenuItem:` standard Edit Undo/Redo menu validation (`#12117`), and `LayoutStore` slot rehydration after `release_hidden` (`#11902`).
+- **Rune Dependency Strategy**: Pin `rune`, `rune-highlights`, and `rune-kit-core` (`markdown`, `syntax`, `mermaid`, `ansi-log`) to an immutable commit revision (`rev`). Active fork patches, upstream issue links, and the upstream sync/retirement checklist are tracked in [`design/rune-patches.md`](rune-patches.md).
 - **Keyboard Shortcuts**: Follow **macOS standard conventions** — do not hijack system-standard shortcuts such as `⌘M` (Minimize Window), `⌘W` (Close Window), or `⌘Q` (Quit).
   - Active pane switch: `Tab`
   - Opposite-pane Quick Look toggle: `Space` (with `⌥Z` line wrap toggle, `←`/`→` PDF paging & media seek, `⇧Space` media play/pause)
