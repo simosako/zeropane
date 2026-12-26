@@ -248,13 +248,17 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 
 ---
 
-## Completed Changes (Post-v0.4.0)
+## Completed Changes (v0.4.1)
 
-### Change 34: `on-demand-directory-size` *(Completed & Archived — Fixes #3)*
+### Change 34: `on-demand-directory-size` *(v0.4.1 — Completed & Archived — Fixes #3)*
 **Goal**: Safe, zero-polling, on-demand recursive size calculation for directories and `.app` bundles across Quick Look, pane `Size` columns, and the status bar.
 - Added pure-Rust, zero-dependency `src/dir_size.rs` (`#![deny(unsafe_code)]`) with iterative `lstat` traversal, logical (`st_size`) decimal SI totals, dotfiles inclusion, symlink cycle prevention (one-level top-level target resolution), `nlink > 1` hardlink deduplication, same-volume (`st_dev`) boundary protection, unreadable-subdirectory skipping (`~` partial indicator), and single-pass active-pane traversal attributing both total size and all immediate child directory/`.app` subtotals with zero extra passes.
 - Added automatic off-UI-thread recursive size calculation in Quick Look (`Space`) for directories and `.app` bundles (excluding `..`, reusing cached pane sizes when available) that propagates completed sizes back into the active pane's `Size` column and cancels immediately on cursor move or preview close.
 - Added `View -> Calculate Folder Size` (`⌃⌘S`), empty-pane `Calculate Folder Size`, row `Calculate Size`, and multi-selection `Calculate Sizes` context menus, independent per-pane status-bar `Total:` summaries, delayed (`200 ms`) live progress with clickable `Cancel (Esc)`, `None`-last `Size` sorting with in-place auto-re-sorting, and immediate cooperative cancellation/clearing on navigation, refresh (`⌘R`/`⇧⌘R`), FSEvents updates, and window close (`⌘W`).
+
+### Maintenance: Full Codebase Review & Refactoring *(v0.4.1 — Completed)*
+- Hardened core filesystem operations (`src/ops.rs`, `src/macos_clone.rs`, `src/archive.rs`, `src/state_store.rs`, `src/fs.rs`, `src/watcher.rs`): added atomic macOS `renamex_np(RENAME_EXCL)` support for non-overwrite moves/renames and archive staging, hardened rollback cleanup and special-file/FIFO guards, preserved fallback copy mtimes, extracted shared `src/zip_index.rs` for ZIP/ZIP64 Central Directory parsing, and reduced allocations in `src/dir_size.rs` and `src/fs.rs`.
+- Hardened app lifecycle and UI (`src/app/`, `src/ui/`, `src/preview/`, `src/scenes.rs`): tore down preview/media/timers cleanly on `⌘W` standby, guarded menu/drag actions during modals and standby, fixed non-Latin `⌘C`/`⌘V` shortcuts and ZIP64 archive summary overflow, switched `Palette` to `&'static Palette`, extracted devtools scenes into `src/scenes.rs`, and eliminated flaky timing waits and leaked preview threads in the test suite.
 
 ---
 
