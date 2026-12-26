@@ -4,7 +4,7 @@ mod external_and_input;
 mod operations;
 mod preview;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{Key, KeyEvent, Mods};
@@ -13,43 +13,17 @@ use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
 use crate::ops::{ConflictInfo, TransferKind};
 use crate::pane::{PaneLoadState, PaneSide, PaneState};
 use crate::state_store::PersistedState;
-use crate::test_support::TestDir;
+use crate::test_support::TestWorkspace;
+pub(super) use crate::test_support::{real_dir_state, wait_for_image_ready};
 use rune::{App, AppSpec, Env, Runtime, el};
 
 use super::*;
 
-pub(super) fn wait_for_image_ready(image: &rune::Image) {
-    let _ = image.wait();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !image.is_ready() && image.error().is_none() && Instant::now() < deadline {
-        std::thread::yield_now();
-    }
-}
-
-pub(super) fn temp_workspace(tag: &str) -> (TestDir, PathBuf, PathBuf) {
-    let root = TestDir::new(&format!("app-{tag}"));
-    let left = root.join("left");
-    let right = root.join("right");
-    std::fs::create_dir_all(&left).expect("create left dir");
-    std::fs::create_dir_all(&right).expect("create right dir");
-    (root, left, right)
-}
-
-pub(super) fn real_dir_state(left_dir: &Path, right_dir: &Path) -> AppState {
-    let left_listing = fs::read_directory_listing(left_dir, SystemTime::now()).expect("read left");
-    let right_listing =
-        fs::read_directory_listing(right_dir, SystemTime::now()).expect("read right");
-    let left_sel = usize::from(left_listing.entries.len() > 1);
-    let right_sel = usize::from(right_listing.entries.len() > 1);
-    let mut left_pane =
-        PaneState::with_entries(left_dir.to_path_buf(), left_listing.entries, left_sel);
-    left_pane.dev_id = left_listing.dev_id;
-    left_pane.parent_dev_id = left_listing.parent_dev_id;
-    let mut right_pane =
-        PaneState::with_entries(right_dir.to_path_buf(), right_listing.entries, right_sel);
-    right_pane.dev_id = right_listing.dev_id;
-    right_pane.parent_dev_id = right_listing.parent_dev_id;
-    AppState::with_panes(left_pane, right_pane, PaneSide::Left, None)
+pub(super) fn temp_workspace(tag: &str) -> (TestWorkspace, PathBuf, PathBuf) {
+    let ws = TestWorkspace::new(&format!("app-{tag}"));
+    let left = ws.left.clone();
+    let right = ws.right.clone();
+    (ws, left, right)
 }
 
 pub(super) fn entry_index(pane: &PaneState, name: &str) -> usize {
@@ -1649,4 +1623,84 @@ fn standby_close_and_reopen_lifecycle_flushes_state_and_refreshes_panes() {
     rt.update(|s, tx| s.reopen_window(tx));
     assert!(!rt.state.window_closed);
     assert_eq!(rt.state.right.item_count(), 4);
+}
+
+#[test]
+fn window_close_tears_down_preview_and_guards_hidden_menu_actions() {
+    let (_ws, left, right) = temp_workspace("window-close-cleanup");
+    std::fs::write(left.join("hello.txt"), "world\n").expect("write hello");
+    let mut rt = runtime_with_view(real_dir_state(&left, &right));
+
+    // Open Quick Look, bookmarks popover, and inline path jump before closing the window.
+    rt.update(|s, tx| {
+        s.toggle_preview(tx);
+        let _ = s.open_bookmarks_popover(tx);
+    });
+    assert!(rt.state.preview.is_some());
+    assert!(rt.state.bookmarks_popover.is_some());
+
+    rt.state.handle_window_close();
+    assert!(rt.state.window_closed);
+    assert!(rt.state.preview.is_none());
+    assert!(rt.state.bookmarks_popover.is_none());
+    assert!(rt.state.path_jump.is_none());
+    assert!(rt.state.rename.is_none());
+    assert!(rt.state.new_folder.is_none());
+
+    // Menu bar actions must not mutate disk or hidden UI state while window is closed.
+    let show_hidden_before = rt.state.show_hidden;
+    rt.update(|s, tx| {
+        assert!(!s.start_new_folder(tx));
+        assert!(!s.open_quick_filter(tx));
+        assert!(!s.toggle_bookmarks_popover(tx));
+        assert!(!s.toggle_bookmark_active(tx));
+        s.toggle_show_hidden(tx);
+        s.trigger_compress_selected(tx);
+    });
+    assert_eq!(rt.state.show_hidden, show_hidden_before);
+    assert!(rt.state.new_folder.is_none());
+    assert!(rt.state.bookmarks_popover.is_none());
+    assert!(!left.join("hello.zip").exists());
+}
+
+#[test]
+fn terminal_picker_blocks_drag_and_is_dismissed_by_editors_and_conflicts() {
+    let mut rt = runtime_with_view(fixture_state());
+    rt.state.terminal_picker = Some(TerminalPickerState {
+        items: Vec::new(),
+        selected: 0,
+        loading: false,
+        scan_generation: 0,
+    });
+    assert!(
+        !rt.state.can_start_file_drag(),
+        "open terminal picker must block starting in-app or external drags"
+    );
+
+    // Opening inline path jump dismisses terminal picker cleanly.
+    rt.update(|s, tx| s.open_path_jump(tx));
+    assert!(rt.state.terminal_picker.is_none());
+    assert!(rt.state.path_jump.is_some());
+
+    // Incoming conflict also dismisses terminal picker so keyboard focus matches the top UI.
+    rt.state.terminal_picker = Some(TerminalPickerState {
+        items: Vec::new(),
+        selected: 0,
+        loading: false,
+        scan_generation: 0,
+    });
+    rt.update(|s, tx| {
+        s.finish_op_outcome(
+            crate::ops::OpOutcome::Conflict(ConflictInfo {
+                kind: TransferKind::Copy,
+                src: PathBuf::from("/Users/demo/a.txt"),
+                dst_dir: PathBuf::from("/Users/demo/Documents"),
+                target_name: "a.txt".to_owned(),
+                allow_overwrite: true,
+            }),
+            tx,
+        );
+    });
+    assert!(rt.state.terminal_picker.is_none());
+    assert!(rt.state.pending_conflict.is_some());
 }

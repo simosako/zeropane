@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rune::{Key, KeyEvent, Mods, StandardUndoItem, StandardUndoState};
 
@@ -263,12 +263,15 @@ fn trash_shortcuts_ignore_parent_guard_busy_ops_and_refresh_on_completion() {
 
 #[test]
 fn batch_copy_move_trash_and_clipboard_act_on_all_selected_entries() {
-    let (root, left, right) = temp_workspace("batch-ops");
+    let (ws, left, right) = temp_workspace("batch-ops");
+    let root = ws.root();
     std::fs::write(left.join("one.txt"), b"1").expect("write one");
     std::fs::write(left.join("two.txt"), b"22").expect("write two");
     std::fs::write(left.join("three.txt"), b"333").expect("write three");
 
     let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+    let mem = rune::clipboard::memory();
+    rt.use_clipboard(&mem);
     let cmd = Mods {
         cmd: true,
         ..Mods::default()
@@ -299,6 +302,10 @@ fn batch_copy_move_trash_and_clipboard_act_on_all_selected_entries() {
         rt.state.status_notice.as_deref(),
         Some("Copied 2 items to clipboard")
     );
+    assert_eq!(
+        mem.content().map(|c| c.files().to_vec()),
+        Some(vec![left.join("one.txt"), left.join("three.txt")])
+    );
 
     // 3. Move 2 selected files to a fresh right directory via F6.
     let move_dst = root.join("move-dst");
@@ -313,9 +320,11 @@ fn batch_copy_move_trash_and_clipboard_act_on_all_selected_entries() {
     assert_eq!(rt.state.status_notice.as_deref(), Some("Moved 2 items"));
 
     // 4. TrashedBatch outcome clears selection, refreshes once, and reports partial errors.
+    rt.state.active = PaneSide::Right;
+    assert!(rt.state.right.select_all());
+    assert!(rt.state.right.has_multi_selection());
     std::fs::remove_file(move_dst.join("one.txt")).expect("sim trash one");
     std::fs::remove_file(move_dst.join("three.txt")).expect("sim trash three");
-    rt.state.active = PaneSide::Right;
     rt.update(|s, tx| {
         s.finish_op_outcome(
             OpOutcome::TrashedBatch {
@@ -325,6 +334,15 @@ fn batch_copy_move_trash_and_clipboard_act_on_all_selected_entries() {
             tx,
         );
     });
+    assert!(
+        !rt.state.right.has_multi_selection(),
+        "TrashedBatch must clear multi-selection on the originating pane"
+    );
+    assert_eq!(
+        rt.state.right.item_count(),
+        0,
+        "TrashedBatch must refresh the pane listing"
+    );
     assert_eq!(
         rt.state.status_notice.as_deref(),
         Some("Moved 2 items to Trash")
@@ -1045,7 +1063,10 @@ fn active_op_delayed_reveal_stale_op_id_and_live_progress_updates() {
     ));
 
     // Before 200ms delay: poll_op_progress returns false and progress bar stays hidden.
-    assert!(!state.poll_op_progress());
+    let started_at = state.active_op.as_ref().expect("active op").started_at;
+    assert!(
+        !state.poll_op_progress_at(started_at + PROGRESS_SHOW_DELAY - Duration::from_millis(1))
+    );
     assert!(
         state
             .active_op
@@ -1054,21 +1075,20 @@ fn active_op_delayed_reveal_stale_op_id_and_live_progress_updates() {
     );
 
     // Once delay elapses: poll_op_progress reveals once and returns false on repeat polls.
-    state.active_op.as_mut().expect("active op").started_at =
-        Instant::now() - PROGRESS_SHOW_DELAY - Duration::from_millis(10);
-    assert!(state.poll_op_progress());
+    let after_delay = started_at + PROGRESS_SHOW_DELAY + Duration::from_millis(10);
+    assert!(state.poll_op_progress_at(after_delay));
     assert!(
         state
             .active_op
             .as_ref()
             .is_some_and(ActiveOp::shows_progress_bar)
     );
-    assert!(!state.poll_op_progress());
+    assert!(!state.poll_op_progress_at(after_delay));
 
     // Stale op_id updates are ignored with zero redraw.
     assert!(!state.apply_op_progress(
         99,
-        TransferProgress {
+        &TransferProgress {
             bytes_done: 123,
             bytes_total: Some(1_000),
             files_done: 0,
@@ -1079,7 +1099,7 @@ fn active_op_delayed_reveal_stale_op_id_and_live_progress_updates() {
     // Matching op_id updates live progress deterministically.
     assert!(state.apply_op_progress(
         7,
-        TransferProgress {
+        &TransferProgress {
             bytes_done: 912_000_000,
             bytes_total: Some(2_000_000_000),
             files_done: 0,
@@ -1101,7 +1121,7 @@ fn active_op_delayed_reveal_stale_op_id_and_live_progress_updates() {
     assert!(state.cancel_active_op());
     assert!(!state.apply_op_progress(
         7,
-        TransferProgress {
+        &TransferProgress {
             bytes_done: 1_500_000_000,
             bytes_total: Some(2_000_000_000),
             files_done: 0,
@@ -1112,7 +1132,7 @@ fn active_op_delayed_reveal_stale_op_id_and_live_progress_updates() {
 
     // After op settles, stale progress updates return false.
     state.active_op = None;
-    assert!(!state.apply_op_progress(7, TransferProgress::default()));
+    assert!(!state.apply_op_progress(7, &TransferProgress::default()));
 }
 
 #[test]
@@ -1304,16 +1324,21 @@ fn archive_live_progress_and_app_state_compress_extract_flows() {
         extract_live,
         false,
     ));
-    assert!(!rt.state.poll_op_progress());
+    let archive_started = rt.state.active_op.as_ref().expect("active op").started_at;
+    assert!(
+        !rt.state
+            .poll_op_progress_at(archive_started + PROGRESS_SHOW_DELAY - Duration::from_millis(1))
+    );
     assert!(
         rt.state
             .active_op
             .as_ref()
             .is_some_and(|op| !op.shows_progress_bar())
     );
-    rt.state.active_op.as_mut().expect("active op").started_at =
-        Instant::now() - PROGRESS_SHOW_DELAY - Duration::from_millis(10);
-    assert!(rt.state.poll_op_progress());
+    assert!(
+        rt.state
+            .poll_op_progress_at(archive_started + PROGRESS_SHOW_DELAY + Duration::from_millis(10))
+    );
     assert!(
         rt.state
             .active_op

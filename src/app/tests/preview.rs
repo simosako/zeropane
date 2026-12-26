@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use rune::{Key, Mods, PlayerState};
 use rune_highlights::Lang;
@@ -274,29 +274,30 @@ fn markdown_preview_mode_toggle_lazy_source_and_unsafe_link_blocking() {
         panic!("expected Markdown preview content");
     }
     let _ = rt.state.poll_image_readiness();
-    if let Some(PreviewContent::Markdown(md)) = rt.state.preview.as_ref().map(|p| &p.content) {
-        assert_eq!(md.pending_images, 0);
+    match &rt.state.preview.as_ref().expect("preview").content {
+        PreviewContent::Markdown(md) => assert_eq!(md.pending_images, 0),
+        other => panic!("expected Markdown content, got {other:?}"),
     }
     assert!(!rt.state.poll_image_readiness());
 
     // Toggle to Source mode lazily builds syntax-highlighted cache
     let rev_before = rt.state.preview.as_ref().expect("preview").revision;
     rt.update(|s, tx| s.toggle_markdown_view_mode(tx));
-    if let Some(p) = rt.state.preview.as_ref() {
-        assert!(p.revision > rev_before);
-        match &p.content {
-            PreviewContent::Markdown(md) => {
-                assert_eq!(md.mode, MarkdownViewMode::Source);
-                assert!(md.source_cache.is_some());
-            }
-            other => panic!("expected Markdown content, got {other:?}"),
+    let p = rt.state.preview.as_ref().expect("preview after toggle");
+    assert!(p.revision > rev_before);
+    match &p.content {
+        PreviewContent::Markdown(md) => {
+            assert_eq!(md.mode, MarkdownViewMode::Source);
+            assert!(md.source_cache.is_some());
         }
+        other => panic!("expected Markdown content, got {other:?}"),
     }
 
     // Toggle back to Rendered mode
     rt.update(|s, tx| s.toggle_markdown_view_mode(tx));
-    if let Some(PreviewContent::Markdown(md)) = rt.state.preview.as_ref().map(|p| &p.content) {
-        assert_eq!(md.mode, MarkdownViewMode::Rendered);
+    match &rt.state.preview.as_ref().expect("preview").content {
+        PreviewContent::Markdown(md) => assert_eq!(md.mode, MarkdownViewMode::Rendered),
+        other => panic!("expected Markdown content, got {other:?}"),
     }
 
     let mut blocked = true;
@@ -423,9 +424,18 @@ fn pdf_preview_paginates_clamps_discards_stale_and_respects_focus_guards() {
         PreviewContent::Pdf(pdf) if pdf.page_index == 1 && pdf.status == PdfPageStatus::Loading && pdf.image.is_none()
     ));
 
-    // Stale page outcomes (wrong page index or wrong path) are discarded.
-    let stale_index = preview::rasterize_pdf_page(pdf_path.clone(), &doc, 0);
-    let stale_path = preview::rasterize_pdf_page(left.join("other.pdf"), &doc, 1);
+    // Stale page outcomes (wrong page index or wrong path) are discarded without needing
+    // expensive CoreGraphics rasterization.
+    let stale_index = crate::preview::PdfPageOutcome {
+        path: pdf_path.clone(),
+        page_index: 0,
+        result: Err("stale".to_owned()),
+    };
+    let stale_path = crate::preview::PdfPageOutcome {
+        path: left.join("other.pdf"),
+        page_index: 1,
+        result: Err("stale".to_owned()),
+    };
     rt.update(|s, tx| {
         assert!(!s.apply_pdf_page_outcome(stale_index, tx));
         assert!(!s.apply_pdf_page_outcome(stale_path, tx));
@@ -625,10 +635,11 @@ fn media_preview_lifecycle_controls_polling_and_keyboard_guards() {
 
     // Wait for AVFoundation's initial Loading -> Ready transition, absorb that one-time
     // observation, and confirm subsequent paused polls produce zero state changes.
-    let ready_deadline = Instant::now() + Duration::from_secs(2);
-    while matches!(cloned_player.state(), PlayerState::Loading) && Instant::now() < ready_deadline {
-        std::thread::yield_now();
-    }
+    crate::test_support::wait_until(
+        Duration::from_secs(2),
+        "AVFoundation player to leave Loading state",
+        || !matches!(cloned_player.state(), PlayerState::Loading),
+    );
     rt.update(|s, tx| {
         let _ = s.poll(0.0, tx);
         assert!(!s.poll(0.0, tx));

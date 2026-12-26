@@ -4,7 +4,11 @@ use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::app::AppState;
+use crate::fs as zfs;
+use crate::pane::{PaneSide, PaneState};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -102,6 +106,57 @@ impl TestWorkspace {
     pub fn root(&self) -> &Path {
         self.root.path()
     }
+}
+
+impl Deref for TestWorkspace {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        self.root.path()
+    }
+}
+
+/// Polls `pred` with short 2 ms sleeps (avoiding 100% CPU busy-spinning) and panics with `desc`
+/// if `timeout` elapses before `pred` returns `true`.
+pub fn wait_until(timeout: Duration, desc: &str, mut pred: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !pred() {
+        assert!(Instant::now() < deadline, "timed out waiting for {desc}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Waits for an asynchronously decoded `rune::Image` to finish decoding and asserts readiness.
+pub fn wait_for_image_ready(image: &rune::Image) {
+    let _ = image.wait();
+    wait_until(Duration::from_secs(2), "image decode to settle", || {
+        image.is_ready() || image.error().is_some()
+    });
+    assert!(
+        image.is_ready(),
+        "image failed to become ready: {:?}",
+        image.error()
+    );
+}
+
+/// Constructs an `AppState` backed by two real temporary directories with populated `dev_id`s.
+pub fn real_dir_state(left_dir: &Path, right_dir: &Path) -> AppState {
+    let left_listing = zfs::read_directory_listing(left_dir, SystemTime::now()).expect("read left");
+    let right_listing =
+        zfs::read_directory_listing(right_dir, SystemTime::now()).expect("read right");
+    let left_sel = usize::from(left_listing.entries.len() > 1);
+    let right_sel = usize::from(right_listing.entries.len() > 1);
+    let mut left_pane =
+        PaneState::with_entries(left_dir.to_path_buf(), left_listing.entries, left_sel);
+    left_pane.dev_id = left_listing.dev_id;
+    left_pane.parent_dev_id = left_listing.parent_dev_id;
+    left_pane.canonical_cwd = left_listing.canonical_cwd;
+    let mut right_pane =
+        PaneState::with_entries(right_dir.to_path_buf(), right_listing.entries, right_sel);
+    right_pane.dev_id = right_listing.dev_id;
+    right_pane.parent_dev_id = right_listing.parent_dev_id;
+    right_pane.canonical_cwd = right_listing.canonical_cwd;
+    AppState::with_panes(left_pane, right_pane, PaneSide::Left, None)
 }
 
 /// Generates a minimal, valid multi-page PDF document with `page_count` pages for preview tests.

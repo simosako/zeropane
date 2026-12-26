@@ -2674,7 +2674,7 @@ fn status_bar_progress_indicator_handles_delay_determinate_indeterminate_cancel_
     rt.update(|s, _| {
         let changed = s.apply_op_progress(
             1,
-            crate::ops::TransferProgress {
+            &crate::ops::TransferProgress {
                 bytes_done: 900_000_000,
                 bytes_total: Some(2_000_000_000),
                 files_done: 0,
@@ -2707,7 +2707,7 @@ fn status_bar_progress_indicator_handles_delay_determinate_indeterminate_cancel_
     rt.update(|s, _| {
         let changed = s.apply_op_progress(
             1,
-            crate::ops::TransferProgress {
+            &crate::ops::TransferProgress {
                 bytes_done: 128_000_000,
                 bytes_total: None,
                 files_done: 42,
@@ -2832,7 +2832,7 @@ fn status_bar_archive_progress_renders_indeterminate_cancels_and_settles_with_ze
     rt.update(|s, _| {
         assert!(s.apply_op_progress(
             10,
-            crate::ops::TransferProgress {
+            &crate::ops::TransferProgress {
                 bytes_done: 148_000_000,
                 bytes_total: None,
                 files_done: 4_312,
@@ -2850,7 +2850,7 @@ fn status_bar_archive_progress_renders_indeterminate_cancels_and_settles_with_ze
     rt.update(|s, _| {
         assert!(s.apply_op_progress(
             10,
-            crate::ops::TransferProgress {
+            &crate::ops::TransferProgress {
                 bytes_done: 150_000_000,
                 bytes_total: Some(300_000_000),
                 files_done: 4_500,
@@ -3107,4 +3107,18 @@ fn status_bar_and_quick_look_render_dir_size_totals_delayed_cancel_and_metadata_
     });
     rt.frame(0.0);
     assert!(rt.find("quick-look-metadata-size").is_none());
+}
+
+#[test]
+fn format_archive_summary_handles_zip64_u64_max_without_overflow() {
+    let huge = crate::preview::ArchivePreview {
+        entries: Vec::new(),
+        total_entries: 1,
+        total_uncompressed: u64::MAX,
+        total_compressed: 1_024,
+        has_encrypted: false,
+        truncated: false,
+    };
+    let summary = super::preview::format_archive_summary(&huge);
+    assert!(summary.contains("99% saved"), "got: {summary}");
 }
