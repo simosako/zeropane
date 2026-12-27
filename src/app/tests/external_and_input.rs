@@ -1516,10 +1516,7 @@ fn editor_picker_saves_preference_launches_pending_targets_and_handles_choose_ot
     assert!(rt.state.editor_picker.is_some());
     assert_eq!(
         rt.state.standard_undo_state(),
-        rune::StandardUndoState {
-            undo: rune::StandardUndoItem::disabled(),
-            redo: rune::StandardUndoItem::disabled(),
-        },
+        rune::StandardUndoState::disabled(),
         "modal editor picker must disable file Undo/Redo"
     );
 

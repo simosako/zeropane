@@ -487,10 +487,7 @@ impl AppState {
             || self.connect_server.is_some()
             || self.bookmarks_popover.is_some()
         {
-            return StandardUndoState {
-                undo: StandardUndoItem::disabled(),
-                redo: StandardUndoItem::disabled(),
-            };
+            return StandardUndoState::disabled();
         }
 
         let undo = match self.undo_stack.back() {
@@ -506,7 +503,7 @@ impl AppState {
             None => StandardUndoItem::disabled(),
         };
 
-        StandardUndoState { undo, redo }
+        StandardUndoState::new(undo, redo)
     }
 
     /// Synchronizes macOS standard `Edit -> Undo` / `Edit -> Redo` enablement and Finder-style

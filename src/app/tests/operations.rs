@@ -951,50 +951,38 @@ fn standard_undo_state_tracks_history_titles_and_disables_when_empty_busy_or_mod
     // Initially both Undo and Redo are disabled with default titles.
     assert_eq!(
         rt.state.standard_undo_state(),
-        StandardUndoState {
-            undo: StandardUndoItem::disabled(),
-            redo: StandardUndoItem::disabled(),
-        }
+        StandardUndoState::disabled()
     );
 
     // After moving notes.md, Undo shows Finder-style title and Redo stays disabled.
     send_key(&mut rt, Key::Function(6), Mods::default());
     assert_eq!(
         rt.state.standard_undo_state(),
-        StandardUndoState {
-            undo: StandardUndoItem::enabled_with_title("Undo Move \"notes.md\""),
-            redo: StandardUndoItem::disabled(),
-        }
+        StandardUndoState::new(
+            StandardUndoItem::enabled_with_title("Undo Move \"notes.md\""),
+            StandardUndoItem::disabled(),
+        )
     );
 
     // While busy or displaying modals, both Undo and Redo are disabled.
     rt.state.active_op = Some(ActiveOp::single());
     assert_eq!(
         rt.state.standard_undo_state(),
-        StandardUndoState {
-            undo: StandardUndoItem::disabled(),
-            redo: StandardUndoItem::disabled(),
-        }
+        StandardUndoState::disabled()
     );
     rt.state.active_op = None;
 
     rt.state.open_bookmarks_popover_with_items(Vec::new());
     assert_eq!(
         rt.state.standard_undo_state(),
-        StandardUndoState {
-            undo: StandardUndoItem::disabled(),
-            redo: StandardUndoItem::disabled(),
-        }
+        StandardUndoState::disabled()
     );
     rt.state.close_bookmarks_popover();
 
     rt.state.open_terminal_picker_with_items(Vec::new());
     assert_eq!(
         rt.state.standard_undo_state(),
-        StandardUndoState {
-            undo: StandardUndoItem::disabled(),
-            redo: StandardUndoItem::disabled(),
-        }
+        StandardUndoState::disabled()
     );
     rt.state.close_terminal_picker();
 
@@ -1007,10 +995,7 @@ fn standard_undo_state_tracks_history_titles_and_disables_when_empty_busy_or_mod
     }));
     assert_eq!(
         rt.state.standard_undo_state(),
-        StandardUndoState {
-            undo: StandardUndoItem::disabled(),
-            redo: StandardUndoItem::disabled(),
-        }
+        StandardUndoState::disabled()
     );
     rt.state.pending_conflict = None;
 
@@ -1018,20 +1003,20 @@ fn standard_undo_state_tracks_history_titles_and_disables_when_empty_busy_or_mod
     send_key(&mut rt, Key::Command('z'), Mods::CMD);
     assert_eq!(
         rt.state.standard_undo_state(),
-        StandardUndoState {
-            undo: StandardUndoItem::disabled(),
-            redo: StandardUndoItem::enabled_with_title("Redo Move \"notes.md\""),
-        }
+        StandardUndoState::new(
+            StandardUndoItem::disabled(),
+            StandardUndoItem::enabled_with_title("Redo Move \"notes.md\""),
+        )
     );
 
     // After Redo, Undo is enabled again and Redo is disabled.
     send_key(&mut rt, Key::Command('z'), Mods::CMD | Mods::SHIFT);
     assert_eq!(
         rt.state.standard_undo_state(),
-        StandardUndoState {
-            undo: StandardUndoItem::enabled_with_title("Undo Move \"notes.md\""),
-            redo: StandardUndoItem::disabled(),
-        }
+        StandardUndoState::new(
+            StandardUndoItem::enabled_with_title("Undo Move \"notes.md\""),
+            StandardUndoItem::disabled(),
+        )
     );
 }
 

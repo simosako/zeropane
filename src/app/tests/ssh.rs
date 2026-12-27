@@ -944,8 +944,8 @@ fn remote_permanent_delete_banner_requires_d_ignores_return_and_cancels_on_escap
     assert!(vfs.node_exists(&remote_dir.join("alpha.txt")));
     assert!(!rt.state.can_mutate());
     assert_eq!(
-        rt.state.standard_undo_state().undo,
-        rune::StandardUndoItem::disabled()
+        rt.state.standard_undo_state().undo(),
+        &rune::StandardUndoItem::disabled()
     );
 
     // Pressing Return MUST NOT confirm deletion; navigation and popovers are blocked too!

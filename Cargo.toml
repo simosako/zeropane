@@ -16,14 +16,13 @@ categories = ["os::macos-apis", "gui", "filesystem"]
 devtools = ["rune/devtools", "rune/headless"]
 
 [dependencies]
-# Lean macOS-only Rune feature set: omits `retained-paint` (kept off for now; re-test when
-# ready after upstream `#11867` fix `971740b0`), release-unused `devtools`/`headless` tooling,
-# and non-macOS/unused features (`cpu-boot`, `hunspell`, `spellcheck`, `dbus`, `x11`, `web-*`,
-# `windows-*`).
-# Pinned to the public `simosako/rune` fork (`feat/macos-standard-menu-validation`, based on
-# `anomalyco/rune@611e6fb189`) carrying the single remaining macOS patch for `validateMenuItem:`
-# standard Edit Undo/Redo menu validation (`#12117`) until merged upstream.
-rune = { git = "https://github.com/simosako/rune", rev = "0e22b731c6521bc8efac85e64e2c018b32cf021e", default-features = false, features = [
+# Lean macOS-only Rune feature set: enables `retained-paint` + `partial-damage` for low-CPU
+# incremental redraws (upstream fixed the `#11867` virtual-list `PaintKeep` bug in `971740b0`),
+# while omitting release-unused `devtools`/`headless` tooling and non-macOS/unused features
+# (`cpu-boot`, `hunspell`, `spellcheck`, `dbus`, `x11`, `web-*`, `windows-*`).
+# Pinned directly to upstream `anomalyco/rune` `dev` (`46d482a99c`); zero custom fork patches
+# remain after `#12117` landed in PR `#12684` (`5221d96dbb`).
+rune = { git = "https://github.com/anomalyco/rune", rev = "46d482a99c575cacd11a435662526dd2b35d618f", default-features = false, features = [
     "accessibility",
     "aat",
     "animated",
@@ -43,6 +42,7 @@ rune = { git = "https://github.com/simosako/rune", rev = "0e22b731c6521bc8efac85
     "partial-damage",
     "pdf-preview",
     "png",
+    "retained-paint",
     "svg",
     "svg-raster",
     "text-edit",
@@ -51,9 +51,9 @@ rune = { git = "https://github.com/simosako/rune", rev = "0e22b731c6521bc8efac85
     "virtual-list",
     "webp",
 ] }
-rune-deflate = { git = "https://github.com/simosako/rune", rev = "0e22b731c6521bc8efac85e64e2c018b32cf021e" }
-rune-highlights = { git = "https://github.com/simosako/rune", rev = "0e22b731c6521bc8efac85e64e2c018b32cf021e" }
-rune-kit-core = { git = "https://github.com/simosako/rune", rev = "0e22b731c6521bc8efac85e64e2c018b32cf021e", default-features = false, features = ["markdown", "syntax", "mermaid", "ansi-log"] }
+rune-deflate = { git = "https://github.com/anomalyco/rune", rev = "46d482a99c575cacd11a435662526dd2b35d618f" }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "46d482a99c575cacd11a435662526dd2b35d618f" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "46d482a99c575cacd11a435662526dd2b35d618f", default-features = false, features = ["markdown", "syntax", "mermaid", "ansi-log"] }
 trash = "5"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
@@ -73,7 +73,7 @@ objc2-quick-look-thumbnailing = { version = "0.3", default-features = false, fea
 ] }
 
 [dev-dependencies]
-rune = { git = "https://github.com/simosako/rune", rev = "0e22b731c6521bc8efac85e64e2c018b32cf021e", default-features = false, features = ["devtools", "headless"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "46d482a99c575cacd11a435662526dd2b35d618f", default-features = false, features = ["devtools", "headless"] }
 
 [profile.dev]
 debug = "line-tables-only"
