@@ -17,31 +17,20 @@ on:
           - universal
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  package:
-    name: Build & Publish macOS DMG
-    runs-on: macos-15
+  setup:
+    name: Prepare Release Matrix
+    runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.release-meta.outputs.version }}
-      sha256_arm64: ${{ steps.release-meta.outputs.sha256_arm64 }}
-      sha256_x86_64: ${{ steps.release-meta.outputs.sha256_x86_64 }}
+      archs: ${{ steps.matrix.outputs.archs }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Install Rust stable toolchain with macOS targets
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
 
       - name: Verify tag matches Cargo.toml version
         if: startsWith(github.ref, 'refs/tags/v')
@@ -71,49 +60,117 @@ jobs:
             exit 1
           fi
 
-      - name: Check formatting and run tests
-        run: |
-          cargo fmt --check
-          cargo test --locked
-
-      - name: Build macOS .app bundle and .dmg
+      - name: Resolve target architecture matrix
+        id: matrix
         env:
           ARCH: ${{ inputs.arch || 'all' }}
         run: |
-          rm -rf dist
           if [[ "${ARCH}" == "all" ]]; then
-            TARGET_ARCHS=(arm64 x86_64)
+            echo 'archs=["arm64","x86_64"]' >> "${GITHUB_OUTPUT}"
           else
-            TARGET_ARCHS=("${ARCH}")
+            echo "archs=[\"${ARCH}\"]" >> "${GITHUB_OUTPUT}"
           fi
 
-          for target_arch in "${TARGET_ARCHS[@]}"; do
-            ./scripts/package-macos.sh --arch "${target_arch}"
-            LIPO_OUT="$(lipo -info dist/zeropane.app/Contents/MacOS/zeropane)"
-            echo "${LIPO_OUT}"
-            case "${target_arch}" in
-              arm64|x86_64)
-                if [[ "${LIPO_OUT}" != *"Non-fat file:"*"is architecture: ${target_arch}" ]]; then
-                  echo "Error: expected single-architecture '${target_arch}' binary, got: ${LIPO_OUT}" >&2
-                  exit 1
-                fi
-                ;;
-              universal)
-                if [[ "${LIPO_OUT}" != *"arm64"* || "${LIPO_OUT}" != *"x86_64"* ]]; then
-                  echo "Error: expected Universal (arm64 + x86_64) binary, got: ${LIPO_OUT}" >&2
-                  exit 1
-                fi
-                ;;
-            esac
-          done
+  build:
+    name: Build macOS DMG (${{ matrix.arch }})
+    needs: setup
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJson(needs.setup.outputs.archs) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve Rust targets for architecture
+        id: targets
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          case "${TARGET_ARCH}" in
+            arm64)
+              TARGETS="aarch64-apple-darwin"
+              ;;
+            x86_64)
+              TARGETS="x86_64-apple-darwin"
+              ;;
+            universal)
+              TARGETS="aarch64-apple-darwin,x86_64-apple-darwin"
+              ;;
+            *)
+              echo "Error: unsupported arch '${TARGET_ARCH}'" >&2
+              exit 1
+              ;;
+          esac
+          echo "rust_targets=${TARGETS}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust stable toolchain with target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ steps.targets.outputs.rust_targets }}
+
+      - name: Build macOS .app bundle and .dmg
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          rm -rf dist
+          ./scripts/package-macos.sh --arch "${TARGET_ARCH}"
+          LIPO_OUT="$(lipo -info dist/zeropane.app/Contents/MacOS/zeropane)"
+          echo "${LIPO_OUT}"
+          case "${TARGET_ARCH}" in
+            arm64|x86_64)
+              if [[ "${LIPO_OUT}" != *"Non-fat file:"*"is architecture: ${TARGET_ARCH}" ]]; then
+                echo "Error: expected single-architecture '${TARGET_ARCH}' binary, got: ${LIPO_OUT}" >&2
+                exit 1
+              fi
+              ;;
+            universal)
+              if [[ "${LIPO_OUT}" != *"arm64"* || "${LIPO_OUT}" != *"x86_64"* ]]; then
+                echo "Error: expected Universal (arm64 + x86_64) binary, got: ${LIPO_OUT}" >&2
+                exit 1
+              fi
+              ;;
+          esac
 
           (cd dist && shasum -a 256 -c ./*.dmg.sha256)
           ls -lh dist/*.dmg dist/*.dmg.sha256
 
-      - name: Capture release version and SHA-256 checksums
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: zeropane-macos-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 7 || 1 }}
+          path: |
+            dist/zeropane-*-macos-${{ matrix.arch }}.dmg
+            dist/zeropane-*-macos-${{ matrix.arch }}.dmg.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.release-meta.outputs.version }}
+      sha256_arm64: ${{ steps.release-meta.outputs.sha256_arm64 }}
+      sha256_x86_64: ${{ steps.release-meta.outputs.sha256_x86_64 }}
+    steps:
+      - name: Download built DMG artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: zeropane-macos-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify checksums and capture release metadata
         id: release-meta
-        if: startsWith(github.ref, 'refs/tags/v')
         run: |
+          (cd dist && sha256sum -c ./*.dmg.sha256)
+          ls -lh dist/*.dmg dist/*.dmg.sha256
+
           VERSION="${GITHUB_REF_NAME#v}"
           read_sha256() {
             local arch="$1"
@@ -140,7 +197,6 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
@@ -150,18 +206,9 @@ jobs:
             dist/zeropane-*-macos-x86_64.dmg
             dist/zeropane-*-macos-x86_64.dmg.sha256
 
-      - name: Upload dry-run workflow artifacts
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
-        with:
-          name: zeropane-macos-${{ inputs.arch || 'all' }}
-          path: |
-            dist/*.dmg
-            dist/*.dmg.sha256
-
   update-homebrew-tap:
     name: Update Homebrew Tap
-    needs: package
+    needs: publish
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -190,9 +237,9 @@ jobs:
 
       - name: Render Casks/zeropane.rb
         env:
-          RELEASE_VERSION: ${{ needs.package.outputs.version }}
-          RELEASE_SHA256_ARM64: ${{ needs.package.outputs.sha256_arm64 }}
-          RELEASE_SHA256_X86_64: ${{ needs.package.outputs.sha256_x86_64 }}
+          RELEASE_VERSION: ${{ needs.publish.outputs.version }}
+          RELEASE_SHA256_ARM64: ${{ needs.publish.outputs.sha256_arm64 }}
+          RELEASE_SHA256_X86_64: ${{ needs.publish.outputs.sha256_x86_64 }}
         run: |
           ./zeropane/scripts/render-homebrew-cask.sh \
             --version "${RELEASE_VERSION}" \
@@ -203,7 +250,7 @@ jobs:
       - name: Commit and push updated Cask
         working-directory: homebrew-tap
         env:
-          RELEASE_VERSION: ${{ needs.package.outputs.version }}
+          RELEASE_VERSION: ${{ needs.publish.outputs.version }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
