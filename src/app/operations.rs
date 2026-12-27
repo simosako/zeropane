@@ -398,6 +398,7 @@ pub struct ConflictPrompt {
 
 impl ConflictPrompt {
     /// Creates a single-item conflict prompt without batch controls.
+    #[cfg(any(test, feature = "devtools"))]
     #[must_use]
     pub fn single(info: ConflictInfo) -> Self {
         let kind = info.kind;

@@ -17,9 +17,10 @@ mod tests;
 pub use bookmarks::{BookmarksPopoverState, QuickAccessItem, QuickAccessKind};
 pub use dir_size::{ActiveDirSizeJob, ActivePreviewSizeJob};
 pub use drag_drop::{
-    ActiveDragState, DragSourceItem, DropTarget, ExternalDragOutState, ExternalDropState,
-    FileDragPayload, HoveredDropTarget,
+    ActiveDragState, DropTarget, ExternalDragOutState, ExternalDropState, FileDragPayload,
 };
+#[cfg(any(test, feature = "devtools"))]
+pub use drag_drop::{DragSourceItem, HoveredDropTarget};
 #[cfg(test)]
 pub use drag_drop::{
     is_ephemeral_external_drop, is_valid_drop_destination, is_valid_drop_location_destination,
@@ -32,9 +33,10 @@ pub use external::TerminalPickerState;
 #[cfg(test)]
 pub use operations::PROGRESS_SHOW_DELAY;
 pub use operations::{
-    ActiveOp, BatchProgress, ConflictPrompt, InternalClipboard, LiveOpProgress, OpProgressKind,
-    QueuedTransfer, RemoteDeletePrompt,
+    ActiveOp, ConflictPrompt, InternalClipboard, LiveOpProgress, QueuedTransfer, RemoteDeletePrompt,
 };
+#[cfg(any(test, feature = "devtools"))]
+pub use operations::{BatchProgress, OpProgressKind};
 #[cfg(test)]
 pub use preview::ThumbnailOutcome;
 pub use preview::{
@@ -429,6 +431,7 @@ impl AppState {
 
     /// Resets workspace and transient state cleanly before populating a deterministic devtools
     /// demo scene so no preview, popover, drag, job, or preference leaks across scenes.
+    #[cfg(any(test, feature = "devtools"))]
     pub fn reset_for_scene(
         &mut self,
         left: PaneState,

@@ -291,6 +291,7 @@ impl ZipPath {
     /// Joins `child` onto this virtual archive path and normalizes the result.
     ///
     /// A leading `'/'` replaces `inner_path` relative to the archive root.
+    #[cfg(any(test, feature = "devtools"))]
     #[must_use]
     pub fn join(&self, child: &str) -> Self {
         let normalized_child = child.replace('\\', "/");
@@ -434,12 +435,14 @@ pub enum Location {
 
 impl Location {
     /// Wraps a local filesystem path.
+    #[cfg(any(test, feature = "devtools"))]
     #[must_use]
     pub fn local(path: impl Into<PathBuf>) -> Self {
         Self::Local(path.into())
     }
 
     /// Wraps a remote SSH target and POSIX path (normalized automatically).
+    #[cfg(any(test, feature = "devtools"))]
     #[must_use]
     pub fn ssh(target: SshTarget, path: impl AsRef<str>) -> Self {
         Self::Ssh(RemotePath::new(target, path))

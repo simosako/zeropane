@@ -174,6 +174,7 @@ impl PaneState {
     }
 
     /// Creates a pre-populated pane for deterministic scenes and tests.
+    #[cfg(any(test, feature = "devtools"))]
     #[must_use]
     pub fn with_entries(cwd: impl Into<Location>, entries: Vec<DirEntry>, selected: usize) -> Self {
         let clamped = if entries.is_empty() {

@@ -14,6 +14,7 @@ mod ops;
 mod pane;
 mod preview;
 mod remote_ops;
+#[cfg(any(test, feature = "devtools"))]
 mod scenes;
 mod ssh;
 mod state_store;
@@ -36,21 +37,42 @@ use crate::app::AppState;
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1200.0, 760.0);
 const QUIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(feature = "devtools")]
 fn is_headless_cli_run() -> bool {
-    std::env::args().skip(1).any(|arg| {
-        let flag = arg.split_once('=').map_or(arg.as_str(), |(f, _)| f);
-        matches!(
-            flag,
-            "--snap"
-                | "--tree"
-                | "--script"
-                | "--scene"
-                | "--list-scenes"
-                | "--list-keys"
-                | "--help"
-                | "-h"
-        )
-    })
+    if rune::tooling::flags().is_empty() {
+        return false;
+    }
+    has_headless_cli_flag(std::env::args().skip(1))
+}
+
+#[cfg(not(feature = "devtools"))]
+const fn is_headless_cli_run() -> bool {
+    false
+}
+
+#[cfg(any(test, feature = "devtools"))]
+fn has_headless_cli_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .take_while(|arg| arg.as_ref() != "--")
+        .any(|arg| {
+            let arg = arg.as_ref();
+            let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+            matches!(
+                flag,
+                "--snap"
+                    | "--tree"
+                    | "--script"
+                    | "--scene"
+                    | "--list-scenes"
+                    | "--list-keys"
+                    | "--help"
+                    | "-h"
+            )
+        })
 }
 
 fn fallback_state() -> AppState {
@@ -84,6 +106,7 @@ fn main() {
     let spec = AppSpec::<AppState> {
         setup: Some(AppState::setup),
         poll: Some(AppState::poll),
+        #[cfg(feature = "devtools")]
         scenes: scenes::SCENES,
         ..AppSpec::new("zeropane", initial_window_size, fallback_state, ui::view)
     };
@@ -141,4 +164,38 @@ fn main() {
         });
     })
     .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_cli_flags_match_known_devtools_flags() {
+        assert!(has_headless_cli_flag(["--snap", "/tmp/out.png"]));
+        assert!(has_headless_cli_flag(["--snap=/tmp/out.png"]));
+        assert!(has_headless_cli_flag(["--tree", "/tmp/tree.json"]));
+        assert!(has_headless_cli_flag(["--script", "test.rune"]));
+        assert!(has_headless_cli_flag(["--scene", "default"]));
+        assert!(has_headless_cli_flag(["--scene=default"]));
+        assert!(has_headless_cli_flag(["--list-scenes"]));
+        assert!(has_headless_cli_flag(["--list-keys"]));
+        assert!(has_headless_cli_flag(["--help"]));
+        assert!(has_headless_cli_flag(["-h"]));
+    }
+
+    #[test]
+    fn headless_cli_flags_ignore_regular_args_and_post_separator_args() {
+        assert!(!has_headless_cli_flag([] as [&str; 0]));
+        assert!(!has_headless_cli_flag(["/Users/demo/Documents"]));
+        assert!(!has_headless_cli_flag(["--unknown-flag"]));
+        assert!(!has_headless_cli_flag(["--", "--help"]));
+        assert!(!has_headless_cli_flag(["--", "--snap=/tmp/out.png"]));
+    }
+
+    #[cfg(not(feature = "devtools"))]
+    #[test]
+    fn headless_cli_run_is_always_false_without_devtools_feature() {
+        assert!(!is_headless_cli_run());
+    }
 }

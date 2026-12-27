@@ -237,6 +237,7 @@ impl AppState {
     }
 
     /// Opens the Bookmarks popover with explicit deterministic Quick Access entries (for scenes/tests).
+    #[cfg(any(test, feature = "devtools"))]
     pub fn open_bookmarks_popover_with_items(&mut self, quick_access: Vec<QuickAccessItem>) {
         self.bookmarks_popover = Some(BookmarksPopoverState {
             selected: 0,

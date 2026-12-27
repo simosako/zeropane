@@ -1550,3 +1550,43 @@ fn scene_zip_preview(state: &mut AppState) {
         PreviewContent::Text(highlighted),
     ));
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use rune::{App, AppSpec, Env};
+
+    use super::*;
+    use crate::ui;
+
+    #[test]
+    fn all_scenes_have_unique_names_and_render_headlessly() {
+        assert!(!SCENES.is_empty(), "SCENES registry must not be empty");
+
+        let mut seen = HashSet::with_capacity(SCENES.len());
+        let spec = AppSpec::new(
+            "zeropane",
+            (1200.0, 760.0),
+            || {
+                AppState::new(
+                    PathBuf::from("/Users/demo"),
+                    Some(PathBuf::from("/Users/demo")),
+                    None,
+                )
+            },
+            ui::view,
+        );
+        let mut rt = App::new(spec).headless_runtime((1200.0, 760.0), Env::new(true, 1.0));
+
+        for &(name, setup) in SCENES {
+            assert!(!name.is_empty(), "scene name must not be empty");
+            assert!(seen.insert(name), "duplicate scene name: {name}");
+
+            setup(&mut rt.state);
+            rt.frame(0.0);
+        }
+
+        rt.state.handle_window_close();
+    }
+}

@@ -10,8 +10,12 @@ mod zip;
 mod tests;
 
 pub use classify::{classify_path, is_thumbnail_skipped};
-pub use media::{rasterize_pdf_page, synth_pcm_wav_bytes};
-pub use rich::{count_diff_lines, highlight_text_source};
+pub use media::rasterize_pdf_page;
+#[cfg(any(test, feature = "devtools"))]
+pub use media::synth_pcm_wav_bytes;
+#[cfg(any(test, feature = "devtools"))]
+pub use rich::count_diff_lines;
+pub use rich::highlight_text_source;
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -394,6 +398,7 @@ pub struct PdfDocumentPreview {
 
 impl PdfDocumentPreview {
     /// Builds a deterministic ready PDF preview for headless scenes and unit tests.
+    #[cfg(any(test, feature = "devtools"))]
     #[must_use]
     pub fn ready(
         doc: Option<Arc<PdfPreview>>,
@@ -574,6 +579,7 @@ impl MediaPreview {
     }
 
     /// Creates a deterministic paused media preview for headless scenes and UI tests.
+    #[cfg(any(test, feature = "devtools"))]
     #[must_use]
     pub fn ready_scene(
         kind: MediaKind,
@@ -807,6 +813,7 @@ impl PreviewState {
     }
 
     /// Builds a deterministic ready preview state (for headless scenes and tests).
+    #[cfg(any(test, feature = "devtools"))]
     #[must_use]
     pub fn ready(
         target_pane: PaneSide,

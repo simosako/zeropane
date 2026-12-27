@@ -133,6 +133,7 @@ impl AppState {
     }
 
     /// Opens the Connect to Server popover with deterministic hosts and active sessions (for scenes/tests).
+    #[cfg(any(test, feature = "devtools"))]
     pub fn open_connect_server_popover_with_items(
         &mut self,
         hosts: Vec<SshHostEntry>,

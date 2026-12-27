@@ -117,6 +117,7 @@ impl AppState {
     }
 
     /// Opens the Terminal App picker with deterministic items (for headless scenes and tests).
+    #[cfg(any(test, feature = "devtools"))]
     pub fn open_terminal_picker_with_items(&mut self, items: Vec<TerminalOption>) {
         self.terminal_scan_gen = self.terminal_scan_gen.wrapping_add(1);
         let selected = items
