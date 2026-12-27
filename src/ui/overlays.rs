@@ -812,6 +812,7 @@ pub(super) fn conflict_banner(
         crate::location::Location::Ssh(remote) => {
             format!("{} ({})", remote.path, remote.target.display_label())
         }
+        crate::location::Location::Zip(zip) => zip.archive_relative_label(),
     };
     let base_prompt = if info.allow_overwrite {
         format!("\"{}\" already exists in {dst_label}", info.target_name)

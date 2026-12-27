@@ -4,6 +4,7 @@
 //! Apple's native FSEvents backend with zero polling loops, zero idle timers, and strict
 //! immediate-child filtering plus 150 ms burst coalescing.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,15 +23,19 @@ const COALESCE_WINDOW: Duration = Duration::from_millis(150);
 struct WatchedDir {
     raw: PathBuf,
     canonical: Option<PathBuf>,
+    /// Optional direct child filename filter used when watching the parent folder of an open
+    /// virtual `.zip` archive so unrelated sibling file writes are ignored before waking the UI.
+    child_filter: Option<OsString>,
 }
 
 impl WatchedDir {
-    fn new(path: &Path, canonical: Option<&Path>) -> Self {
+    fn new(path: &Path, canonical: Option<&Path>, child_filter: Option<OsString>) -> Self {
         Self {
             raw: path.to_path_buf(),
             canonical: canonical
                 .map(Path::to_path_buf)
                 .or_else(|| fs::canonicalize(path).ok()),
+            child_filter,
         }
     }
 
@@ -59,9 +64,16 @@ impl WatchedDir {
         if self.matches_exact(event_path) {
             return true;
         }
-        event_path
-            .parent()
-            .is_some_and(|parent| self.matches_exact(parent))
+        let Some(parent) = event_path.parent() else {
+            return false;
+        };
+        if !self.matches_exact(parent) {
+            return false;
+        }
+        match self.child_filter.as_deref() {
+            Some(target_name) => event_path.file_name() == Some(target_name),
+            None => true,
+        }
     }
 }
 
@@ -73,8 +85,8 @@ struct WatchedTargets {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WatchSpec {
-    left: Option<(PathBuf, Option<PathBuf>)>,
-    right: Option<(PathBuf, Option<PathBuf>)>,
+    left: Option<(PathBuf, Option<PathBuf>, Option<OsString>)>,
+    right: Option<(PathBuf, Option<PathBuf>, Option<OsString>)>,
 }
 
 enum WatchCommand {
@@ -130,22 +142,18 @@ impl DirWatcher {
         })
     }
 
-    /// Reconciles the watched macOS FSEvents directories to match `left_dir` and `right_dir`,
-    /// reusing precomputed canonical paths when available to avoid redundant `canonicalize` calls.
+    /// Reconciles the watched macOS FSEvents directories to match `left` and `right` panes
+    /// (including optional canonical paths and optional direct-child filename filters for open
+    /// virtual `.zip` archives).
     ///
     /// Returns immediately without blocking the UI thread; the worker thread deduplicates rapid
     /// updates, skips remote/non-local panes (`None`), and ignores unreadable/missing paths.
-    pub fn set_panes_with_canonical(
+    pub fn set_panes_with_targets(
         &mut self,
-        left_dir: Option<&Path>,
-        left_canonical: Option<&Path>,
-        right_dir: Option<&Path>,
-        right_canonical: Option<&Path>,
+        left: Option<(PathBuf, Option<PathBuf>, Option<OsString>)>,
+        right: Option<(PathBuf, Option<PathBuf>, Option<OsString>)>,
     ) {
-        let spec = WatchSpec {
-            left: left_dir.map(|d| (d.to_path_buf(), left_canonical.map(Path::to_path_buf))),
-            right: right_dir.map(|d| (d.to_path_buf(), right_canonical.map(Path::to_path_buf))),
-        };
+        let spec = WatchSpec { left, right };
         if self.last_spec.as_ref() == Some(&spec) {
             return;
         }
@@ -157,7 +165,10 @@ impl DirWatcher {
 
     #[cfg(test)]
     pub fn set_panes(&mut self, left_dir: &Path, right_dir: &Path) {
-        self.set_panes_with_canonical(Some(left_dir), None, Some(right_dir), None);
+        self.set_panes_with_targets(
+            Some((left_dir.to_path_buf(), None, None)),
+            Some((right_dir.to_path_buf(), None, None)),
+        );
     }
 
     #[cfg(test)]
@@ -205,14 +216,12 @@ fn apply_watch_spec(
     targets: &Arc<Mutex<WatchedTargets>>,
     spec: WatchSpec,
 ) {
-    let left_target = spec
-        .left
-        .as_ref()
-        .map(|(dir, canonical)| WatchedDir::new(dir, canonical.as_deref()));
-    let right_target = spec
-        .right
-        .as_ref()
-        .map(|(dir, canonical)| WatchedDir::new(dir, canonical.as_deref()));
+    let left_target = spec.left.as_ref().map(|(dir, canonical, child_filter)| {
+        WatchedDir::new(dir, canonical.as_deref(), child_filter.clone())
+    });
+    let right_target = spec.right.as_ref().map(|(dir, canonical, child_filter)| {
+        WatchedDir::new(dir, canonical.as_deref(), child_filter.clone())
+    });
 
     let mut desired: Vec<PathBuf> = Vec::with_capacity(2);
     let mut left_exists = false;
@@ -436,10 +445,12 @@ mod tests {
             left: Some(WatchedDir {
                 raw: left_raw,
                 canonical: Some(PathBuf::from("/private/tmp/zeropane-left")),
+                child_filter: None,
             }),
             right: Some(WatchedDir {
                 raw: right_raw.clone(),
                 canonical: Some(PathBuf::from("/private/tmp/zeropane-right")),
+                child_filter: None,
             }),
         };
 
@@ -570,5 +581,32 @@ mod tests {
         );
 
         watcher.stop();
+    }
+
+    #[test]
+    fn classify_event_with_zip_child_filter_ignores_unrelated_siblings() {
+        let targets = WatchedTargets {
+            left: Some(WatchedDir {
+                raw: PathBuf::from("/tmp/downloads"),
+                canonical: Some(PathBuf::from("/private/tmp/downloads")),
+                child_filter: Some(OsString::from("release.zip")),
+            }),
+            right: None,
+        };
+
+        // Unrelated sibling write in the archive's parent folder is ignored.
+        let ev_sibling = Event::new(EventKind::Create(CreateKind::File))
+            .add_path(PathBuf::from("/private/tmp/downloads/other.txt"));
+        assert_eq!(classify_event(&ev_sibling, &targets), (false, false));
+
+        // Modification of the watched `.zip` archive itself marks Left dirty.
+        let ev_archive = Event::new(EventKind::Modify(ModifyKind::Any))
+            .add_path(PathBuf::from("/private/tmp/downloads/release.zip"));
+        assert_eq!(classify_event(&ev_archive, &targets), (true, false));
+
+        // Directory-level event on the parent directory conservatively triggers revalidation.
+        let ev_parent = Event::new(EventKind::Modify(ModifyKind::Any))
+            .add_path(PathBuf::from("/private/tmp/downloads"));
+        assert_eq!(classify_event(&ev_parent, &targets), (true, false));
     }
 }

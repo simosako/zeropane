@@ -340,7 +340,7 @@ impl AppState {
         if self.window_closed {
             return false;
         }
-        if self.pane(side).is_remote() {
+        if !self.pane(side).cwd.is_local() {
             self.status_notice =
                 Some("Reveal in Finder is only available for local folders".to_owned());
             return false;
@@ -511,7 +511,10 @@ impl AppState {
         self.clear_type_ahead();
         let cwd = &self.pane(side).cwd;
         let text = cwd.posix_path_string();
-        let short_dir = cwd.header_path_label(self.home_dir.as_deref());
+        let short_dir = match cwd.as_zip() {
+            Some(zip) => zip.archive_relative_label(),
+            None => cwd.header_path_label(self.home_dir.as_deref()),
+        };
         tx.copy(text);
         self.status_notice = Some(format!("Copied path \"{short_dir}\""));
         true

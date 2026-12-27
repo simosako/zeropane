@@ -318,6 +318,9 @@ where
             control,
             &mut on_progress,
         ),
+        (Location::Zip(_), _) | (_, Location::Zip(_)) => {
+            OpOutcome::Error("ZIP archives are read-only".to_owned())
+        }
     }
 }
 

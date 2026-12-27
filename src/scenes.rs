@@ -17,7 +17,7 @@ use crate::app::{
 };
 use crate::dir_size::{DirSizeResult, PaneDirSizeResult};
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
-use crate::location::{Location, RemotePath, SshTarget};
+use crate::location::{Location, RemotePath, SshTarget, ZipPath};
 use crate::ops::{self, ConflictInfo, TransferControl, TransferItem, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{
@@ -69,6 +69,7 @@ pub const SCENES: &[(&str, SceneFn)] = &[
     ("remote-transfer-progress", scene_remote_transfer_progress),
     ("remote-quick-look", scene_remote_quick_look),
     ("bookmarks-remote", scene_bookmarks_remote),
+    ("zip-browsing", scene_zip_browsing),
 ];
 
 fn demo_left_pane() -> PaneState {
@@ -289,6 +290,7 @@ fn demo_file_meta(
     MetadataPreview {
         kind_label: kind_label.to_owned(),
         size_label: size_label.to_owned(),
+        packed_label: None,
         dir_size: crate::preview::DirSizeDisplay::None,
         modified_label: modified_label.to_owned(),
         permissions_label: "rw-r--r-- (0644)".to_owned(),
@@ -736,6 +738,7 @@ fn scene_preview_metadata(state: &mut AppState) {
         let meta = MetadataPreview {
             kind_label: "macOS Disk Image".to_owned(),
             size_label: "4.8 MB (4800000 bytes)".to_owned(),
+            packed_label: None,
             dir_size: crate::preview::DirSizeDisplay::None,
             modified_label: "2026-12-10".to_owned(),
             permissions_label: "rw-r--r-- (0644)".to_owned(),
@@ -1161,6 +1164,7 @@ fn scene_dir_size(state: &mut AppState) {
         let meta = MetadataPreview {
             kind_label: "Folder".to_owned(),
             size_label: "--".to_owned(),
+            packed_label: None,
             dir_size: crate::preview::DirSizeDisplay::Ready(src_size),
             modified_label: "2m ago".to_owned(),
             permissions_label: "rwxr-xr-x (0755)".to_owned(),
@@ -1454,4 +1458,61 @@ fn scene_bookmarks_remote(state: &mut AppState) {
     if let Some(pop) = state.bookmarks_popover.as_mut() {
         pop.selected = 5; // highlight the first remote SSH bookmark
     }
+}
+
+fn scene_zip_browsing(state: &mut AppState) {
+    let archive = PathBuf::from("/Users/demo/Downloads/zeropane-v0.5.zip");
+    let cwd = ZipPath::new(&archive, "src/ui");
+    let entries = vec![
+        DirEntry::parent_row(cwd.parent_location()),
+        DirEntry::from_parts(
+            "components".to_owned(),
+            Location::Zip(cwd.join("components")),
+            EntryKind::Directory,
+            None,
+            "2026-12-20".to_owned(),
+        )
+        .with_mode(Some(0o040_755)),
+        DirEntry::from_parts(
+            "mod.rs".to_owned(),
+            Location::Zip(cwd.join("mod.rs")),
+            EntryKind::File,
+            Some(22_410),
+            "2026-12-26".to_owned(),
+        )
+        .with_mode(Some(0o100_644)),
+        DirEntry::from_parts(
+            "overlays.rs".to_owned(),
+            Location::Zip(cwd.join("overlays.rs")),
+            EntryKind::File,
+            Some(48_920),
+            "2026-12-25".to_owned(),
+        )
+        .with_mode(Some(0o100_644)),
+        DirEntry::from_parts(
+            "pane.rs".to_owned(),
+            Location::Zip(cwd.join("pane.rs")),
+            EntryKind::File,
+            Some(39_180),
+            "2026-12-26".to_owned(),
+        )
+        .with_mode(Some(0o100_644)),
+        DirEntry::from_parts(
+            "preview.rs".to_owned(),
+            Location::Zip(cwd.join("preview.rs")),
+            EntryKind::File,
+            Some(54_320),
+            "2026-12-26".to_owned(),
+        )
+        .with_mode(Some(0o100_644)),
+    ];
+
+    let mut left_zip = PaneState::with_entries(Location::Zip(cwd), entries, 4);
+    left_zip.record_history(&Location::Local(PathBuf::from("/Users/demo/Downloads")));
+    state.reset_for_scene(
+        left_zip,
+        demo_left_pane(),
+        PaneSide::Left,
+        Some(PathBuf::from("/Users/demo")),
+    );
 }

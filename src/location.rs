@@ -1,5 +1,5 @@
-//! Generic pane and entry location abstraction (`Local` and `Ssh`, extensible to future virtual
-//! locations such as `.zip` archives), POSIX path normalization, and `ssh://` URI parsing.
+//! Generic pane and entry location abstraction (`Local`, `Ssh`, and read-only virtual `Zip`
+//! archives), POSIX path normalization, and `ssh://` URI parsing.
 
 use std::path::{Path, PathBuf};
 
@@ -195,11 +195,241 @@ impl RemotePath {
     }
 }
 
-/// Generic pane/entry location supporting both local macOS paths and remote SSH/SFTP paths.
+/// Normalized virtual path inside a local `.zip` archive.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ZipPath {
+    /// Absolute local filesystem path to the enclosing `.zip` file.
+    pub archive: PathBuf,
+    /// Normalized archive-internal POSIX path without leading or trailing `'/'`
+    /// (`""` represents the archive root; `"src/ui"` represents `/src/ui`).
+    pub inner_path: String,
+}
+
+impl ZipPath {
+    /// Constructs a [`ZipPath`] pointing at the root of `archive`.
+    #[must_use]
+    pub fn root(archive: impl Into<PathBuf>) -> Self {
+        Self {
+            archive: archive.into(),
+            inner_path: String::new(),
+        }
+    }
+
+    /// Constructs a normalized [`ZipPath`] inside `archive`.
+    #[must_use]
+    pub fn new(archive: impl Into<PathBuf>, inner_path: impl AsRef<str>) -> Self {
+        Self {
+            archive: archive.into(),
+            inner_path: normalize_zip_inner_path(inner_path.as_ref()),
+        }
+    }
+
+    /// Returns `true` when pointing at the archive root (`""`).
+    #[must_use]
+    pub fn is_root(&self) -> bool {
+        self.inner_path.is_empty()
+    }
+
+    /// Returns the display filename of the enclosing `.zip` archive.
+    #[must_use]
+    pub fn archive_name(&self) -> String {
+        fs::entry_display_name(&self.archive)
+    }
+
+    /// Returns the enclosing local directory containing the `.zip` archive file.
+    #[must_use]
+    pub fn archive_parent_dir(&self) -> PathBuf {
+        self.archive
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/"))
+            .to_path_buf()
+    }
+
+    /// Returns the parent [`Location`]:
+    /// - At archive root (`""`): returns `Location::Local` of the enclosing local directory.
+    /// - In a nested subdirectory (`"src/ui"`): returns `Location::Zip` for `"src"`.
+    /// - In a top-level subdirectory (`"src"`): returns `Location::Zip` at archive root (`""`).
+    #[must_use]
+    pub fn parent_location(&self) -> Location {
+        if self.inner_path.is_empty() {
+            return Location::Local(self.archive_parent_dir());
+        }
+        match self.inner_path.rfind('/') {
+            Some(idx) => Location::Zip(Self {
+                archive: self.archive.clone(),
+                inner_path: self.inner_path[..idx].to_owned(),
+            }),
+            None => Location::Zip(Self::root(self.archive.clone())),
+        }
+    }
+
+    /// Returns the final segment of `inner_path`, or `None` at archive root.
+    #[must_use]
+    pub fn inner_file_name(&self) -> Option<&str> {
+        if self.inner_path.is_empty() {
+            return None;
+        }
+        match self.inner_path.rfind('/') {
+            Some(idx) => Some(&self.inner_path[idx + 1..]),
+            None => Some(self.inner_path.as_str()),
+        }
+    }
+
+    /// Returns the entry name that should be re-selected in the parent directory when ascending
+    /// out of `self` (the archive filename at archive root, or the subdirectory name otherwise).
+    #[must_use]
+    pub fn exit_selection_name(&self) -> Option<String> {
+        if let Some(name) = self.inner_file_name() {
+            return Some(name.to_owned());
+        }
+        self.archive
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    /// Joins `child` onto this virtual archive path and normalizes the result.
+    ///
+    /// A leading `'/'` replaces `inner_path` relative to the archive root.
+    #[must_use]
+    pub fn join(&self, child: &str) -> Self {
+        let normalized_child = child.replace('\\', "/");
+        if normalized_child.starts_with('/') {
+            return Self::new(self.archive.clone(), normalized_child);
+        }
+        if self.inner_path.is_empty() {
+            Self::new(self.archive.clone(), normalized_child)
+        } else {
+            Self::new(
+                self.archive.clone(),
+                format!("{}/{normalized_child}", self.inner_path),
+            )
+        }
+    }
+
+    /// Resolves a relative path against `self`, returning `Location::Local` when `..` ascends
+    /// past the archive root into the enclosing local filesystem.
+    #[must_use]
+    pub fn resolve_relative(&self, rel: &str) -> Location {
+        let normalized = rel.replace('\\', "/");
+        if normalized.starts_with('/') {
+            return Location::Zip(Self::new(self.archive.clone(), normalized));
+        }
+
+        let mut parts: Vec<&str> = if self.inner_path.is_empty() {
+            Vec::new()
+        } else {
+            self.inner_path.split('/').collect()
+        };
+        let mut escaped_to_local: Option<PathBuf> = None;
+
+        for segment in normalized.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if let Some(local) = escaped_to_local.as_mut() {
+                        if let Some(parent) = local.parent() {
+                            *local = parent.to_path_buf();
+                        }
+                    } else if parts.pop().is_none() {
+                        escaped_to_local = Some(self.archive_parent_dir());
+                    }
+                }
+                other => {
+                    if let Some(local) = escaped_to_local.as_mut() {
+                        local.push(other);
+                    } else {
+                        parts.push(other);
+                    }
+                }
+            }
+        }
+
+        if let Some(local) = escaped_to_local {
+            Location::Local(local)
+        } else {
+            Location::Zip(Self {
+                archive: self.archive.clone(),
+                inner_path: parts.join("/"),
+            })
+        }
+    }
+
+    /// Formats the plain-text POSIX path string (`<archive>` at root, `<archive>/<inner_path>`
+    /// inside subdirectories) used by `Copy Path` and inline path jump prefill.
+    #[must_use]
+    pub fn posix_path_string(&self) -> String {
+        if self.inner_path.is_empty() {
+            self.archive.display().to_string()
+        } else {
+            format!("{}/{}", self.archive.display(), self.inner_path)
+        }
+    }
+
+    /// Formats the archive-internal path shown next to the `[ZIP]` pane header badge (`/` or
+    /// `/<inner_path>`).
+    #[must_use]
+    pub fn header_path_label(&self) -> String {
+        if self.inner_path.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", self.inner_path)
+        }
+    }
+
+    /// Formats the archive-relative display location (`<archive.zip>` or `<archive.zip>/<inner>`).
+    #[must_use]
+    pub fn archive_relative_label(&self) -> String {
+        let name = self.archive_name();
+        if self.inner_path.is_empty() {
+            name
+        } else {
+            format!("{name}/{}", self.inner_path)
+        }
+    }
+
+    /// Returns `true` when `self` equals `ancestor` or is a descendant of `ancestor` within the
+    /// exact same `.zip` archive (respecting `/` segment boundaries).
+    #[must_use]
+    pub fn is_same_or_descendant_of(&self, ancestor: &Self) -> bool {
+        if self.archive != ancestor.archive {
+            return false;
+        }
+        if self.inner_path == ancestor.inner_path {
+            return true;
+        }
+        if ancestor.inner_path.is_empty() {
+            return true;
+        }
+        self.inner_path
+            .strip_prefix(&ancestor.inner_path)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+/// Normalizes an archive-internal path without leading or trailing `'/'` (`""` for archive root).
+#[must_use]
+pub fn normalize_zip_inner_path(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in raw.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Generic pane/entry location supporting local macOS paths, remote SSH/SFTP paths, and
+/// read-only virtual `.zip` archive paths.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Location {
     Local(PathBuf),
     Ssh(RemotePath),
+    Zip(ZipPath),
 }
 
 impl Location {
@@ -215,6 +445,19 @@ impl Location {
         Self::Ssh(RemotePath::new(target, path))
     }
 
+    /// Wraps the root directory of a local `.zip` archive.
+    #[must_use]
+    pub fn zip_root(archive: impl Into<PathBuf>) -> Self {
+        Self::Zip(ZipPath::root(archive))
+    }
+
+    /// Wraps a normalized virtual path inside a local `.zip` archive.
+    #[cfg(test)]
+    #[must_use]
+    pub fn zip(archive: impl Into<PathBuf>, inner_path: impl AsRef<str>) -> Self {
+        Self::Zip(ZipPath::new(archive, inner_path))
+    }
+
     /// Returns `true` when this location points to the local macOS filesystem.
     #[must_use]
     pub const fn is_local(&self) -> bool {
@@ -227,12 +470,18 @@ impl Location {
         matches!(self, Self::Ssh(_))
     }
 
+    /// Returns `true` when this location points inside a virtual `.zip` archive.
+    #[must_use]
+    pub const fn is_zip(&self) -> bool {
+        matches!(self, Self::Zip(_))
+    }
+
     /// Borrows the underlying local [`Path`] when `self` is [`Location::Local`].
     #[must_use]
     pub fn as_local_path(&self) -> Option<&Path> {
         match self {
             Self::Local(path) => Some(path.as_path()),
-            Self::Ssh(_) => None,
+            Self::Ssh(_) | Self::Zip(_) => None,
         }
     }
 
@@ -240,8 +489,26 @@ impl Location {
     #[must_use]
     pub const fn as_ssh(&self) -> Option<&RemotePath> {
         match self {
-            Self::Local(_) => None,
             Self::Ssh(remote) => Some(remote),
+            Self::Local(_) | Self::Zip(_) => None,
+        }
+    }
+
+    /// Borrows the underlying [`ZipPath`] when `self` is [`Location::Zip`].
+    #[must_use]
+    pub const fn as_zip(&self) -> Option<&ZipPath> {
+        match self {
+            Self::Zip(zip) => Some(zip),
+            Self::Local(_) | Self::Ssh(_) => None,
+        }
+    }
+
+    /// Borrows the enclosing local `.zip` archive path when `self` is [`Location::Zip`].
+    #[must_use]
+    pub fn zip_archive_path(&self) -> Option<&Path> {
+        match self {
+            Self::Zip(zip) => Some(zip.archive.as_path()),
+            Self::Local(_) | Self::Ssh(_) => None,
         }
     }
 
@@ -249,8 +516,8 @@ impl Location {
     #[must_use]
     pub const fn ssh_target(&self) -> Option<&SshTarget> {
         match self {
-            Self::Local(_) => None,
             Self::Ssh(remote) => Some(&remote.target),
+            Self::Local(_) | Self::Zip(_) => None,
         }
     }
 
@@ -262,6 +529,7 @@ impl Location {
                 .parent()
                 .map(|parent| Self::Local(parent.to_path_buf())),
             Self::Ssh(remote) => remote.parent().map(Self::Ssh),
+            Self::Zip(zip) => Some(zip.parent_location()),
         }
     }
 
@@ -272,6 +540,7 @@ impl Location {
         match self {
             Self::Local(path) => Self::Local(path.join(child)),
             Self::Ssh(remote) => Self::Ssh(remote.join(child)),
+            Self::Zip(zip) => Self::Zip(zip.join(child)),
         }
     }
 
@@ -283,6 +552,7 @@ impl Location {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned()),
             Self::Ssh(remote) => remote.file_name().map(str::to_owned),
+            Self::Zip(zip) => zip.exit_selection_name(),
         }
     }
 
@@ -299,6 +569,10 @@ impl Location {
         match (self, ancestor) {
             (Self::Local(path), Self::Local(anc)) => path == anc || path.starts_with(anc),
             (Self::Ssh(remote), Self::Ssh(anc)) => remote.is_same_or_descendant_of(anc),
+            (Self::Zip(zip), Self::Zip(anc)) => zip.is_same_or_descendant_of(anc),
+            (Self::Zip(zip), Self::Local(anc)) => {
+                zip.archive == *anc || zip.archive.starts_with(anc)
+            }
             _ => false,
         }
     }
@@ -319,6 +593,18 @@ impl Location {
             (Self::Ssh(remote), Self::Ssh(old), Self::Ssh(new)) => {
                 remote.rewrite_prefix(old, new).map(Self::Ssh)
             }
+            (Self::Zip(zip), Self::Local(old), Self::Local(new)) => {
+                let rel = zip.archive.strip_prefix(old).ok()?;
+                let archive = if rel.as_os_str().is_empty() {
+                    new.clone()
+                } else {
+                    new.join(rel)
+                };
+                Some(Self::Zip(ZipPath {
+                    archive,
+                    inner_path: zip.inner_path.clone(),
+                }))
+            }
             _ => None,
         }
     }
@@ -329,6 +615,7 @@ impl Location {
         match self {
             Self::Local(path) => path.display().to_string(),
             Self::Ssh(remote) => remote.path.clone(),
+            Self::Zip(zip) => zip.posix_path_string(),
         }
     }
 
@@ -338,15 +625,18 @@ impl Location {
         match self {
             Self::Local(path) => path.display().to_string(),
             Self::Ssh(remote) => remote.to_uri(),
+            Self::Zip(zip) => zip.posix_path_string(),
         }
     }
 
-    /// Returns the pane header path text (`~`-abbreviated for local, POSIX path for remote).
+    /// Returns the pane header path text (`~`-abbreviated for local, POSIX path for remote,
+    /// `/` or `/<inner_path>` for virtual `.zip` archives).
     #[must_use]
     pub fn header_path_label(&self, home_dir: Option<&Path>) -> String {
         match self {
             Self::Local(path) => fs::abbreviate_home(path, home_dir),
             Self::Ssh(remote) => remote.path.clone(),
+            Self::Zip(zip) => zip.header_path_label(),
         }
     }
 
@@ -356,6 +646,9 @@ impl Location {
         match self {
             Self::Local(path) => fs::dir_title(path),
             Self::Ssh(remote) => remote.bookmark_title(),
+            Self::Zip(zip) => zip
+                .inner_file_name()
+                .map_or_else(|| zip.archive_name(), str::to_owned),
         }
     }
 
@@ -365,6 +658,7 @@ impl Location {
         match self {
             Self::Local(path) => fs::abbreviate_home(path, home_dir),
             Self::Ssh(remote) => remote.bookmark_subtitle(),
+            Self::Zip(zip) => zip.archive_relative_label(),
         }
     }
 
@@ -374,6 +668,7 @@ impl Location {
         match self {
             Self::Local(path) => fs::dir_title(path),
             Self::Ssh(remote) => remote.dock_bookmark_label(),
+            Self::Zip(zip) => zip.archive_relative_label(),
         }
     }
 
@@ -383,6 +678,7 @@ impl Location {
         match self {
             Self::Local(path) => fs::abbreviate_home(path, home_dir),
             Self::Ssh(remote) => remote.dock_bookmark_disambiguated_label(),
+            Self::Zip(zip) => zip.posix_path_string(),
         }
     }
 }
@@ -396,6 +692,12 @@ impl From<PathBuf> for Location {
 impl From<RemotePath> for Location {
     fn from(remote: RemotePath) -> Self {
         Self::Ssh(remote)
+    }
+}
+
+impl From<ZipPath> for Location {
+    fn from(zip: ZipPath) -> Self {
+        Self::Zip(zip)
     }
 }
 
@@ -980,5 +1282,116 @@ mod tests {
             remote_root.dock_bookmark_disambiguated_label(Some(home)),
             "SSH: gc-ts:/"
         );
+    }
+
+    #[test]
+    fn zip_path_handles_root_nested_subdirs_parent_ascent_and_formatting() {
+        let archive = PathBuf::from("/Users/demo/Downloads/release.zip");
+        let root = ZipPath::root(&archive);
+        assert!(root.is_root());
+        assert_eq!(root.inner_path, "");
+        assert_eq!(root.archive_name(), "release.zip");
+        assert_eq!(root.inner_file_name(), None);
+        assert_eq!(root.exit_selection_name().as_deref(), Some("release.zip"));
+        assert_eq!(
+            root.parent_location(),
+            Location::local("/Users/demo/Downloads")
+        );
+        assert_eq!(
+            root.posix_path_string(),
+            "/Users/demo/Downloads/release.zip"
+        );
+        assert_eq!(root.header_path_label(), "/");
+        assert_eq!(root.archive_relative_label(), "release.zip");
+
+        // Normalization of leading/trailing slashes, backslashes, and `.` / `..`.
+        let sub = ZipPath::new(&archive, "/src\\ui/./components/../");
+        assert!(!sub.is_root());
+        assert_eq!(sub.inner_path, "src/ui");
+        assert_eq!(sub.inner_file_name(), Some("ui"));
+        assert_eq!(sub.exit_selection_name().as_deref(), Some("ui"));
+        assert_eq!(sub.parent_location(), Location::zip(&archive, "src"));
+        assert_eq!(
+            ZipPath::new(&archive, "src").parent_location(),
+            Location::zip_root(&archive)
+        );
+        assert_eq!(
+            sub.posix_path_string(),
+            "/Users/demo/Downloads/release.zip/src/ui"
+        );
+        assert_eq!(sub.header_path_label(), "/src/ui");
+        assert_eq!(sub.archive_relative_label(), "release.zip/src/ui");
+
+        // Relative resolution inside archive and escaping past root to enclosing local directory.
+        assert_eq!(
+            sub.resolve_relative("icons"),
+            Location::zip(&archive, "src/ui/icons")
+        );
+        assert_eq!(
+            sub.resolve_relative("../app"),
+            Location::zip(&archive, "src/app")
+        );
+        assert_eq!(sub.resolve_relative("../.."), Location::zip_root(&archive));
+        assert_eq!(
+            sub.resolve_relative("../../.."),
+            Location::local("/Users/demo/Downloads")
+        );
+        assert_eq!(
+            root.resolve_relative(".."),
+            Location::local("/Users/demo/Downloads")
+        );
+        assert_eq!(
+            root.resolve_relative("../other"),
+            Location::local("/Users/demo/Downloads/other")
+        );
+        assert_eq!(
+            root.resolve_relative("../../Documents"),
+            Location::local("/Users/demo/Documents")
+        );
+        assert_eq!(
+            sub.resolve_relative("/docs"),
+            Location::zip(&archive, "docs")
+        );
+
+        // Location::Zip helpers and ancestor/descendant boundary checks.
+        let loc_root = Location::zip_root(&archive);
+        let loc_sub = Location::zip(&archive, "src/ui");
+        let loc_child = loc_sub.join("pane.rs");
+        let loc_sibling = Location::zip(&archive, "src/ui2");
+        let other_archive = Location::zip("/Users/demo/Downloads/other.zip", "src/ui");
+
+        assert!(loc_sub.is_zip());
+        assert!(!loc_sub.is_local());
+        assert!(!loc_sub.is_remote());
+        assert_eq!(loc_sub.as_local_path(), None);
+        assert_eq!(loc_sub.as_ssh(), None);
+        assert_eq!(loc_sub.as_zip(), Some(&sub));
+        assert_eq!(loc_sub.zip_archive_path(), Some(archive.as_path()));
+        assert_eq!(
+            loc_root.parent(),
+            Some(Location::local("/Users/demo/Downloads"))
+        );
+        assert_eq!(loc_root.file_name().as_deref(), Some("release.zip"));
+        assert_eq!(loc_sub.file_name().as_deref(), Some("ui"));
+        assert_eq!(
+            loc_sub.to_editor_string(),
+            "/Users/demo/Downloads/release.zip/src/ui"
+        );
+        assert_eq!(
+            loc_sub.header_path_label(Some(Path::new("/Users/demo"))),
+            "/src/ui"
+        );
+        assert_eq!(
+            loc_root.header_path_label(Some(Path::new("/Users/demo"))),
+            "/"
+        );
+
+        assert!(loc_child.is_same_or_descendant_of(&loc_sub));
+        assert!(loc_sub.is_same_or_descendant_of(&loc_root));
+        assert!(!loc_sibling.is_same_or_descendant_of(&loc_sub));
+        assert!(!other_archive.is_same_or_descendant_of(&loc_sub));
+        assert!(loc_sub.is_same_or_descendant_of(&Location::local(&archive)));
+        assert!(loc_sub.is_same_or_descendant_of(&Location::local("/Users/demo/Downloads")));
+        assert!(!loc_sub.is_same_or_descendant_of(&Location::local("/Users/demo/Documents")));
     }
 }

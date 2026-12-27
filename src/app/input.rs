@@ -14,7 +14,9 @@ use super::{
 };
 
 pub(super) const CTX_OPEN: &str = "open";
+pub(super) const CTX_OPEN_DEFAULT_APP: &str = "open-default-app";
 pub(super) const CTX_OPEN_PARENT: &str = "open-parent";
+pub(super) const CTX_EXIT_ARCHIVE: &str = "exit-archive";
 pub(super) const CTX_QUICK_LOOK: &str = "quick-look";
 pub(super) const CTX_RENAME: &str = "rename";
 pub(super) const CTX_COPY_OPPOSITE: &str = "copy-opposite";
@@ -68,9 +70,17 @@ impl AppState {
                     self.open_preview_for_active(tx);
                     return true;
                 }
+                if entry.is_zip() {
+                    self.set_active_pane(side);
+                    self.open_preview_for_active(tx);
+                    return true;
+                }
                 let Some(local_path) = entry.as_local_path() else {
                     return false;
                 };
+                if crate::archive::is_zip_entry(&entry) {
+                    return self.enter_zip_archive(side, local_path.to_path_buf(), tx);
+                }
                 match tx.open_path(local_path) {
                     Ok(()) => {
                         self.status_notice = Some(format!("Opened {}", entry.name));
@@ -182,10 +192,25 @@ impl AppState {
         };
 
         let can_transfer_opposite = can_mutate
+            && !self.pane(self.active.opposite()).is_zip()
             && !matches!(
                 self.pane(self.active.opposite()).load_state,
                 PaneLoadState::Error(_)
             );
+
+        if entry.is_zip() {
+            let mut menu = PopupMenu::new();
+            if entry.kind == EntryKind::Directory {
+                menu = menu.item(popup_item(CTX_OPEN, "Open", Some("enter")));
+            }
+            return menu
+                .item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")))
+                .separator()
+                .item(popup_item(CTX_COPY_PATH, "Copy Path", Some("alt+cmd+c")))
+                .separator()
+                .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
+                .item(popup_item(CTX_EXIT_ARCHIVE, "Exit Archive", None));
+        }
 
         if entry.is_remote() {
             let mut menu = PopupMenu::new();
@@ -217,9 +242,16 @@ impl AppState {
                 .item(popup_item(CTX_DISCONNECT_SSH, "Disconnect", None));
         }
 
-        let mut menu = PopupMenu::new()
-            .item(popup_item(CTX_OPEN, "Open", Some("enter")))
-            .item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")));
+        let is_local_zip = crate::archive::is_zip_entry(entry);
+        let mut menu = PopupMenu::new().item(popup_item(CTX_OPEN, "Open", Some("enter")));
+        if is_local_zip {
+            menu = menu.item(popup_item(
+                CTX_OPEN_DEFAULT_APP,
+                "Open with Default App",
+                None,
+            ));
+        }
+        menu = menu.item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")));
         if entry.kind == EntryKind::Directory {
             menu = menu.item(popup_item(
                 CTX_OPEN_TERMINAL_ENTRY,
@@ -269,10 +301,29 @@ impl AppState {
     pub fn build_batch_context_menu(&self, count: usize) -> PopupMenu {
         let can_mutate = self.can_mutate();
         let can_transfer_opposite = can_mutate
+            && !self.pane(self.active.opposite()).is_zip()
             && !matches!(
                 self.pane(self.active.opposite()).load_state,
                 PaneLoadState::Error(_)
             );
+
+        if self.active_pane().is_zip() {
+            return PopupMenu::new()
+                .item(popup_item(
+                    CTX_COPY_PATH,
+                    format!("Copy {count} Paths"),
+                    Some("alt+cmd+c"),
+                ))
+                .separator()
+                .item(popup_item(
+                    CTX_CLEAR_SELECTION,
+                    "Clear Selection",
+                    Some("escape"),
+                ))
+                .separator()
+                .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
+                .item(popup_item(CTX_EXIT_ARCHIVE, "Exit Archive", None));
+        }
 
         if self.active_pane().is_remote() {
             return PopupMenu::new()
@@ -388,6 +439,23 @@ impl AppState {
     pub fn build_parent_context_menu(&self, side: PaneSide) -> PopupMenu {
         let can_create =
             self.can_mutate() && !matches!(self.pane(side).load_state, PaneLoadState::Error(_));
+        if let Some(zip_cwd) = self.pane(side).cwd.as_zip() {
+            let mut menu = PopupMenu::new();
+            if zip_cwd.is_root() {
+                menu = menu.item(popup_item(CTX_EXIT_ARCHIVE, "Exit Archive", Some("enter")));
+            } else {
+                menu = menu
+                    .item(popup_item(
+                        CTX_OPEN_PARENT,
+                        "Open Parent Folder",
+                        Some("enter"),
+                    ))
+                    .item(popup_item(CTX_EXIT_ARCHIVE, "Exit Archive", None));
+            }
+            return menu
+                .separator()
+                .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")));
+        }
         if self.pane(side).is_remote() {
             return PopupMenu::new()
                 .item(popup_item(
@@ -450,6 +518,20 @@ impl AppState {
             1 => ("Paste Item".to_owned(), "Move Item Here".to_owned()),
             n => (format!("Paste {n} Items"), format!("Move {n} Items Here")),
         };
+
+        if self.pane(side).is_zip() {
+            return PopupMenu::new()
+                .item(popup_item(CTX_COPY_PANE_PATH, "Copy Folder Path", None))
+                .separator()
+                .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
+                .item(
+                    popup_item(CTX_TOGGLE_HIDDEN, "Show Hidden Files", Some("cmd+shift+."))
+                        .checked(self.show_hidden),
+                )
+                .submenu("Sort By", sort_submenu)
+                .separator()
+                .item(popup_item(CTX_EXIT_ARCHIVE, "Exit Archive", None));
+        }
 
         if self.pane(side).is_remote() {
             return PopupMenu::new()
@@ -587,8 +669,37 @@ impl AppState {
             CTX_OPEN => {
                 let _ = self.activate_selected(side, tx);
             }
+            CTX_OPEN_DEFAULT_APP => {
+                if let Some(entry) = self.pane(side).selected_entry().cloned()
+                    && let Some(local_path) = entry.as_local_path()
+                {
+                    match tx.open_path(local_path) {
+                        Ok(()) => {
+                            self.status_notice = Some(format!("Opened {}", entry.name));
+                        }
+                        Err(err) => {
+                            self.status_notice =
+                                Some(format!("Could not open {}: {err}", entry.name));
+                        }
+                    }
+                }
+            }
             CTX_OPEN_PARENT => {
                 let _ = self.navigate_parent(side);
+            }
+            CTX_EXIT_ARCHIVE => {
+                if let Some(zip_cwd) = self.pane(side).cwd.as_zip().cloned() {
+                    let parent_dir = zip_cwd.archive_parent_dir();
+                    let archive_name = zip_cwd
+                        .archive
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned());
+                    self.navigate_pane(
+                        side,
+                        crate::location::Location::Local(parent_dir),
+                        archive_name,
+                    );
+                }
             }
             CTX_QUICK_LOOK => {
                 self.toggle_preview(tx);

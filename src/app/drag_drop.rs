@@ -216,6 +216,7 @@ pub fn is_valid_external_drop_location(
     match dst_dir {
         Location::Local(local) => is_valid_external_drop_destination(paths, local, kind),
         Location::Ssh(_) => !paths.is_empty(),
+        Location::Zip(_) => false,
     }
 }
 
@@ -329,6 +330,9 @@ pub fn is_valid_drop_location_destination(sources: &[Location], dst_dir: &Locati
 }
 
 fn is_valid_drop_source_location(src: &Location, dst_dir: &Location) -> bool {
+    if src.is_zip() || dst_dir.is_zip() {
+        return false;
+    }
     if src.parent().as_ref() == Some(dst_dir) {
         return false;
     }
@@ -425,7 +429,7 @@ impl AppState {
             return None;
         }
         let pane = self.pane(side);
-        if pane.load_state != PaneLoadState::Ready {
+        if pane.load_state != PaneLoadState::Ready || pane.is_zip() {
             return None;
         }
         let entry = pane.entries.get(index)?;
@@ -512,7 +516,7 @@ impl AppState {
             return false;
         }
         let pane = self.pane(target_side);
-        if pane.load_state != PaneLoadState::Ready {
+        if pane.load_state != PaneLoadState::Ready || pane.is_zip() {
             return false;
         }
         match target {
@@ -850,7 +854,7 @@ impl AppState {
             return false;
         }
         let pane = self.pane(target_side);
-        if pane.load_state != PaneLoadState::Ready {
+        if pane.load_state != PaneLoadState::Ready || pane.is_zip() {
             return false;
         }
         let dst_dir = match target {

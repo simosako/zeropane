@@ -768,6 +768,7 @@ fn ql_thumbnail_progressive_upgrade_stale_discard_and_none_retention() {
         payload: PreviewPayload::Metadata(MetadataPreview {
             kind_label: "Word document".to_owned(),
             size_label: "24.0 KB (24000 bytes)".to_owned(),
+            packed_label: None,
             dir_size: DirSizeDisplay::None,
             modified_label: "1m ago".to_owned(),
             permissions_label: "rw-r--r-- (0644)".to_owned(),
@@ -893,6 +894,7 @@ fn ql_thumbnail_progressive_upgrade_stale_discard_and_none_retention() {
         payload: PreviewPayload::Metadata(MetadataPreview {
             kind_label: "macOS Disk Image".to_owned(),
             size_label: "4.8 MB (4800000 bytes)".to_owned(),
+            packed_label: None,
             dir_size: DirSizeDisplay::None,
             modified_label: "2d ago".to_owned(),
             permissions_label: "rw-r--r-- (0644)".to_owned(),
@@ -968,6 +970,7 @@ fn ql_thumbnail_cancellation_across_cursor_pane_nav_refresh_close_and_standby() 
             payload: PreviewPayload::Metadata(MetadataPreview {
                 kind_label: "Word document".to_owned(),
                 size_label: "12.0 KB (12000 bytes)".to_owned(),
+                packed_label: None,
                 dir_size: DirSizeDisplay::None,
                 modified_label: "1m ago".to_owned(),
                 permissions_label: "rw-r--r-- (0644)".to_owned(),

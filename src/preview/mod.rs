@@ -246,6 +246,8 @@ pub struct ThumbnailPreview {
 pub struct MetadataPreview {
     pub kind_label: String,
     pub size_label: String,
+    /// Optional archive packed size + compression method/encryption summary (for virtual `.zip` entries).
+    pub packed_label: Option<String>,
     pub dir_size: DirSizeDisplay,
     pub modified_label: String,
     pub permissions_label: String,
@@ -763,6 +765,31 @@ impl PreviewState {
         }
     }
 
+    /// Builds an immediate zero-decompression metadata Quick Look state for an entry inside a
+    /// virtual `.zip` pane.
+    #[must_use]
+    pub fn zip_metadata(
+        target_pane: PaneSide,
+        entry: &DirEntry,
+        node: Option<&crate::zip_fs::ZipVirtualNode>,
+        child_count: Option<usize>,
+        home_dir: Option<&Path>,
+        revision: u64,
+    ) -> Self {
+        let meta = build_zip_metadata(entry, node, child_count, home_dir);
+        let kind_label = meta.kind_label.clone();
+        Self {
+            target_pane,
+            source_path: entry.path.clone(),
+            entry_name: entry.name.clone(),
+            entry_kind: entry.kind,
+            file_size: entry.size_bytes,
+            kind_label,
+            content: PreviewContent::Metadata(meta),
+            revision,
+        }
+    }
+
     /// Creates an empty-selection Quick Look placeholder when the active directory has no entries.
     #[must_use]
     pub fn empty(target_pane: PaneSide, revision: u64) -> Self {
@@ -1015,11 +1042,113 @@ pub fn build_remote_metadata(
     MetadataPreview {
         kind_label,
         size_label,
+        packed_label: None,
         dir_size: DirSizeDisplay::None,
         modified_label,
         permissions_label,
         item_count_label: None,
         display_path: entry.path.to_editor_string(),
+        note,
+        thumbnail_eligible: false,
+        thumbnail: None,
+    }
+}
+
+/// Human-readable kind label for an entry inside a read-only virtual `.zip` pane.
+#[must_use]
+pub fn zip_entry_kind_label(entry: &DirEntry, encrypted: bool) -> String {
+    if entry.kind == EntryKind::Parent {
+        if entry.path.is_local() {
+            "Enclosing Folder".to_owned()
+        } else {
+            "Parent Folder (ZIP)".to_owned()
+        }
+    } else if entry.is_symlink {
+        "Archived Symbolic Link".to_owned()
+    } else if entry.kind == EntryKind::Directory {
+        "Archived Folder".to_owned()
+    } else {
+        let base = classify_path(Path::new(&entry.name), EntryKind::File).label();
+        if encrypted {
+            format!("Encrypted {base} (ZIP)")
+        } else {
+            format!("{base} (ZIP)")
+        }
+    }
+}
+
+/// Builds a structured zero-decompression [`MetadataPreview`] for an entry inside a virtual `.zip`
+/// pane using only Central Directory metadata (never decompressing payloads, scanning directories,
+/// or invoking macOS `QLThumbnailGenerator`).
+#[must_use]
+pub fn build_zip_metadata(
+    entry: &DirEntry,
+    node: Option<&crate::zip_fs::ZipVirtualNode>,
+    child_count: Option<usize>,
+    home_dir: Option<&Path>,
+) -> MetadataPreview {
+    let encrypted = node.is_some_and(|n| n.encrypted);
+    let kind_label = zip_entry_kind_label(entry, encrypted);
+    let uncompressed_size = node
+        .filter(|n| !n.is_dir)
+        .map(|n| n.uncompressed_size)
+        .or(entry.size_bytes);
+    let size_label = match uncompressed_size {
+        Some(bytes) => format!(
+            "{} ({} bytes)",
+            zfs::format_bytes(bytes),
+            format_thousands(bytes)
+        ),
+        None => "--".to_owned(),
+    };
+    let packed_label = node.filter(|n| !n.is_dir).map(|n| {
+        let method = crate::zip_fs::compression_method_label(n.compression_method);
+        let packed = zfs::format_bytes(n.compressed_size);
+        if n.encrypted {
+            format!("{packed} ({method} • Encrypted)")
+        } else {
+            format!("{packed} ({method})")
+        }
+    });
+    let item_count_label = (entry.kind == EntryKind::Directory)
+        .then_some(child_count)
+        .flatten()
+        .map(|count| {
+            if count == 1 {
+                "1 item".to_owned()
+            } else {
+                format!("{} items", format_thousands(count as u64))
+            }
+        });
+    let permissions_label = node
+        .and_then(|n| n.unix_mode)
+        .or(entry.mode)
+        .map(zfs::format_posix_permissions)
+        .unwrap_or_else(|| "--".to_owned());
+    let modified_label = if entry.modified_label.is_empty() {
+        "--".to_owned()
+    } else {
+        entry.modified_label.clone()
+    };
+    let display_path = match &entry.path {
+        Location::Zip(zip) => zip.archive_relative_label(),
+        Location::Local(path) => zfs::abbreviate_home(path, home_dir),
+        Location::Ssh(remote) => remote.to_uri(),
+    };
+    let note = Some(if encrypted {
+        "Encrypted ZIP entry (metadata only; no archive payload decompressed).".to_owned()
+    } else {
+        "Read-only ZIP entry preview (metadata only; no archive payload decompressed).".to_owned()
+    });
+    MetadataPreview {
+        kind_label,
+        size_label,
+        packed_label,
+        dir_size: DirSizeDisplay::None,
+        modified_label,
+        permissions_label,
+        item_count_label,
+        display_path,
         note,
         thumbnail_eligible: false,
         thumbnail: None,
@@ -1401,6 +1530,7 @@ fn load_file_metadata(
         MetadataPreview {
             kind_label: kind_label.to_owned(),
             size_label,
+            packed_label: None,
             dir_size: DirSizeDisplay::None,
             modified_label,
             permissions_label,

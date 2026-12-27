@@ -1,6 +1,6 @@
 //! Pane focus switching, directory navigation, history, sorting, refresh, and inline editors.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
@@ -10,10 +10,11 @@ use rune::{Key, KeyEvent, TextEdit, Tx};
 #[cfg(test)]
 use crate::fs::DirEntry;
 use crate::fs::{self, EntryKind, JumpTarget, SortColumn, SortDirection, SortSpec};
-use crate::location::{self, Location};
+use crate::location::{self, Location, ZipPath};
 use crate::ops;
 use crate::pane::{PaneLoadState, PaneSide};
 use crate::preview::PreviewContent;
+use crate::zip_fs;
 
 use super::input::{is_char_key, is_letter_key};
 use super::{
@@ -134,6 +135,93 @@ impl AppState {
         self.deferred_watch_refresh[pane_side_index(side)] = false;
         self.sync_directory_watcher();
         self.reconcile_ssh_sessions();
+        self.reconcile_zip_caches();
+    }
+
+    /// Validates and opens a local `.zip` archive as a read-only virtual directory off the UI
+    /// thread without leaving the current local directory if the archive is corrupt or unreadable.
+    pub fn enter_zip_archive(
+        &mut self,
+        side: PaneSide,
+        archive_path: PathBuf,
+        tx: &mut Tx,
+    ) -> bool {
+        let expected_gen = self.pane(side).load_gen;
+        let expected_cwd = self.pane(side).cwd.clone();
+        let cache = Arc::clone(&self.zip_cache);
+
+        if let Some(handle) = self.app_handle.clone() {
+            let task_name = match side {
+                PaneSide::Left => "zeropane open left zip",
+                PaneSide::Right => "zeropane open right zip",
+            };
+            let _ = rune::task::spawn(task_name, move || {
+                let outcome = zip_fs::read_zip_directory_listing(
+                    &cache,
+                    &ZipPath::root(&archive_path),
+                    SystemTime::now(),
+                );
+                handle.update_if(move |state, tx| {
+                    state.finish_enter_zip_archive(
+                        side,
+                        expected_gen,
+                        &expected_cwd,
+                        archive_path,
+                        outcome,
+                        tx,
+                    )
+                });
+            });
+            return true;
+        }
+
+        let outcome = zip_fs::read_zip_directory_listing(
+            &cache,
+            &ZipPath::root(&archive_path),
+            SystemTime::now(),
+        );
+        self.finish_enter_zip_archive(side, expected_gen, &expected_cwd, archive_path, outcome, tx)
+    }
+
+    fn finish_enter_zip_archive(
+        &mut self,
+        side: PaneSide,
+        expected_gen: u64,
+        expected_cwd: &Location,
+        archive_path: PathBuf,
+        outcome: Result<fs::DirListing, String>,
+        tx: &mut Tx,
+    ) -> bool {
+        if self.pane(side).load_gen != expected_gen || self.pane(side).cwd != *expected_cwd {
+            self.reconcile_zip_caches();
+            return false;
+        }
+
+        match outcome {
+            Ok(listing) => {
+                let target = Location::zip_root(archive_path);
+                self.prepare_pane_navigation(side, target, None, true);
+                let generation = self.pane(side).load_gen;
+                let changed = self.apply_listing_result(side, generation, Ok(listing));
+                if changed {
+                    self.reconcile_zip_caches();
+                    tx.scroll_to_instant(side.scroll_key(), 0.0, 0.0);
+                    if let Some(target_y) = self.pane(side).target_scroll_for_selection() {
+                        self.pane(side).set_scroll_y(target_y);
+                        tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
+                    }
+                    if side == self.active && self.preview.is_some() {
+                        self.refresh_preview_for_active(tx);
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                self.status_notice = Some(err);
+                self.reconcile_zip_caches();
+                true
+            }
+        }
     }
 
     fn navigate_pane_with_history(
@@ -212,6 +300,42 @@ impl AppState {
                         if self.apply_listing_result(side, generation, result) {
                             self.reconcile_ssh_sessions();
                         }
+                    }
+                }
+            }
+            Location::Zip(zip_dir) => {
+                let cache = Arc::clone(&self.zip_cache);
+                if let Some(handle) = self.app_handle.clone() {
+                    let task_name = match side {
+                        PaneSide::Left => "zeropane read left zip dir",
+                        PaneSide::Right => "zeropane read right zip dir",
+                    };
+                    let _ = rune::task::spawn(task_name, move || {
+                        let result =
+                            zip_fs::read_zip_directory_listing(&cache, &zip_dir, SystemTime::now());
+                        handle.update_if(move |state, tx| {
+                            let changed = state.apply_listing_result(side, generation, result);
+                            if changed {
+                                state.reconcile_zip_caches();
+                                tx.scroll_to_instant(side.scroll_key(), 0.0, 0.0);
+                                if let Some(target_y) =
+                                    state.pane(side).target_scroll_for_selection()
+                                {
+                                    state.pane(side).set_scroll_y(target_y);
+                                    tx.scroll_to_instant(side.scroll_key(), 0.0, target_y);
+                                }
+                                if side == state.active && state.preview.is_some() {
+                                    state.refresh_preview_for_active(tx);
+                                }
+                            }
+                            changed
+                        });
+                    });
+                } else {
+                    let result =
+                        zip_fs::read_zip_directory_listing(&cache, &zip_dir, SystemTime::now());
+                    if self.apply_listing_result(side, generation, result) {
+                        self.reconcile_zip_caches();
                     }
                 }
             }
@@ -499,6 +623,123 @@ impl AppState {
                     }
                 }
             }
+            Location::Zip(zip_dir) => {
+                let cache = Arc::clone(&self.zip_cache);
+                if let Some(handle) = self.app_handle.clone() {
+                    let task_name = match side {
+                        PaneSide::Left => "zeropane refresh left zip dir",
+                        PaneSide::Right => "zeropane refresh right zip dir",
+                    };
+                    let _ = rune::task::spawn(task_name, move || {
+                        let result =
+                            zip_fs::read_zip_directory_listing(&cache, &zip_dir, SystemTime::now());
+                        handle.update_if(move |state, tx| {
+                            let changed = state.finish_pane_refresh_with_options(
+                                side,
+                                generation,
+                                result,
+                                force_preview_refresh,
+                                tx,
+                            );
+                            if changed {
+                                state.reconcile_zip_caches();
+                            }
+                            changed
+                        });
+                    });
+                } else {
+                    let result =
+                        zip_fs::read_zip_directory_listing(&cache, &zip_dir, SystemTime::now());
+                    if self.finish_pane_refresh_with_options(
+                        side,
+                        generation,
+                        result,
+                        force_preview_refresh,
+                        tx,
+                    ) {
+                        self.reconcile_zip_caches();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Quietly revalidates an open `.zip` pane after an FSEvents notification or window reopen.
+    ///
+    /// When the archive's `(len, mtime)` fingerprint is unchanged, returns `false` with zero
+    /// Central Directory re-parsing and zero UI redraws. When modified or deleted, re-indexes or
+    /// surfaces a recoverable error state.
+    pub(super) fn refresh_zip_pane_quietly(
+        &mut self,
+        side: PaneSide,
+        zip_dir: ZipPath,
+        select_name: Option<String>,
+        force_preview_refresh: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        let expected_gen = self.pane(side).load_gen;
+        let expected_cwd = self.pane(side).cwd.clone();
+        let cache = Arc::clone(&self.zip_cache);
+
+        if let Some(handle) = self.app_handle.clone() {
+            let task_name = match side {
+                PaneSide::Left => "zeropane revalidate left zip",
+                PaneSide::Right => "zeropane revalidate right zip",
+            };
+            let _ = rune::task::spawn(task_name, move || {
+                match zip_fs::revalidate_zip_directory_quiet(&cache, &zip_dir, SystemTime::now()) {
+                    zip_fs::ZipQuietRefresh::Unchanged => {
+                        // Unchanged archive fingerprint: zero UI wakeups and zero redraws.
+                    }
+                    zip_fs::ZipQuietRefresh::Reloaded(result) => {
+                        handle.update_if(move |state, tx| {
+                            if state.pane(side).load_gen != expected_gen
+                                || state.pane(side).cwd != expected_cwd
+                            {
+                                state.reconcile_zip_caches();
+                                return false;
+                            }
+                            let fallback_index = state.pane(side).selected;
+                            let generation = state
+                                .pane_mut(side)
+                                .begin_refresh(select_name, fallback_index);
+                            let changed = state.finish_pane_refresh_with_options(
+                                side,
+                                generation,
+                                result,
+                                force_preview_refresh,
+                                tx,
+                            );
+                            if changed {
+                                state.reconcile_zip_caches();
+                            }
+                            changed
+                        });
+                    }
+                }
+            });
+            return false;
+        }
+
+        match zip_fs::revalidate_zip_directory_quiet(&cache, &zip_dir, SystemTime::now()) {
+            zip_fs::ZipQuietRefresh::Unchanged => false,
+            zip_fs::ZipQuietRefresh::Reloaded(result) => {
+                let fallback_index = self.pane(side).selected;
+                let generation = self
+                    .pane_mut(side)
+                    .begin_refresh(select_name, fallback_index);
+                let changed = self.finish_pane_refresh_with_options(
+                    side,
+                    generation,
+                    result,
+                    force_preview_refresh,
+                    tx,
+                );
+                if changed {
+                    self.reconcile_zip_caches();
+                }
+                changed
+            }
         }
     }
 
@@ -550,7 +791,7 @@ impl AppState {
         self.set_active_pane(side);
         self.dismiss_transient_ui(tx);
         self.close_empty_filter_bar(side);
-        let initial = if self.pane(side).is_remote() {
+        let initial = if self.pane(side).is_remote() || self.pane(side).is_zip() {
             self.pane(side).cwd.to_editor_string()
         } else {
             self.display_path(side)
@@ -640,11 +881,129 @@ impl AppState {
             return true;
         }
 
+        if let Some(zip_cwd) = self.pane(target_pane).cwd.as_zip().cloned() {
+            return self.submit_zip_path_jump(target_pane, &zip_cwd, &raw, tx);
+        }
+
         let Some(local_cwd) = self.pane(target_pane).local_cwd().map(Path::to_path_buf) else {
             return false;
         };
         let resolved = fs::resolve_jump_path(&raw, &local_cwd, self.home_dir.as_deref());
         self.finish_local_path_jump(target_pane, resolved, tx)
+    }
+
+    fn submit_zip_path_jump(
+        &mut self,
+        target_pane: PaneSide,
+        zip_cwd: &ZipPath,
+        raw: &str,
+        tx: &mut Tx,
+    ) -> bool {
+        let local_candidate = if let Some(file_path) = location::strip_file_uri(raw) {
+            Some(PathBuf::from(file_path))
+        } else if raw == "~" {
+            self.home_dir.clone()
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            self.home_dir
+                .as_ref()
+                .map(|home| home.join(rest.trim_start_matches('/')))
+        } else if raw.starts_with('/') {
+            Some(PathBuf::from(raw))
+        } else {
+            None
+        };
+
+        // Case 1: Explicit `<current_archive>` or `<current_archive>/<inner_path>`.
+        if let Some(candidate) = local_candidate.as_ref()
+            && let Ok(rel) = candidate.strip_prefix(&zip_cwd.archive)
+        {
+            let inner = rel.to_string_lossy();
+            let target_zip = ZipPath::new(&zip_cwd.archive, inner.as_ref());
+            return self.finish_zip_path_jump(target_pane, target_zip, tx);
+        }
+
+        // Case 2: Explicit `~`, `~/...`, or `file://...` escapes to local filesystem.
+        if raw == "~" || raw.starts_with("~/") || location::strip_file_uri(raw).is_some() {
+            let local_raw = location::strip_file_uri(raw).unwrap_or(raw);
+            let parent = zip_cwd.archive_parent_dir();
+            let resolved = fs::resolve_jump_path(local_raw, &parent, self.home_dir.as_deref());
+            return self.finish_local_path_jump(target_pane, resolved, tx);
+        }
+
+        // Case 3: Leading `/` — prefer an existing local path (e.g. `/tmp`), otherwise resolve
+        // inside the active `.zip` archive (e.g. `/docs` or `/src/ui`).
+        if raw.starts_with('/') {
+            let local_path = Path::new(raw);
+            if local_path.exists() {
+                let parent = zip_cwd.archive_parent_dir();
+                let resolved = fs::resolve_jump_path(raw, &parent, self.home_dir.as_deref());
+                return self.finish_local_path_jump(target_pane, resolved, tx);
+            }
+            let target_zip = ZipPath::new(&zip_cwd.archive, raw);
+            return self.finish_zip_path_jump(target_pane, target_zip, tx);
+        }
+
+        // Case 4: Relative path resolved against `zip_cwd` (escaping to local when ascending past root).
+        match zip_cwd.resolve_relative(raw) {
+            Location::Zip(target_zip) => self.finish_zip_path_jump(target_pane, target_zip, tx),
+            Location::Local(local_target) => {
+                let parent = zip_cwd.archive_parent_dir();
+                let resolved = fs::resolve_jump_path(
+                    &local_target.to_string_lossy(),
+                    &parent,
+                    self.home_dir.as_deref(),
+                );
+                self.finish_local_path_jump(target_pane, resolved, tx)
+            }
+            Location::Ssh(_) => false,
+        }
+    }
+
+    fn finish_zip_path_jump(
+        &mut self,
+        target_pane: PaneSide,
+        target_zip: ZipPath,
+        tx: &mut Tx,
+    ) -> bool {
+        let index = match zip_fs::load_or_get_archive_index(&self.zip_cache, &target_zip.archive) {
+            Ok(idx) => idx,
+            Err(message) => {
+                if let Some(jump) = self.path_jump.as_mut() {
+                    jump.error = Some(message);
+                }
+                tx.focus(PATH_JUMP_INPUT_KEY, true);
+                return false;
+            }
+        };
+
+        if index.directory_exists(&target_zip.inner_path) {
+            self.path_jump = None;
+            self.path_jump_edit = TextEdit::default();
+            tx.blur();
+            self.navigate_pane(target_pane, Location::Zip(target_zip), None);
+            self.flush_deferred_watch_refresh(tx);
+            return true;
+        }
+
+        if let Some(node) = index.lookup_node(&target_zip.inner_path) {
+            let parent = target_zip.parent_location();
+            let select_name = Some(node.name.clone());
+            self.path_jump = None;
+            self.path_jump_edit = TextEdit::default();
+            tx.blur();
+            self.navigate_pane(target_pane, parent, select_name);
+            self.flush_deferred_watch_refresh(tx);
+            return true;
+        }
+
+        if let Some(jump) = self.path_jump.as_mut() {
+            jump.error = Some(format!(
+                "Path not found in archive: {}",
+                target_zip.header_path_label()
+            ));
+        }
+        tx.focus(PATH_JUMP_INPUT_KEY, true);
+        false
     }
 
     fn finish_local_path_jump(
@@ -694,6 +1053,10 @@ impl AppState {
         self.close_empty_filter_bar(self.active);
 
         let side = self.active;
+        if self.pane(side).is_zip() {
+            self.status_notice = Some("ZIP archives are read-only".to_owned());
+            return false;
+        }
         let index = self.pane(side).selected;
         let Some(entry) = self.pane(side).selected_entry().cloned() else {
             return false;
@@ -779,6 +1142,7 @@ impl AppState {
                 &self.pane(meta_side).entries,
                 &trimmed,
             ),
+            Location::Zip(_) => false,
         };
         if collides {
             let msg = format!("\"{trimmed}\" already exists");
@@ -853,6 +1217,12 @@ impl AppState {
                     });
                 });
             }
+            Location::Zip(_) => {
+                self.active_op = None;
+                self.status_notice = Some("ZIP archives are read-only".to_owned());
+                self.sync_standard_undo_menu();
+                return false;
+            }
         }
         true
     }
@@ -879,6 +1249,10 @@ impl AppState {
             Location::Local(local_dir) => ops::default_new_folder_name(local_dir),
             Location::Ssh(_) => {
                 crate::remote_ops::default_new_remote_folder_name(&self.pane(side).entries)
+            }
+            Location::Zip(_) => {
+                self.status_notice = Some("ZIP archives are read-only".to_owned());
+                return false;
             }
         };
         let mut edit = TextEdit::new(initial);
@@ -1102,6 +1476,7 @@ impl AppState {
                 &self.pane(meta_side).entries,
                 &trimmed,
             ),
+            Location::Zip(_) => false,
         };
         if exists {
             let msg = format!("\"{trimmed}\" already exists");
@@ -1175,6 +1550,12 @@ impl AppState {
                         true
                     });
                 });
+            }
+            Location::Zip(_) => {
+                self.active_op = None;
+                self.status_notice = Some("ZIP archives are read-only".to_owned());
+                self.sync_standard_undo_menu();
+                return false;
             }
         }
         true

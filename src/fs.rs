@@ -222,6 +222,12 @@ impl DirEntry {
         self.path.is_remote()
     }
 
+    /// Returns `true` when this entry lives inside a read-only virtual `.zip` archive.
+    #[must_use]
+    pub const fn is_zip(&self) -> bool {
+        self.path.is_zip()
+    }
+
     /// Returns this entry's absolute POSIX path string (local or remote) for plain-text copying.
     #[must_use]
     pub fn posix_path_string(&self) -> String {

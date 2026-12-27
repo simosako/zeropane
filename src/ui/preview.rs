@@ -1465,6 +1465,15 @@ fn preview_metadata_body(
         ));
     }
 
+    if let Some(packed) = &meta.packed_label {
+        card = card.child(metadata_row(
+            p,
+            "Packed",
+            packed,
+            Some("quick-look-metadata-packed"),
+        ));
+    }
+
     card = card
         .child(metadata_row(p, "Modified", &meta.modified_label, None))
         .child(metadata_row(

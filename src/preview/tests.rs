@@ -967,6 +967,7 @@ fn formats_media_duration_and_subtitles() {
     let meta = MetadataPreview {
         kind_label: "MP4 video".to_owned(),
         size_label: "4.2 MB".to_owned(),
+        packed_label: None,
         dir_size: DirSizeDisplay::None,
         modified_label: "1m ago".to_owned(),
         permissions_label: "rw-r--r-- (0644)".to_owned(),
@@ -1132,6 +1133,7 @@ fn dir_size_display_formats_calculating_ready_partial_and_subtitle() {
     let meta = MetadataPreview {
         kind_label: "Folder".to_owned(),
         size_label: "--".to_owned(),
+        packed_label: None,
         dir_size: partial,
         modified_label: "2m ago".to_owned(),
         permissions_label: "rwxr-xr-x (0755)".to_owned(),

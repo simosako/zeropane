@@ -29,6 +29,10 @@ pub const STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane  [Space] Quick Look  
 /// Bottom status bar shortcut hint text in normal browsing mode on remote SSH panes.
 pub const REMOTE_STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane  [Space] Quick Look  [F2] Rename  [F5] Copy  [F6] Move  [F7] New Folder  [F8 / ⌘⌫] Delete";
 
+/// Bottom status bar shortcut hint text in normal browsing mode inside a read-only virtual `.zip` pane.
+pub const ZIP_STATUS_SHORTCUT_HINTS: &str =
+    "Read-only ZIP  [Tab] Switch Pane  [Space] Quick Look  [Backspace] Exit / Up";
+
 /// Bottom status bar shortcut hint text while inline direct path editing is active.
 pub const PATH_JUMP_STATUS_HINTS: &str = "[Return] Go   [Esc] Cancel";
 
@@ -415,6 +419,8 @@ fn status_shortcut_hints(state: &AppState) -> &'static str {
         }
     } else if state.path_jump.is_some() {
         PATH_JUMP_STATUS_HINTS
+    } else if state.active_pane().is_zip() {
+        ZIP_STATUS_SHORTCUT_HINTS
     } else if state.active_pane().is_remote() {
         REMOTE_STATUS_SHORTCUT_HINTS
     } else {

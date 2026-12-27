@@ -127,6 +127,7 @@ fn sample_metadata(kind_label: &str, note: Option<&str>) -> MetadataPreview {
     MetadataPreview {
         kind_label: kind_label.to_owned(),
         size_label: "1.2 KB (1200 bytes)".to_owned(),
+        packed_label: None,
         dir_size: crate::preview::DirSizeDisplay::None,
         modified_label: "just now".to_owned(),
         permissions_label: "rw-r--r-- (0644)".to_owned(),
@@ -3413,6 +3414,7 @@ fn status_bar_and_quick_look_render_dir_size_totals_delayed_cancel_and_metadata_
     let partial_meta = MetadataPreview {
         kind_label: "Folder".to_owned(),
         size_label: "--".to_owned(),
+        packed_label: None,
         dir_size: DirSizeDisplay::Ready(DirSizeResult {
             bytes: 1_200_000_000,
             file_count: 4_321,
@@ -3443,6 +3445,7 @@ fn status_bar_and_quick_look_render_dir_size_totals_delayed_cancel_and_metadata_
     let parent_meta = MetadataPreview {
         kind_label: "Parent folder".to_owned(),
         size_label: "--".to_owned(),
+        packed_label: None,
         dir_size: DirSizeDisplay::None,
         modified_label: "2m ago".to_owned(),
         permissions_label: "rwxr-xr-x (0755)".to_owned(),
@@ -3791,4 +3794,40 @@ fn remote_delete_banner_status_hints_and_delete_progress_render_and_interact() {
     rt.click("op-cancel-btn");
     rt.frame(0.0);
     assert!(del_control.is_cancelled());
+}
+
+#[test]
+fn zip_pane_renders_archive_badge_internal_path_and_read_only_status_hints() {
+    use crate::location::{Location, ZipPath};
+
+    let archive = PathBuf::from("/Users/demo/Downloads/release.zip");
+    let cwd = ZipPath::new(&archive, "src/ui");
+    let entries = vec![
+        DirEntry::parent_row(cwd.parent_location()),
+        DirEntry::from_parts(
+            "pane.rs".to_owned(),
+            Location::Zip(cwd.join("pane.rs")),
+            EntryKind::File,
+            Some(2_048),
+            "2026-12-26".to_owned(),
+        ),
+    ];
+    let left = PaneState::with_entries(Location::Zip(cwd), entries, 1);
+    let state = AppState::with_panes(
+        left,
+        sample_right_pane(),
+        PaneSide::Left,
+        Some(PathBuf::from("/Users/demo")),
+    );
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert!(rt.find("pane-left-zip-badge").is_some());
+    assert!(rt.find("pane-right-zip-badge").is_none());
+    assert_eq!(status_shortcut_hints(&rt.state), ZIP_STATUS_SHORTCUT_HINTS);
+
+    // Switching to right local pane restores standard local shortcut hints.
+    rt.update(|s, tx| s.switch_active_pane(tx));
+    rt.frame(0.0);
+    assert_eq!(status_shortcut_hints(&rt.state), STATUS_SHORTCUT_HINTS);
 }

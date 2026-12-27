@@ -196,6 +196,7 @@ impl AppState {
                 .bookmarks
                 .iter()
                 .any(|saved| saved.as_ssh() == Some(remote)),
+            Location::Zip(_) => false,
         }
     }
 
@@ -344,6 +345,11 @@ impl AppState {
                 .bookmarks
                 .iter()
                 .position(|b| b.as_ssh() == Some(remote)),
+            Location::Zip(_) => {
+                self.status_notice =
+                    Some("Bookmarks are not supported inside .zip archives".to_owned());
+                return false;
+            }
         };
 
         if let Some(pos) = existing_pos {
@@ -372,7 +378,7 @@ impl AppState {
             Location::Local(local_cwd) => {
                 canon_cwd.or_else(|| std::fs::canonicalize(local_cwd).ok())
             }
-            Location::Ssh(_) => None,
+            Location::Ssh(_) | Location::Zip(_) => None,
         };
         self.bookmarks.push(cwd);
         self.canonical_bookmarks.push(canon);

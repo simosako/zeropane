@@ -807,6 +807,43 @@ impl AppState {
             return;
         };
 
+        if self.active_pane().is_zip() || entry.is_zip() {
+            let index = entry
+                .path
+                .zip_archive_path()
+                .or_else(|| self.active_pane().zip_archive_path())
+                .and_then(|archive| {
+                    self.zip_cache
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.get_by_archive(archive))
+                });
+            let (node, child_count) = match (entry.path.as_zip(), index.as_deref()) {
+                (Some(zip_path), Some(idx)) => (
+                    idx.lookup_node(&zip_path.inner_path),
+                    (entry.kind == EntryKind::Directory)
+                        .then(|| idx.direct_child_count(&zip_path.inner_path))
+                        .flatten(),
+                ),
+                _ => (None, None),
+            };
+            let preview_state = PreviewState::zip_metadata(
+                target,
+                &entry,
+                node,
+                child_count,
+                self.home_dir.as_deref(),
+                rev,
+            );
+            let scroll_key = preview_state.scroll_key();
+            self.preview = Some(preview_state);
+            if was_markdown {
+                rune_kit_core::markdown::trim_unused();
+            }
+            tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+            return;
+        }
+
         if entry.is_remote() {
             if preview::is_remote_preview_fetchable(&entry) {
                 let preview_state = PreviewState::loading_for_entry(target, &entry, rev);

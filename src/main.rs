@@ -23,6 +23,7 @@ mod test_support;
 mod theme;
 mod ui;
 mod watcher;
+mod zip_fs;
 mod zip_index;
 
 use rune::{App, AppSpec, ColorScheme, MacWindowOptions};

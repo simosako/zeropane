@@ -4,6 +4,7 @@ mod external_and_input;
 mod operations;
 mod preview;
 mod ssh;
+mod zip;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};

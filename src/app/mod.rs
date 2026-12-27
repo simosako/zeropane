@@ -42,8 +42,8 @@ pub use ssh::{CONNECT_SERVER_INPUT_KEY, ConnectServerPopoverState};
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{AppHandle, ImageCache, Latest, Mods, TextEdit, Tx, Waker, WindowGeometry};
@@ -59,6 +59,7 @@ use crate::ssh::session::{RemoteFsBackend, SshSessionManager};
 use crate::state_store::{self, PersistedState};
 use crate::terminal::TerminalPreference;
 use crate::watcher::DirWatcher;
+use crate::zip_fs::ZipIndexCache;
 
 /// Maximum interval between two clicks on the same row to treat them as a double-click.
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
@@ -160,6 +161,8 @@ pub struct AppState {
     ssh_config_scan_gen: u64,
     /// Thread-safe SSH/SFTP backend shared with off-thread directory load tasks.
     pub ssh_backend: Arc<dyn RemoteFsBackend>,
+    /// Bounded 2-slot cache of parsed `.zip` virtual archive indexes shared with worker tasks.
+    pub(crate) zip_cache: Arc<Mutex<ZipIndexCache>>,
     #[cfg(test)]
     sync_remote_backend: bool,
     /// Cooperative cancellation flags for in-flight directory loads (`[Left, Right]`).
@@ -319,6 +322,7 @@ impl AppState {
             connect_server_edit: TextEdit::default(),
             ssh_config_scan_gen: 0,
             ssh_backend: Arc::new(SshSessionManager::new()),
+            zip_cache: Arc::new(Mutex::new(ZipIndexCache::default())),
             #[cfg(test)]
             sync_remote_backend: false,
             pane_load_cancel: [None, None],
@@ -423,6 +427,7 @@ impl AppState {
         self.cancel_all_dir_size_jobs();
         self.cancel_all_pane_loads();
         self.disconnect_all_ssh_sessions();
+        self.clear_zip_caches();
         let fallback_local = home_dir.clone().unwrap_or_else(|| PathBuf::from("/"));
         let left_local = left
             .local_cwd()
@@ -619,15 +624,14 @@ impl AppState {
         }
     }
 
-    /// Synchronizes macOS FSEvents subscriptions with the two currently open local pane directories.
+    /// Synchronizes macOS FSEvents subscriptions with the two currently open panes:
+    /// local panes watch their directory directly, virtual `.zip` panes watch their enclosing
+    /// local parent directory (filtered to the archive filename), and SSH panes are skipped.
     fn sync_directory_watcher(&mut self) {
+        let left_target = pane_watch_target(&self.left);
+        let right_target = pane_watch_target(&self.right);
         if let Some(watcher) = self.dir_watcher.as_mut() {
-            watcher.set_panes_with_canonical(
-                self.left.local_cwd(),
-                self.left.canonical_cwd.as_deref(),
-                self.right.local_cwd(),
-                self.right.canonical_cwd.as_deref(),
-            );
+            watcher.set_panes_with_targets(left_target, right_target);
         }
     }
 
@@ -669,6 +673,7 @@ impl AppState {
         self.cancel_all_dir_size_jobs();
         self.cancel_all_pane_loads();
         self.disconnect_all_ssh_sessions();
+        self.clear_zip_caches();
         self.stop_directory_watcher();
         self.flush_persisted_state();
     }
@@ -695,6 +700,32 @@ impl AppState {
             tx.instant();
         }
         false
+    }
+
+    /// Drops any cached `.zip` virtual archive indexes not referenced by either pane.
+    ///
+    /// Because opposite-pane Quick Look overlays `self.preview` without clearing the shadowed
+    /// pane's `PaneState.cwd`, a `.zip` pane covered by Quick Look keeps its cached index.
+    pub fn reconcile_zip_caches(&self) {
+        let mut keep: Vec<&Path> = Vec::with_capacity(2);
+        if let Some(left_zip) = self.left.zip_archive_path() {
+            keep.push(left_zip);
+        }
+        if let Some(right_zip) = self.right.zip_archive_path()
+            && !keep.contains(&right_zip)
+        {
+            keep.push(right_zip);
+        }
+        if let Ok(mut guard) = self.zip_cache.lock() {
+            guard.retain_archives(&keep);
+        }
+    }
+
+    /// Drops all cached `.zip` virtual archive indexes immediately (used on standby `⌘W` and quit `⌘Q`).
+    pub fn clear_zip_caches(&self) {
+        if let Ok(mut guard) = self.zip_cache.lock() {
+            guard.clear();
+        }
     }
 
     /// Reopens or activates the workspace window (`File -> New Window`, `⌘N`).
@@ -753,8 +784,8 @@ impl AppState {
                 continue;
             }
             self.deferred_watch_refresh[pane_side_index(side)] = false;
-            self.refresh_pane_quietly(side, tx);
-            if self.app_handle.is_none() {
+            let did_sync_update = self.refresh_pane_quietly(side, tx);
+            if self.app_handle.is_none() && did_sync_update {
                 refreshed_sync = true;
             }
         }
@@ -781,13 +812,23 @@ impl AppState {
             || self.new_folder.as_ref().is_some_and(|nf| nf.side == side)
     }
 
-    fn refresh_pane_quietly(&mut self, side: PaneSide, tx: &mut Tx) {
+    fn refresh_pane_quietly(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
         let selected_name = self
             .pane(side)
             .selected_entry()
             .filter(|entry| entry.kind != EntryKind::Parent)
             .map(|entry| entry.name.clone());
+        if let Some(zip_dir) = self.pane(side).cwd.as_zip().cloned() {
+            return self.refresh_zip_pane_quietly(
+                side,
+                zip_dir,
+                selected_name,
+                side == self.active,
+                tx,
+            );
+        }
         self.refresh_pane_with_options(side, selected_name, side == self.active, tx);
+        true
     }
 
     /// Builds a snapshot of lightweight persistent state from the current workspace.
@@ -847,6 +888,20 @@ impl AppState {
             self.window_size = Some(size);
         }
         false
+    }
+}
+
+fn pane_watch_target(
+    pane: &PaneState,
+) -> Option<(PathBuf, Option<PathBuf>, Option<std::ffi::OsString>)> {
+    match &pane.cwd {
+        Location::Local(dir) => Some((dir.clone(), pane.canonical_cwd.clone(), None)),
+        Location::Zip(zip) => Some((
+            zip.archive_parent_dir(),
+            None,
+            zip.archive.file_name().map(std::ffi::OsStr::to_os_string),
+        )),
+        Location::Ssh(_) => None,
     }
 }
 

@@ -201,10 +201,22 @@ impl PaneState {
         self.cwd.is_remote()
     }
 
+    /// Returns `true` when this pane is browsing inside a read-only virtual `.zip` archive.
+    #[must_use]
+    pub const fn is_zip(&self) -> bool {
+        self.cwd.is_zip()
+    }
+
     /// Borrows this pane's remote [`SshTarget`] when displaying an SSH directory.
     #[must_use]
     pub const fn ssh_target(&self) -> Option<&SshTarget> {
         self.cwd.ssh_target()
+    }
+
+    /// Borrows the enclosing local `.zip` archive path when displaying a virtual `.zip` pane.
+    #[must_use]
+    pub fn zip_archive_path(&self) -> Option<&Path> {
+        self.cwd.zip_archive_path()
     }
 
     /// Reads the latest tracked vertical scroll offset in logical points.

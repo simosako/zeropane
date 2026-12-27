@@ -458,6 +458,7 @@ fn quick_look_auto_calculates_dir_and_app_size_propagates_reuses_cache_skips_par
         payload: PreviewPayload::Metadata(MetadataPreview {
             kind_label: "Folder".to_owned(),
             size_label: "--".to_owned(),
+            packed_label: None,
             dir_size: DirSizeDisplay::None,
             modified_label: "2m ago".to_owned(),
             permissions_label: "rwxr-xr-x (0755)".to_owned(),

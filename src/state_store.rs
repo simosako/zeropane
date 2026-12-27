@@ -161,6 +161,8 @@ fn serialize_state(state: &PersistedState) -> String {
         let serialized = match bookmark {
             Location::Local(path) => path.to_str().map(str::to_owned),
             Location::Ssh(remote) => Some(remote.to_uri()),
+            // Virtual `.zip` interior locations are never persisted as bookmarks.
+            Location::Zip(_) => None,
         };
         if let Some(raw) = serialized
             && !raw.is_empty()

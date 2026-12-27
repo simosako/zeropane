@@ -94,13 +94,14 @@ pub(super) fn pane_header(p: &'static Palette, state: &AppState, side: PaneSide,
     } else {
         p.text_secondary
     };
-    let (key, back_key, forward_key, path_key, ssh_badge_key) = match side {
+    let (key, back_key, forward_key, path_key, ssh_badge_key, zip_badge_key) = match side {
         PaneSide::Left => (
             "pane-left-header",
             "pane-left-back",
             "pane-left-forward",
             "pane-left-path",
             "pane-left-ssh-badge",
+            "pane-left-zip-badge",
         ),
         PaneSide::Right => (
             "pane-right-header",
@@ -108,6 +109,7 @@ pub(super) fn pane_header(p: &'static Palette, state: &AppState, side: PaneSide,
             "pane-right-forward",
             "pane-right-path",
             "pane-right-ssh-badge",
+            "pane-right-zip-badge",
         ),
     };
 
@@ -204,6 +206,41 @@ pub(super) fn pane_header(p: &'static Palette, state: &AppState, side: PaneSide,
                     )
                     .child(
                         text(host_label)
+                            .font(theme::FONT_META)
+                            .color(text_color)
+                            .truncate(),
+                    ),
+            );
+        } else if let Some(zip_path) = pane.cwd.as_zip() {
+            let archive_name = zip_path.archive_name();
+            let badge_border = if is_active {
+                p.active_accent.alpha(0.55)
+            } else {
+                p.border
+            };
+            path_btn = path_btn.child(
+                row()
+                    .key(zip_badge_key)
+                    .h(18.0)
+                    .max_w(220.0)
+                    .px(6.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(4.0)
+                    .fill(p.preview_badge_bg)
+                    .border_sides([hair, hair, hair, hair], badge_border)
+                    .child(
+                        text("ZIP")
+                            .font(theme::FONT_META)
+                            .color(if is_active {
+                                p.active_accent
+                            } else {
+                                p.text_muted
+                            })
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(archive_name)
                             .font(theme::FONT_META)
                             .color(text_color)
                             .truncate(),

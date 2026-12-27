@@ -573,9 +573,18 @@ impl AppState {
         PathBuf::from("/")
     }
 
-    /// Sets the concise truncation notice when a bounded remote directory hit `MAX_REMOTE_DIR_ENTRIES`.
+    /// Sets a concise truncation notice when a bounded remote or virtual `.zip` directory hit its
+    /// safety entry/Central Directory cap.
     pub(super) fn note_remote_truncation_if_needed(&mut self, side: PaneSide) {
-        if self.pane(side).truncated {
+        if !self.pane(side).truncated {
+            return;
+        }
+        if self.pane(side).is_zip() {
+            self.status_notice = Some(format!(
+                "Archive listing truncated (limit: {} entries / 16 MiB Central Directory)",
+                crate::zip_fs::VIRTUAL_MAX_ENTRIES
+            ));
+        } else {
             self.status_notice = Some(format!(
                 "Showing first {} remote items (directory truncated)",
                 MAX_REMOTE_DIR_ENTRIES

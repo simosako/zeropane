@@ -200,7 +200,7 @@ impl AppState {
             return false;
         }
 
-        if self.pane(side).is_remote() {
+        if !self.pane(side).cwd.is_local() {
             self.status_notice =
                 Some("Folder size calculation is only available for local folders".to_owned());
             return false;

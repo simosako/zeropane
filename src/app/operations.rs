@@ -519,12 +519,23 @@ impl AppState {
         if !self.ensure_not_busy() {
             return;
         }
+        if self.active_pane().is_zip() {
+            self.status_notice = Some(match kind {
+                TransferKind::Copy => "Extracting from .zip panes is not yet supported".to_owned(),
+                TransferKind::Move => "ZIP archives are read-only".to_owned(),
+            });
+            return;
+        }
         let Some(targets) =
             self.active_action_targets_or_notice(kind.infinitive(), "No item selected")
         else {
             return;
         };
         let opposite = self.pane(self.active.opposite());
+        if opposite.is_zip() {
+            self.status_notice = Some("ZIP archives are read-only".to_owned());
+            return;
+        }
         if matches!(opposite.load_state, PaneLoadState::Error(_)) {
             self.status_notice = Some("Destination folder is unavailable".to_owned());
             return;
@@ -551,6 +562,10 @@ impl AppState {
         }
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
+            return;
+        }
+        if self.active_pane().is_zip() {
+            self.status_notice = Some("ZIP archives are read-only".to_owned());
             return;
         }
         if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
@@ -634,6 +649,11 @@ impl AppState {
         if !self.ensure_not_busy() {
             return;
         }
+        if self.active_pane().is_zip() {
+            self.status_notice =
+                Some("Extract is only available for local .zip archives".to_owned());
+            return;
+        }
         if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
             self.status_notice = Some("Cannot extract in an unreadable folder".to_owned());
             return;
@@ -710,6 +730,10 @@ impl AppState {
     pub fn trigger_trash_selected(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
+            return;
+        }
+        if self.active_pane().is_zip() {
+            self.status_notice = Some("ZIP archives are read-only".to_owned());
             return;
         }
         let targets = self.active_pane().action_targets();
@@ -890,6 +914,12 @@ impl AppState {
     /// text copy so precedence stays deterministic with zero polling).
     pub fn copy_selected_to_clipboard(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
+        if self.active_pane().is_zip() {
+            self.status_notice = Some(
+                "Copying files from .zip panes is not yet supported (use ⌥⌘C for path)".to_owned(),
+            );
+            return;
+        }
         let Some(targets) = self.active_action_targets_or_notice("copy", "No item selected") else {
             return;
         };
@@ -955,6 +985,10 @@ impl AppState {
     pub fn paste_from_clipboard(&mut self, kind: TransferKind, tx: &mut Tx) {
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
+            return;
+        }
+        if self.active_pane().is_zip() {
+            self.status_notice = Some("ZIP archives are read-only".to_owned());
             return;
         }
         if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
