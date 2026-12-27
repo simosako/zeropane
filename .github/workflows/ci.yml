@@ -31,7 +31,9 @@ env:
 jobs:
   check:
     name: Format, Clippy, and Test (macOS)
-    # Use macos-15-intel to avoid macos-15 arm64 capacity timeouts (deprecated Aug 2027).
+    # Use macos-15-intel to avoid macos-15 arm64 capacity timeouts.
+    # Note: macos-15-intel is scheduled for deprecation in August 2027; revisit switching
+    # back to Apple Silicon runners (e.g., macos-15 / macos-26) before then.
     runs-on: macos-15-intel
     steps:
       - name: Checkout repository

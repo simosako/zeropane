@@ -75,6 +75,8 @@ jobs:
     name: Build macOS DMG (${{ matrix.arch }})
     needs: setup
     # Build x86_64 natively on the separate Intel pool to reduce macos-15 arm64 contention.
+    # Note: macos-15-intel is scheduled for deprecation in August 2027; revisit Apple Silicon
+    # runners (e.g., macos-15 / macos-26 cross-compile) or local release builds before then.
     runs-on: ${{ matrix.arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
     strategy:
       fail-fast: false
