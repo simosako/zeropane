@@ -37,7 +37,7 @@ The application SHALL maintain exactly one active pane (left or right) at any ti
 - **THEN** that pane becomes the active pane immediately
 
 ### Requirement: Bottom status bar reflects active pane and editing context
-The bottom status bar SHALL reflect the currently active pane's item count and selected item metadata alongside macOS-consistent shortcut hints, and SHALL switch its shortcut hints and error display contextually while inline direct path editing is active.
+The bottom status bar SHALL reflect the currently active pane's item count and selected item metadata alongside macOS-consistent shortcut hints (switching delete hint wording to `Delete` on remote SSH panes), and SHALL switch its shortcut hints and error display contextually while inline direct path editing is active.
 
 #### Scenario: Status updates on pane switch
 - **WHEN** the user switches the active pane from left to right
@@ -49,7 +49,7 @@ The bottom status bar SHALL reflect the currently active pane's item count and s
 
 #### Scenario: Status bar includes file operation shortcut hints
 - **WHEN** the workspace renders the bottom status bar in normal browsing mode
-- **THEN** the shortcut hints include `[F5] Copy`, `[F6] Move`, and `[F8 / ⌘⌫] Trash` alongside `[Tab] Switch Pane` and `[Space] Quick Look`
+- **THEN** the shortcut hints include `[F5] Copy`, `[F6] Move`, and `[F8 / ⌘⌫] Trash` when the active pane is local (and `[F8 / ⌘⌫] Delete` when the active pane is a remote SSH pane) alongside `[Tab] Switch Pane` and `[Space] Quick Look`
 
 #### Scenario: Status bar displays path-editing hints and validation errors during direct path input
 - **WHEN** inline direct path editing is active in either pane header
@@ -230,22 +230,22 @@ The application SHALL expose `Reveal in Finder` (`⌥⌘R`) in the macOS `File` 
 - **THEN** the `Edit` menu includes `Copy Path` with key equivalent `⌥⌘C` (`keys_first`) merged cleanly into the existing macOS `Edit` menu without duplicating `Undo`, `Redo`, `Cut`, `Copy`, `Paste`, `Select All`, or system Edit items
 
 ### Requirement: Delayed compact status-bar progress indicator and Cancel control
-During long-running copy, move, or archive compress/extract operations that exceed a brief reveal delay, the bottom status bar SHALL display a compact progress bar, live operation summary, and clickable `Cancel` control inline within the existing status bar height, reverting cleanly to normal status and shortcut hints with zero idle redraws once settled.
+During long-running copy, move, archive compress/extract, or recursive remote delete operations that exceed a brief reveal delay, the bottom status bar SHALL display a compact progress bar, live operation summary, and clickable `Cancel` control inline within the existing status bar height, reverting cleanly to normal status and shortcut hints with zero idle redraws once settled.
 
 #### Scenario: Progress bar stays hidden during fast transfers
-- **WHEN** a copy, move, compress, or extract operation has just started and the reveal delay (`200 ms`) has not yet elapsed
-- **THEN** the bottom status bar keeps its normal compact busy text without showing a progress bar or `Cancel` button, avoiding visual flicker for fast APFS clones, atomic renames, and small `.zip` archives
+- **WHEN** a copy, move, compress, extract, or remote delete operation has just started and the reveal delay (`200 ms`) has not yet elapsed
+- **THEN** the bottom status bar keeps its normal compact busy text without showing a progress bar or `Cancel` button, avoiding visual flicker for fast APFS clones, atomic renames, small `.zip` archives, and single-file remote deletes
 
 #### Scenario: Determinate progress indicator renders after the reveal delay
-- **WHEN** an active copy, move, `.zip` compress, or `.zip` extract operation with a known byte total runs past the reveal delay
+- **WHEN** an active copy, move, upload, single-file remote download, `.zip` compress, or `.zip` extract operation with a known byte total runs past the reveal delay
 - **THEN** the bottom status bar displays the operation summary with percentage and formatted bytes (for example `Copying "archive.iso" — 45% (912 MB / 2.0 GB)`, `Compressing "src" — 45% (120 MB / 266 MB)`, or `Extracting "release.zip" — 68% (180 MB / 266 MB)`), a compact rounded progress bar filled proportionally to completion, and a clickable `Cancel` (`Esc`) button in place of idle shortcut hints
 
 #### Scenario: Indeterminate progress indicator renders when total bytes are unavailable
-- **WHEN** an active copy, move, `.zip` compress, or `.zip` extract operation exceeds pre-scan bounds or has no known byte total after the reveal delay
-- **THEN** the bottom status bar displays live transferred or processed bytes and item/file progress (such as `Compressing "rune" — 148.0 MB (4312 files)`) alongside a static subtle progress indicator segment (without continuous GPU animation loops) and a clickable `Cancel` (`Esc`) button
+- **WHEN** an active copy, move, remote directory download, remote-to-remote directory copy, `.zip` compress, `.zip` extract, or recursive remote delete operation exceeds pre-scan bounds or has no known byte total after the reveal delay
+- **THEN** the bottom status bar displays live transferred or processed bytes and/or item counts (such as `Copying "logs" — 14.2 MB (38 files)`, `Compressing "rune" — 148.0 MB (4312 files)`, or `Deleting "build" — 142 items`) alongside a static subtle progress indicator segment (without continuous GPU animation loops) and a clickable `Cancel` (`Esc`) button
 
 #### Scenario: Clicking Cancel or pressing Escape transitions to cancelling state and settles cleanly
-- **WHEN** the progress indicator is visible and the user clicks the status bar `Cancel` button or presses `Escape` (with no higher-priority conflict banner or modal popover open)
+- **WHEN** the progress indicator is visible and the user clicks the status bar `Cancel` button or presses `Escape` (with no higher-priority conflict banner, permanent-delete banner, or modal popover open)
 - **THEN** the `Cancel` button disables and the summary updates to `Cancelling…` until the worker finishes cleanup, after which the progress indicator disappears, normal workspace shortcut hints return, and settled windows produce zero idle redraws
 
 ### Requirement: macOS File menu archive actions
@@ -303,3 +303,14 @@ The workspace SHALL keep its dual-pane layout free of permanent sidebars by prov
 #### Scenario: macOS Go menu exposes Connect to Server cleanly without duplicating standard menus
 - **WHEN** the application builds its macOS menu bar alongside standard menus and existing `Go` menu actions
 - **THEN** the `Go` menu includes `Connect to Server…` with key equivalent `⌘K` (`keys_first`) without duplicating any standard macOS menu items
+
+### Requirement: Inline permanent-delete confirmation banner for remote panes
+When permanent deletion is triggered on a remote SSH pane, the workspace SHALL present a dark inline confirmation banner above the bottom status bar with destructive accent styling, explicit `[D] Delete Permanently` and `[Esc] Cancel` actions, and modal keyboard precedence that suppresses pane navigation, conflicting popovers, and accidental `Return` confirmation.
+
+#### Scenario: Permanent-delete confirmation banner renders clearly above the status bar
+- **WHEN** the user triggers `F8`, `⌘⌫`, or `Delete Permanently` on one or more selected remote entries
+- **THEN** a dark inline banner renders above the bottom status bar naming the entry (or item count) and target SSH host, warning that permanent deletion cannot be undone, and providing clickable `[D] Delete Permanently` and `[Esc] Cancel` buttons
+
+#### Scenario: Modal keyboard precedence guards the permanent-delete confirmation banner
+- **WHEN** the permanent-delete confirmation banner is open
+- **THEN** `D` confirms deletion, `Escape` cancels cleanly, `Return` and pane navigation/mutation/popover shortcuts are safely ignored without dismissing or confirming deletion, and native `Edit -> Undo` / `Edit -> Redo` remain disabled until the banner closes
