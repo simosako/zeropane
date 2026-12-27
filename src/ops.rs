@@ -1218,21 +1218,16 @@ fn perform_staged_copy_overwrite_with<F>(
 where
     F: FnMut(&Path, &Path) -> io::Result<CloneAttempt>,
 {
-    let stage = unique_temp_path(dst_dir, ".zeropane-stage");
+    let mut stage = TempPathGuard::new(unique_temp_path(dst_dir, ".zeropane-stage"));
     let backup = unique_temp_path(dst_dir, ".zeropane-backup");
-    if let Err(err) = copy_entry_with_prescan(src, &stage, control, on_progress, cloner) {
-        let _ = remove_partial_entry(&stage);
-        return Err(err);
-    }
+    copy_entry_with_prescan(src, stage.path(), control, on_progress, cloner)?;
     if control.is_cancelled() {
-        let _ = remove_partial_entry(&stage);
         return Err(TransferError::Cancelled);
     }
-    replace_with_backup(target, &backup, || fs::rename(&stage, target))
-        .inspect_err(|_| {
-            let _ = remove_partial_entry(&stage);
-        })
-        .map_err(TransferError::Io)
+    replace_with_backup(target, &backup, || fs::rename(stage.path(), target))
+        .map_err(TransferError::Io)?;
+    stage.disarm();
+    Ok(())
 }
 
 fn perform_staged_move_overwrite_with<F>(
@@ -1729,6 +1724,37 @@ fn remove_entry(path: &Path) -> io::Result<()> {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
+    }
+}
+
+/// RAII cleanup guard ensuring temporary staging files or directories are always removed on
+/// error, cancellation, or early return unless explicitly disarmed after publishing.
+pub(crate) struct TempPathGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempPathGuard {
+    #[must_use]
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    #[must_use]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = remove_partial_entry(&self.path);
+        }
     }
 }
 
@@ -3069,6 +3095,33 @@ mod tests {
         assert!(
             delta <= Duration::from_secs(2),
             "expected preserved mtime within 2s, got delta {delta:?}"
+        );
+    }
+
+    #[test]
+    fn temp_path_guard_cleans_on_drop_and_preserves_when_disarmed() {
+        let root = TestDir::new("ops-temp-path-guard");
+
+        let dropped_file = root.join(".zeropane-stage-drop");
+        fs::write(&dropped_file, b"temp").expect("write dropped file");
+        {
+            let guard = TempPathGuard::new(dropped_file.clone());
+            assert_eq!(guard.path(), dropped_file.as_path());
+        }
+        assert!(
+            !dropped_file.exists(),
+            "armed TempPathGuard must remove file on drop"
+        );
+
+        let kept_file = root.join(".zeropane-stage-keep");
+        fs::write(&kept_file, b"published").expect("write kept file");
+        {
+            let mut guard = TempPathGuard::new(kept_file.clone());
+            guard.disarm();
+        }
+        assert!(
+            kept_file.exists(),
+            "disarmed TempPathGuard must preserve path on drop"
         );
     }
 }

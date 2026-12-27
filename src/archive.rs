@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use crate::fs::{DirEntry, EntryKind, entry_display_name};
 use crate::macos_clone::{self, RenameExclAttempt};
-use crate::ops::{self, OpOutcome, TransferControl, TransferError, TransferProgress};
+use crate::ops::{
+    self, OpOutcome, TempPathGuard, TransferControl, TransferError, TransferProgress,
+};
 use crate::zip_index;
 
 const DITTO_BIN: &str = "/usr/bin/ditto";
@@ -27,30 +29,6 @@ const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(30);
 
 /// Upper bound on non-progress error bytes retained from `/usr/bin/ditto` stderr.
 const MAX_ERROR_STDERR_BYTES: usize = 16 * 1024;
-
-/// RAII cleanup guard ensuring temporary staging files or directories are always removed on
-/// error, cancellation, or early return unless explicitly disarmed after publishing.
-struct TempPathGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempPathGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempPathGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = ops::remove_partial_entry(&path);
-        }
-    }
-}
 
 #[derive(Debug)]
 enum ArchiveExecError {
@@ -192,8 +170,11 @@ pub fn compress_entries_with_progress(
     };
 
     let preferred_name = default_compress_name(sources);
-    let stage_zip_path = ops::unique_temp_path_with_suffix(dst_dir, ".zeropane-zip", ".zip");
-    let mut stage_zip_guard = TempPathGuard::new(stage_zip_path.clone());
+    let mut stage_zip = TempPathGuard::new(ops::unique_temp_path_with_suffix(
+        dst_dir,
+        ".zeropane-zip",
+        ".zip",
+    ));
 
     let single_meta = fs::symlink_metadata(first_source).ok();
     let needs_stage_dir = sources.len() > 1
@@ -205,7 +186,7 @@ pub fn compress_entries_with_progress(
         compress_via_stage_dir(
             sources,
             dst_dir,
-            &stage_zip_path,
+            stage_zip.path(),
             bytes_total,
             control,
             &mut on_progress,
@@ -220,7 +201,7 @@ pub fn compress_entries_with_progress(
                 OsStr::new("--sequesterRsrc"),
                 OsStr::new("--keepParent"),
                 first_source.as_os_str(),
-                stage_zip_path.as_os_str(),
+                stage_zip.path().as_os_str(),
             ],
             bytes_total,
             control,
@@ -236,7 +217,7 @@ pub fn compress_entries_with_progress(
                 OsStr::new("-k"),
                 OsStr::new("--sequesterRsrc"),
                 first_source.as_os_str(),
-                stage_zip_path.as_os_str(),
+                stage_zip.path().as_os_str(),
             ],
             bytes_total,
             control,
@@ -252,9 +233,9 @@ pub fn compress_entries_with_progress(
         return OpOutcome::Cancelled;
     }
 
-    match publish_staged_entry(&stage_zip_path, dst_dir, &preferred_name, false) {
+    match publish_staged_entry(stage_zip.path(), dst_dir, &preferred_name, false) {
         Ok(output_path) => {
-            stage_zip_guard.disarm();
+            stage_zip.disarm();
             OpOutcome::Archived {
                 output_path,
                 item_count: sources.len(),
@@ -275,9 +256,8 @@ fn compress_via_stage_dir(
     control: &TransferControl,
     on_progress: &mut dyn FnMut(&TransferProgress),
 ) -> Result<(), ArchiveExecError> {
-    let stage_dir_path = ops::unique_temp_path(dst_dir, ".zeropane-zip-stage");
-    fs::create_dir(&stage_dir_path)?;
-    let _stage_dir_guard = TempPathGuard::new(stage_dir_path.clone());
+    let stage_dir = TempPathGuard::new(ops::unique_temp_path(dst_dir, ".zeropane-zip-stage"));
+    fs::create_dir(stage_dir.path())?;
 
     for src in sources {
         if control.is_cancelled() {
@@ -288,7 +268,7 @@ fn compress_via_stage_dir(
                 "Cannot compress filesystem root".to_owned(),
             ));
         };
-        let staged_child = stage_dir_path.join(file_name);
+        let staged_child = stage_dir.path().join(file_name);
         ops::copy_entry_for_staging(src, &staged_child, control)?;
     }
 
@@ -298,7 +278,7 @@ fn compress_via_stage_dir(
             OsStr::new("-c"),
             OsStr::new("-k"),
             OsStr::new("--sequesterRsrc"),
-            stage_dir_path.as_os_str(),
+            stage_dir.path().as_os_str(),
             stage_zip_path.as_os_str(),
         ],
         bytes_total,
@@ -370,7 +350,7 @@ pub fn extract_archive_with_progress(
             ops::concise_io_error(&err)
         ));
     }
-    let mut stage_dir_guard = TempPathGuard::new(stage_dir_path.clone());
+    let mut stage_dir = TempPathGuard::new(stage_dir_path);
 
     let extract_result = run_ditto_cancellable(
         &[
@@ -378,7 +358,7 @@ pub fn extract_archive_with_progress(
             OsStr::new("-x"),
             OsStr::new("-k"),
             archive_path.as_os_str(),
-            stage_dir_path.as_os_str(),
+            stage_dir.path().as_os_str(),
         ],
         bytes_total,
         control,
@@ -393,7 +373,7 @@ pub fn extract_archive_with_progress(
         return OpOutcome::Cancelled;
     }
 
-    let top_entries = match collect_extracted_top_entries(&stage_dir_path) {
+    let top_entries = match collect_extracted_top_entries(stage_dir.path()) {
         Ok(entries) => entries,
         Err(err) => {
             return OpOutcome::Error(format!(
@@ -421,9 +401,9 @@ pub fn extract_archive_with_progress(
         }
         _ => {
             let folder_name = default_extract_folder_name(&archive_name);
-            match publish_staged_entry(&stage_dir_path, parent_dir, &folder_name, true) {
+            match publish_staged_entry(stage_dir.path(), parent_dir, &folder_name, true) {
                 Ok(output_path) => {
-                    stage_dir_guard.disarm();
+                    stage_dir.disarm();
                     OpOutcome::Extracted {
                         output_path,
                         archive_name,

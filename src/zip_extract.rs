@@ -705,33 +705,24 @@ pub(crate) fn extract_zip_to_local(
     on_progress(&progress);
 
     let result = if overwritten {
-        let stage = ops::unique_temp_path(dst_dir, ".zeropane-stage");
+        let mut stage = ops::TempPathGuard::new(ops::unique_temp_path(dst_dir, ".zeropane-stage"));
         let backup = ops::unique_temp_path(dst_dir, ".zeropane-backup");
-        let stage_res = extract_subtree_to_local_path(
+        match extract_subtree_to_local_path(
             &mut archive_file,
             file_len,
             &plan,
-            &stage,
+            stage.path(),
             control,
             &mut progress,
             on_progress,
-        );
-        match stage_res {
-            Ok(()) if control.is_cancelled() => {
-                let _ = ops::remove_partial_entry(&stage);
-                Err(ExtractFailure::Cancelled)
-            }
-            Ok(()) => {
-                ops::replace_with_backup(&final_dst, &backup, || fs::rename(&stage, &final_dst))
-                    .inspect_err(|_| {
-                        let _ = ops::remove_partial_entry(&stage);
-                    })
-                    .map_err(|err| ExtractFailure::Message(ops::concise_io_error(&err)))
-            }
-            Err(err) => {
-                let _ = ops::remove_partial_entry(&stage);
-                Err(err)
-            }
+        ) {
+            Ok(()) if control.is_cancelled() => Err(ExtractFailure::Cancelled),
+            Ok(()) => ops::replace_with_backup(&final_dst, &backup, || {
+                fs::rename(stage.path(), &final_dst)
+            })
+            .inspect(|()| stage.disarm())
+            .map_err(|err| ExtractFailure::Message(ops::concise_io_error(&err))),
+            Err(err) => Err(err),
         }
     } else {
         extract_subtree_to_local_path(
