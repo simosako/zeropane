@@ -234,7 +234,7 @@ fn drag_lifecycle_selection_guards_single_batch_drop_and_conflict_handoff() {
     let sub_target = DropTarget::DirectoryRow {
         side: PaneSide::Left,
         index: sub_idx,
-        path: left_sub.clone(),
+        path: crate::location::Location::Local(left_sub.clone()),
     };
     assert!(
         rt.state
@@ -246,8 +246,9 @@ fn drag_lifecycle_selection_guards_single_batch_drop_and_conflict_handoff() {
             .accepts_file_drop_target(&gamma_payload, &DropTarget::Pane(PaneSide::Left))
     );
     let left_dev = rt.state.left.dev_id;
+    let left_sub_loc = crate::location::Location::Local(left_sub.clone());
     rt.update(|s, tx| {
-        s.handle_file_drop(&gamma_payload, &sub_target, &left_sub, left_dev, tx);
+        s.handle_file_drop(&gamma_payload, &sub_target, &left_sub_loc, left_dev, tx);
     });
     assert!(rt.state.active_drag.is_none());
     assert!(!left.join("gamma.txt").exists());
@@ -280,8 +281,11 @@ fn drag_lifecycle_selection_guards_single_batch_drop_and_conflict_handoff() {
     std::fs::write(right.join("alpha.txt"), b"existing").expect("write conflict");
     rt.update(|s, tx| {
         let ok = s.enqueue_dropped_transfer(
-            vec![left.join("alpha.txt"), left.join("beta.txt")],
-            &right,
+            vec![
+                crate::location::Location::Local(left.join("alpha.txt")),
+                crate::location::Location::Local(left.join("beta.txt")),
+            ],
+            &crate::location::Location::Local(right.clone()),
             TransferKind::Copy,
             Some(PaneSide::Left),
             tx,
@@ -569,7 +573,7 @@ fn external_drop_target_guards_hover_and_async_dev_id_probe() {
     let target = DropTarget::DirectoryRow {
         side: PaneSide::Left,
         index: 1,
-        path: left_sub.clone(),
+        path: crate::location::Location::Local(left_sub.clone()),
     };
     rt.update(|s, tx| {
         s.update_external_drop_hover(target.clone(), left_sub.clone(), Some(42), true, tx);
@@ -901,7 +905,7 @@ fn drag_out_lifecycle_handles_handoff_moved_copied_linked_and_cancelled() {
         s.begin_file_drag(PaneSide::Left, two_idx, &payload, tx);
         s.update_drag_hover(
             DropTarget::Pane(PaneSide::Right),
-            right.clone(),
+            crate::location::Location::Local(right.clone()),
             s.right.dev_id,
             PayloadHoverPhase::Enter,
             tx,
@@ -986,4 +990,192 @@ fn drag_out_lifecycle_handles_handoff_moved_copied_linked_and_cancelled() {
     rt.update(|s, tx| s.begin_external_drag_out(PaneSide::Left, two_now, tx));
     rt.update(|s, tx| s.end_external_drag_out(DragOutcome::Moved, tx));
     assert!(left.join("two.txt").is_file());
+}
+
+#[test]
+fn remote_in_app_drag_and_drop_resolves_locations_modifiers_and_blocks_external_handoff() {
+    use crate::location::{Location, RemotePath, SshTarget, parse_ssh_uri};
+    use crate::remote_ops::test_virtual_fs::VirtualRemoteFs;
+    use std::sync::Arc;
+
+    let host_a = SshTarget::new("alpha");
+    let host_b = SshTarget::new("beta");
+    let none = Mods::default();
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    let cmd = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    let alt_cmd = Mods {
+        alt: true,
+        cmd: true,
+        ..Mods::default()
+    };
+
+    // 1. TransferKind resolution across all location + modifier combinations.
+    // Same SSH target defaults to Move; Option forces Copy; Option+Cmd safely resolves to Copy.
+    assert_eq!(
+        resolve_location_drag_transfer_kind(Some(&host_a), None, Some(&host_a), None, none),
+        TransferKind::Move
+    );
+    assert_eq!(
+        resolve_location_drag_transfer_kind(Some(&host_a), None, Some(&host_a), None, alt),
+        TransferKind::Copy
+    );
+    assert_eq!(
+        resolve_location_drag_transfer_kind(Some(&host_a), None, Some(&host_a), None, alt_cmd),
+        TransferKind::Copy
+    );
+    assert_eq!(
+        resolve_location_drag_transfer_kind(Some(&host_a), None, Some(&host_a), None, cmd),
+        TransferKind::Move
+    );
+
+    // Local <-> Remote and cross-host Remote A <-> Remote B default to Copy; Cmd forces Move;
+    // Option+Cmd stays safely Copy.
+    for (src_ssh, dst_ssh) in [
+        (None, Some(&host_a)),
+        (Some(&host_a), None),
+        (Some(&host_a), Some(&host_b)),
+    ] {
+        assert_eq!(
+            resolve_location_drag_transfer_kind(src_ssh, Some(1), dst_ssh, Some(1), none),
+            TransferKind::Copy
+        );
+        assert_eq!(
+            resolve_location_drag_transfer_kind(src_ssh, Some(1), dst_ssh, Some(1), alt),
+            TransferKind::Copy
+        );
+        assert_eq!(
+            resolve_location_drag_transfer_kind(src_ssh, Some(1), dst_ssh, Some(1), cmd),
+            TransferKind::Move
+        );
+        assert_eq!(
+            resolve_location_drag_transfer_kind(src_ssh, Some(1), dst_ssh, Some(1), alt_cmd),
+            TransferKind::Copy
+        );
+    }
+
+    // 2. Destination lexical validation for remote paths (same-parent, self, descendant, sibling).
+    let log_dir = Location::ssh(host_a.clone(), "/var/log");
+    let log_sub = Location::ssh(host_a.clone(), "/var/log/nginx");
+    let log_sibling = Location::ssh(host_a.clone(), "/var/log2");
+    let var_dir = Location::ssh(host_a.clone(), "/var");
+    let other_host_log = Location::ssh(host_b.clone(), "/var/log");
+
+    assert!(!is_valid_drop_location_destination(
+        std::slice::from_ref(&log_dir),
+        &var_dir
+    ));
+    assert!(!is_valid_drop_location_destination(
+        std::slice::from_ref(&log_dir),
+        &log_dir
+    ));
+    assert!(!is_valid_drop_location_destination(
+        std::slice::from_ref(&log_dir),
+        &log_sub
+    ));
+    assert!(is_valid_drop_location_destination(
+        std::slice::from_ref(&log_dir),
+        &log_sibling
+    ));
+    assert!(is_valid_drop_location_destination(
+        &[log_dir],
+        &other_host_log
+    ));
+
+    // 3. End-to-end in-app remote drag-and-drop:
+    // - Remote drag builds payload, dims row, and NEVER hands off to macOS NSDraggingSession.
+    // - Same-host drop into subfolder moves server-side.
+    // - Remote -> Local drop copies by default, keeping remote source intact.
+    // - External Finder drop onto remote pane remains rejected.
+    let (_root, left, right) = temp_workspace("dnd-remote");
+    std::fs::write(left.join("local.txt"), b"local").expect("write local");
+
+    let vfs = VirtualRemoteFs::new();
+    vfs.add_host(host_a.clone(), "/srv");
+    let srv = RemotePath::new(host_a.clone(), "/srv");
+    vfs.put_file(&srv.join("app.conf"), b"conf-data", 0o644, None);
+    vfs.put_dir(&srv.join("sub"));
+
+    let mut state = real_dir_state(&left, &right);
+    state.set_remote_backend(Arc::new(vfs.clone()));
+    let mut rt = runtime_with_keys(state);
+
+    let parsed = parse_ssh_uri("ssh://alpha/srv").expect("parse");
+    rt.update(|s, tx| s.connect_ssh_pane(PaneSide::Right, parsed, tx));
+
+    let conf_idx = rt
+        .state
+        .right
+        .entries
+        .iter()
+        .position(|e| e.name == "app.conf")
+        .expect("app.conf idx");
+    let sub_idx = rt
+        .state
+        .right
+        .entries
+        .iter()
+        .position(|e| e.name == "sub")
+        .expect("sub idx");
+
+    let payload = rt
+        .state
+        .build_row_drag_payload(PaneSide::Right, conf_idx)
+        .expect("remote drag payload");
+    assert!(payload.is_remote());
+    // Remote drags MUST NOT produce a native macOS DragItem for external drag-out.
+    assert!(
+        rt.state
+            .build_row_drag_out_item(PaneSide::Right, conf_idx)
+            .is_none()
+    );
+    // External Finder drops onto remote pane remain cleanly refused.
+    assert!(!rt.state.accepts_external_drop_target(
+        &[left.join("local.txt")],
+        &DropTarget::Pane(PaneSide::Right)
+    ));
+
+    // Drag remote app.conf onto local Left pane -> defaults to Copy (download), remote intact!
+    rt.update(|s, tx| {
+        s.begin_file_drag(PaneSide::Right, conf_idx, &payload, tx);
+        assert!(s.is_location_dragged(PaneSide::Right, &Location::Ssh(srv.join("app.conf"))));
+        s.handle_file_drop(
+            &payload,
+            &DropTarget::Pane(PaneSide::Left),
+            &Location::Local(left.clone()),
+            s.left.dev_id,
+            tx,
+        );
+    });
+    assert_eq!(
+        std::fs::read(left.join("app.conf")).expect("downloaded via drag"),
+        b"conf-data"
+    );
+    assert!(vfs.node_exists(&srv.join("app.conf")));
+
+    // Drag remote app.conf onto same-host subfolder `sub/` -> defaults to Move!
+    let sub_loc = Location::Ssh(srv.join("sub"));
+    let sub_target = DropTarget::DirectoryRow {
+        side: PaneSide::Right,
+        index: sub_idx,
+        path: sub_loc.clone(),
+    };
+    let payload2 = rt
+        .state
+        .build_row_drag_payload(PaneSide::Right, conf_idx)
+        .expect("payload2");
+    rt.update(|s, tx| {
+        s.begin_file_drag(PaneSide::Right, conf_idx, &payload2, tx);
+        s.handle_file_drop(&payload2, &sub_target, &sub_loc, None, tx);
+    });
+    assert!(!vfs.node_exists(&srv.join("app.conf")));
+    assert_eq!(
+        vfs.read_file(&srv.join("sub/app.conf")).as_deref(),
+        Some(b"conf-data".as_slice())
+    );
 }

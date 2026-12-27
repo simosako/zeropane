@@ -249,7 +249,7 @@ impl AppState {
 
     /// Toggles soft line wrapping for Quick Look text, source, diff, and ANSI log previews (`⌥Z`).
     pub fn toggle_preview_wrap(&mut self, tx: &mut Tx) {
-        if self.pending_conflict.is_some() {
+        if self.has_modal_banner() {
             return;
         }
         self.preview_wrap = !self.preview_wrap;
@@ -273,7 +273,7 @@ impl AppState {
 
     /// Switches an active Markdown Quick Look preview between `Rendered` and raw `Source` views.
     pub fn toggle_markdown_view_mode(&mut self, tx: &mut Tx) {
-        if self.pending_conflict.is_some() {
+        if self.has_modal_banner() {
             return;
         }
         let Some(preview) = self.preview.as_mut() else {
@@ -299,7 +299,7 @@ impl AppState {
 
     /// Switches a standalone Mermaid Quick Look preview between `Rendered` and raw `Source` views.
     pub fn toggle_mermaid_view_mode(&mut self, tx: &mut Tx) {
-        if self.pending_conflict.is_some() {
+        if self.has_modal_banner() {
             return;
         }
         let Some(preview) = self.preview.as_mut() else {
@@ -325,7 +325,7 @@ impl AppState {
 
     /// Switches an active Diff Quick Look preview between `Unified` and `Split` layouts.
     pub fn toggle_diff_view_mode(&mut self, tx: &mut Tx) {
-        if self.pending_conflict.is_some() {
+        if self.has_modal_banner() {
             return;
         }
         let Some(preview) = self.preview.as_mut() else {
@@ -386,7 +386,7 @@ impl AppState {
     }
 
     fn step_pdf_page(&mut self, delta: isize, tx: &mut Tx) -> bool {
-        if self.pending_conflict.is_some() {
+        if self.has_modal_banner() {
             return false;
         }
         let Some(preview) = self.preview.as_mut() else {
@@ -443,7 +443,7 @@ impl AppState {
 
     /// Toggles playback (Play / Pause / Replay) on the active Quick Look media preview.
     pub fn media_toggle_play(&mut self, tx: &mut Tx) -> bool {
-        if self.pending_conflict.is_some() {
+        if self.has_modal_banner() {
             return false;
         }
         let Some(preview) = self.preview.as_mut() else {
@@ -483,7 +483,7 @@ impl AppState {
 
     /// Seeks the active Quick Look media preview by `delta_secs`, clamped to clip bounds.
     pub fn media_seek_relative(&mut self, delta_secs: f64, tx: &mut Tx) -> bool {
-        if self.pending_conflict.is_some() || !delta_secs.is_finite() {
+        if self.has_modal_banner() || !delta_secs.is_finite() {
             return false;
         }
         let Some(preview) = self.preview.as_mut() else {
@@ -519,7 +519,7 @@ impl AppState {
 
     /// Handles scrub slider drag (`done == false` → `seek_fast`) and commit (`done == true` → `seek`).
     pub fn media_scrub(&mut self, target_secs: f64, done: bool, tx: &mut Tx) -> bool {
-        if self.pending_conflict.is_some() || !target_secs.is_finite() {
+        if self.has_modal_banner() || !target_secs.is_finite() {
             return false;
         }
         let Some(preview) = self.preview.as_mut() else {
@@ -565,7 +565,7 @@ impl AppState {
 
     /// Toggles audio mute on the active Quick Look media preview (no-op when clip has no sound track).
     pub fn media_toggle_mute(&mut self, tx: &mut Tx) -> bool {
-        if self.pending_conflict.is_some() {
+        if self.has_modal_banner() {
             return false;
         }
         let Some(preview) = self.preview.as_mut() else {

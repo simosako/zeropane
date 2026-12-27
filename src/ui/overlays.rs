@@ -4,7 +4,7 @@ use rune::{Align, Color, El, ScrollSpec, Side, col, el, row, text, text_input};
 
 use crate::app::{
     AppState, BookmarksPopoverState, CONNECT_SERVER_INPUT_KEY, ConflictPrompt,
-    ConnectServerPopoverState, TerminalPickerState,
+    ConnectServerPopoverState, RemoteDeletePrompt, TerminalPickerState,
 };
 use crate::fs::{self, EntryKind};
 use crate::ops::{ConflictResolution, TransferKind};
@@ -760,7 +760,14 @@ pub(super) fn conflict_banner(
     let info = &conflict.info;
     let is_batch = conflict.is_batch();
     let has_remaining = !conflict.remaining.is_empty();
-    let dst_label = fs::abbreviate_home(&info.dst_dir, state.home_dir.as_deref());
+    let dst_label = match &info.dst_dir {
+        crate::location::Location::Local(path) => {
+            fs::abbreviate_home(path, state.home_dir.as_deref())
+        }
+        crate::location::Location::Ssh(remote) => {
+            format!("{} ({})", remote.path, remote.target.display_label())
+        }
+    };
     let base_prompt = if info.allow_overwrite {
         format!("\"{}\" already exists in {dst_label}", info.target_name)
     } else {
@@ -947,6 +954,107 @@ pub(super) fn conflict_banner(
                 .center_y()
                 .gap(8.0)
                 .child(theme::warning_icon(p.conflict_accent))
+                .child(
+                    text(prompt_text)
+                        .font(theme::FONT_LABEL)
+                        .color(p.text_primary)
+                        .truncate(),
+                ),
+        )
+        .child(actions)
+}
+
+pub(super) fn remote_delete_banner(
+    p: &'static Palette,
+    prompt: &RemoteDeletePrompt,
+    hair: f32,
+) -> El {
+    let host = prompt.host_label();
+    let prompt_text = if prompt.targets.len() == 1 {
+        let name = prompt
+            .display_names
+            .first()
+            .map(String::as_str)
+            .unwrap_or_else(|| prompt.targets[0].display_name());
+        format!("Permanently delete \"{name}\" on {host}? This cannot be undone.")
+    } else {
+        format!(
+            "Permanently delete {} items on {host}? This cannot be undone.",
+            prompt.targets.len()
+        )
+    };
+
+    let actions = row()
+        .key("remote-delete-actions")
+        .center_y()
+        .gap(8.0)
+        .child(
+            el().key("remote-delete-confirm")
+                .role("button")
+                .label("Delete Permanently")
+                .focusable(true)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(p.btn_danger_bg)
+                .hover(p.btn_danger_hover)
+                .press(p.btn_danger_press)
+                .border_sides([hair, hair, hair, hair], p.error_border)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.confirm_remote_delete(tx);
+                })
+                .child(
+                    text("[D] Delete Permanently")
+                        .font(theme::FONT_META)
+                        .color(p.btn_danger_text)
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            el().key("remote-delete-cancel")
+                .role("button")
+                .label("Cancel")
+                .focusable(true)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(p.preview_badge_bg)
+                .hover(p.preview_badge_hover)
+                .press(p.preview_badge_press)
+                .border_sides([hair, hair, hair, hair], p.border)
+                .on_press(|s: &mut AppState| {
+                    s.cancel_remote_delete();
+                })
+                .child(
+                    text("[Esc] Cancel")
+                        .font(theme::FONT_META)
+                        .color(p.text_secondary)
+                        .a11y_hidden(),
+                ),
+        );
+
+    row()
+        .key("remote-delete-banner")
+        .role("alert")
+        .label(prompt_text.clone())
+        .w_full()
+        .h(theme::CONFLICT_BANNER_HEIGHT)
+        .px(14.0)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .fill(p.error_bg)
+        .border_sides([hair, 0.0, 0.0, 0.0], p.error_border)
+        .child(
+            row()
+                .key("remote-delete-message")
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .child(theme::warning_icon(p.error_text))
                 .child(
                     text(prompt_text)
                         .font(theme::FONT_LABEL)

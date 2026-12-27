@@ -277,17 +277,16 @@ impl PaneState {
         Some(target)
     }
 
-    /// Rewrites matching local directory path prefixes across both history stacks (e.g., after inline rename).
-    pub fn rewrite_history_prefix(&mut self, rewrite: impl Fn(&Path) -> Option<PathBuf>) {
+    /// Rewrites matching local or remote directory path prefixes across both history stacks
+    /// (e.g., after inline rename).
+    pub fn rewrite_history_prefix(&mut self, rewrite: impl Fn(&Location) -> Option<Location>) {
         for entry in self
             .back_history
             .iter_mut()
             .chain(self.forward_history.iter_mut())
         {
-            if let Location::Local(path) = &entry.dir
-                && let Some(updated) = rewrite(path)
-            {
-                entry.dir = Location::Local(updated);
+            if let Some(updated) = rewrite(&entry.dir) {
+                entry.dir = updated;
             }
         }
     }
@@ -1808,11 +1807,9 @@ mod tests {
         );
 
         // Prefix rewrite updates matching ancestors across stacks.
-        pane.rewrite_history_prefix(|p| {
-            p.strip_prefix("/dir-9")
-                .ok()
-                .map(|rest| PathBuf::from("/renamed-9").join(rest))
-        });
+        let old_dir = Location::local("/dir-9");
+        let new_dir = Location::local("/renamed-9");
+        pane.rewrite_history_prefix(|loc| loc.rewrite_prefix(&old_dir, &new_dir));
         assert_eq!(
             pane.back_history.front().map(|e| &e.dir),
             Some(&Location::local("/renamed-9"))

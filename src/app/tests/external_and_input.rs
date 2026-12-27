@@ -5,6 +5,7 @@ use rune::{ClipboardContent, Key, KeyEvent, Mods, PointerPress};
 
 use crate::finder::{FinderLaunchError, MAX_REVEAL_BATCH};
 use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
+use crate::location::Location;
 use crate::ops::{ConflictInfo, TransferControl, TransferItem, TransferKind};
 use crate::pane::{PaneLoadState, PaneSide, PaneState};
 use crate::state_store::PersistedState;
@@ -1205,8 +1206,8 @@ fn external_shortcuts_yield_to_inline_text_inputs_and_modal_overlays() {
     // 3. Conflict banner blocks `⌥⌘C` and `⌥⌘R`.
     rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: left.join("doc.txt"),
-        dst_dir: right.clone(),
+        src: Location::Local(left.join("doc.txt")),
+        dst_dir: Location::Local(right.clone()),
         target_name: "doc.txt".to_owned(),
         allow_overwrite: true,
     }));
@@ -1383,8 +1384,8 @@ fn escape_precedence_cancels_active_transfer_after_modals_and_before_preview_and
         VecDeque::new(),
         BatchProgress::single(TransferKind::Copy),
         TransferItem {
-            src: left.join("alpha.txt"),
-            dst_dir: right.clone(),
+            src: Location::Local(left.join("alpha.txt")),
+            dst_dir: Location::Local(right.clone()),
         },
         control.clone(),
         LiveOpProgress {
@@ -1401,8 +1402,8 @@ fn escape_precedence_cancels_active_transfer_after_modals_and_before_preview_and
     // 1. Conflict banner takes precedence over active transfer on Escape.
     rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: left.join("alpha.txt"),
-        dst_dir: right.clone(),
+        src: Location::Local(left.join("alpha.txt")),
+        dst_dir: Location::Local(right.clone()),
         target_name: "alpha.txt".to_owned(),
         allow_overwrite: true,
     }));

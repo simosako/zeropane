@@ -22,8 +22,9 @@ pub use drag_drop::{
 };
 #[cfg(test)]
 pub use drag_drop::{
-    is_ephemeral_external_drop, is_valid_drop_destination, is_valid_external_drop_destination,
-    resolve_drag_transfer_kind, resolve_external_drag_transfer_kind,
+    is_ephemeral_external_drop, is_valid_drop_destination, is_valid_drop_location_destination,
+    is_valid_external_drop_destination, resolve_drag_transfer_kind,
+    resolve_external_drag_transfer_kind, resolve_location_drag_transfer_kind,
 };
 #[cfg(test)]
 pub use external::FinderLaunchRequest;
@@ -32,6 +33,7 @@ pub use external::TerminalPickerState;
 pub use operations::PROGRESS_SHOW_DELAY;
 pub use operations::{
     ActiveOp, BatchProgress, ConflictPrompt, LiveOpProgress, OpProgressKind, QueuedTransfer,
+    RemoteClipboardState, RemoteDeletePrompt,
 };
 pub use preview::ActivePreviewThumbnailJob;
 #[cfg(test)]
@@ -49,6 +51,7 @@ use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::DiffState;
 
 use crate::fs::{self, EntryKind};
+use crate::location::Location;
 use crate::ops::UndoEntry;
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{PdfPageOutcome, PreviewOutcome, PreviewState};
@@ -99,7 +102,7 @@ pub struct PathJumpMeta {
 pub struct RenameMeta {
     pub side: PaneSide,
     pub index: usize,
-    pub src_path: PathBuf,
+    pub src_path: Location,
     pub original_name: String,
     pub error: Option<String>,
 }
@@ -108,7 +111,7 @@ pub struct RenameMeta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewFolderMeta {
     pub side: PaneSide,
-    pub parent_dir: PathBuf,
+    pub parent_dir: Location,
     pub error: Option<String>,
 }
 
@@ -185,6 +188,10 @@ pub struct AppState {
     next_op_id: u64,
     /// Pending destination name conflict awaiting user resolution (if any).
     pub pending_conflict: Option<ConflictPrompt>,
+    /// Pending permanent deletion confirmation prompt for remote SSH entries (if any).
+    pub pending_remote_delete: Option<RemoteDeletePrompt>,
+    /// In-memory clipboard slot for entries copied from remote SSH panes (`⌘C`).
+    pub remote_clipboard: Option<RemoteClipboardState>,
     /// Bounded in-memory undo stack for recent reversible file operations (`MAX_UNDO_HISTORY`).
     pub undo_stack: VecDeque<UndoEntry>,
     /// In-memory redo stack populated by undo and cleared on any new mutating file operation.
@@ -321,6 +328,8 @@ impl AppState {
             active_op: None,
             next_op_id: 1,
             pending_conflict: None,
+            pending_remote_delete: None,
+            remote_clipboard: None,
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             active_drag: None,
@@ -421,6 +430,8 @@ impl AppState {
         self.preview = None;
         self.active_op = None;
         self.pending_conflict = None;
+        self.pending_remote_delete = None;
+        self.remote_clipboard = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.active_drag = None;
@@ -635,11 +646,20 @@ impl AppState {
         }
         self.active_drag = None;
         self.external_drop = None;
+        self.pending_remote_delete = None;
+        self.remote_clipboard = None;
         self.cancel_all_dir_size_jobs();
         self.cancel_all_pane_loads();
         self.disconnect_all_ssh_sessions();
         self.stop_directory_watcher();
         self.flush_persisted_state();
+    }
+
+    /// Returns `true` when any inline modal confirmation banner (`ConflictPrompt` or
+    /// `RemoteDeletePrompt`) is currently open above the status bar.
+    #[must_use]
+    pub const fn has_modal_banner(&self) -> bool {
+        self.pending_conflict.is_some() || self.pending_remote_delete.is_some()
     }
 
     /// Restores FSEvents watching and quietly refreshes both panes when reopening from closed
@@ -650,7 +670,7 @@ impl AppState {
             self.window_closed = false;
             self.ensure_directory_watcher();
             self.sync_directory_watcher();
-            if self.active_op.is_none() && self.pending_conflict.is_none() {
+            if self.active_op.is_none() && !self.has_modal_banner() {
                 self.refresh_pane_quietly(PaneSide::Left, tx);
                 self.refresh_pane_quietly(PaneSide::Right, tx);
             }
@@ -696,7 +716,7 @@ impl AppState {
         if self.active_op.is_some() {
             return false;
         }
-        if self.pending_conflict.is_some() {
+        if self.has_modal_banner() {
             if left_dirty {
                 self.deferred_watch_refresh[pane_side_index(PaneSide::Left)] = true;
             }
@@ -725,7 +745,7 @@ impl AppState {
 
     /// Flushes any automatic FSEvents refreshes that were deferred while inline editing was active.
     pub fn flush_deferred_watch_refresh(&mut self, tx: &mut Tx) {
-        if self.active_op.is_some() || self.pending_conflict.is_some() {
+        if self.active_op.is_some() || self.has_modal_banner() {
             return;
         }
         for side in [PaneSide::Left, PaneSide::Right] {

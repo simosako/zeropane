@@ -2,18 +2,21 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rune::{AppHandle, ClipboardContent, StandardUndoItem, StandardUndoState, Tx};
 
 use crate::archive;
 use crate::fs::{self, DirEntry, EntryKind, entry_display_name};
+use crate::location::{Location, RemotePath};
 use crate::ops::{
     self, ConflictInfo, ConflictResolution, HistoryFailure, HistoryFailureKind, HistoryOutcome,
     MoveRecord, OpOutcome, TransferControl, TransferItem, TransferKind, TransferProgress,
     UndoDirection, UndoEntry,
 };
 use crate::pane::{PaneLoadState, PaneSide};
+use crate::remote_ops;
 
 use super::{
     AppState, MAX_UNDO_HISTORY, pane_side_index, path_is_same_or_descendant, rewrite_path_prefix,
@@ -115,10 +118,11 @@ pub enum OpProgressKind {
     Move,
     Compress,
     Extract,
+    Delete,
 }
 
 impl OpProgressKind {
-    /// Progressive verb for busy status notices (e.g., `"Copying"`, `"Compressing"`).
+    /// Progressive verb for busy status notices (e.g., `"Copying"`, `"Compressing"`, `"Deleting"`).
     #[must_use]
     pub const fn progressive(self) -> &'static str {
         match self {
@@ -126,6 +130,7 @@ impl OpProgressKind {
             Self::Move => "Moving",
             Self::Compress => "Compressing",
             Self::Extract => "Extracting",
+            Self::Delete => "Deleting",
         }
     }
 }
@@ -170,6 +175,9 @@ impl LiveOpProgress {
     /// or `None` when total progress is indeterminate.
     #[must_use]
     pub fn fraction(&self) -> Option<f32> {
+        if self.kind == OpProgressKind::Delete {
+            return None;
+        }
         if matches!(
             self.kind,
             OpProgressKind::Compress | OpProgressKind::Extract
@@ -201,7 +209,10 @@ impl LiveOpProgress {
             OpProgressKind::Compress if self.total_items > 1 => {
                 format!("Compressing {} items", self.total_items)
             }
-            OpProgressKind::Compress | OpProgressKind::Extract => {
+            OpProgressKind::Delete if self.total_items > 1 => {
+                format!("Deleting {} items", self.total_items)
+            }
+            OpProgressKind::Compress | OpProgressKind::Extract | OpProgressKind::Delete => {
                 format!("{} \"{}\"", self.kind.progressive(), self.entry_name)
             }
             OpProgressKind::Copy | OpProgressKind::Move if self.total_items > 1 => {
@@ -217,6 +228,19 @@ impl LiveOpProgress {
                 format!("{} \"{}\"", self.kind.progressive(), self.entry_name)
             }
         };
+
+        if self.kind == OpProgressKind::Delete {
+            return if self.files_done > 0 {
+                let item_noun = if self.files_done == 1 {
+                    "item"
+                } else {
+                    "items"
+                };
+                format!("{prefix} — {} {item_noun}", self.files_done)
+            } else {
+                format!("{prefix}…")
+            };
+        }
 
         if let Some(total) = self.bytes_total.filter(|&t| t > 0) {
             let pct = self.item_percent().unwrap_or(0);
@@ -327,6 +351,29 @@ impl ActiveOp {
         }
     }
 
+    /// Constructs a cancellable remote permanent-delete `ActiveOp`.
+    #[must_use]
+    pub fn for_remote_delete(
+        op_id: u64,
+        source_pane: PaneSide,
+        control: TransferControl,
+        live_progress: LiveOpProgress,
+        progress_visible: bool,
+    ) -> Self {
+        Self {
+            op_id,
+            remaining: VecDeque::new(),
+            progress: None,
+            active_step: None,
+            source_pane: Some(source_pane),
+            control: Some(control),
+            started_at: Instant::now(),
+            progress_visible,
+            cancelling: false,
+            live_progress: Some(live_progress),
+        }
+    }
+
     fn with_source_pane(mut self, source_pane: PaneSide) -> Self {
         self.source_pane = Some(source_pane);
         self
@@ -375,13 +422,40 @@ impl ConflictPrompt {
     }
 }
 
+/// Pending permanent deletion confirmation prompt rendered above the status bar for remote
+/// SSH panes (which have no macOS Trash recovery).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteDeletePrompt {
+    pub source_pane: PaneSide,
+    pub targets: Vec<RemotePath>,
+    pub display_names: Vec<String>,
+}
+
+impl RemoteDeletePrompt {
+    /// Returns the SSH target display label (`[user@]host[:port]`) for the banner copy.
+    #[must_use]
+    pub fn host_label(&self) -> String {
+        self.targets
+            .first()
+            .map_or_else(|| "remote host".to_owned(), |t| t.target.display_label())
+    }
+}
+
+/// In-memory clipboard slot holding entries copied from a remote SSH pane (`⌘C`).
+///
+/// Automatically yields to the macOS system clipboard whenever local file URLs are present.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteClipboardState {
+    pub items: Vec<RemotePath>,
+}
+
 impl AppState {
     /// Computes native macOS `Edit -> Undo` / `Edit -> Redo` enablement and Finder-style titles
     /// (used when no editable text field has keyboard focus).
     #[must_use]
     pub fn standard_undo_state(&self) -> StandardUndoState {
         if self.active_op.is_some()
-            || self.pending_conflict.is_some()
+            || self.has_modal_banner()
             || self.terminal_picker.is_some()
             || self.connect_server.is_some()
             || self.bookmarks_popover.is_some()
@@ -438,7 +512,8 @@ impl AppState {
     }
 
     /// Initiates a cross-pane copy (`F5`) or move (`F6`) from the active pane to the opposite pane,
-    /// operating on all multi-selected entries (or the focused entry) in display order.
+    /// operating on all multi-selected entries (or the focused entry) in display order across any
+    /// combination of local and remote SSH panes.
     pub fn trigger_cross_pane_transfer(&mut self, kind: TransferKind, tx: &mut Tx) {
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
@@ -449,33 +524,20 @@ impl AppState {
         else {
             return;
         };
-        let Some(dst_dir) = self
-            .pane(self.active.opposite())
-            .local_cwd()
-            .map(Path::to_path_buf)
-        else {
-            self.status_notice = Some(
-                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
-            );
-            return;
-        };
-        if self.active_pane().is_remote() {
-            self.status_notice = Some(
-                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
-            );
+        let opposite = self.pane(self.active.opposite());
+        if matches!(opposite.load_state, PaneLoadState::Error(_)) {
+            self.status_notice = Some("Destination folder is unavailable".to_owned());
             return;
         }
+        let dst_dir = opposite.cwd.clone();
         let queue: VecDeque<QueuedTransfer> = targets
             .into_iter()
-            .filter_map(|entry| {
-                let src = entry.as_local_path()?.to_path_buf();
-                Some(QueuedTransfer {
-                    kind,
-                    item: TransferItem {
-                        src,
-                        dst_dir: dst_dir.clone(),
-                    },
-                })
+            .map(|entry| QueuedTransfer {
+                kind,
+                item: TransferItem {
+                    src: entry.path,
+                    dst_dir: dst_dir.clone(),
+                },
             })
             .collect();
         self.start_transfer_queue(queue, Some(self.active), tx);
@@ -502,9 +564,7 @@ impl AppState {
 
         let source_pane = self.active;
         let Some(dst_dir) = self.active_pane().local_cwd().map(Path::to_path_buf) else {
-            self.status_notice = Some(
-                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
-            );
+            self.status_notice = Some("Compress is only available for local folders".to_owned());
             return;
         };
         let sources: Vec<PathBuf> = targets
@@ -596,9 +656,7 @@ impl AppState {
 
         let source_pane = self.active;
         let Some(archive_path) = entry.as_local_path().map(Path::to_path_buf) else {
-            self.status_notice = Some(
-                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
-            );
+            self.status_notice = Some("Extract is only available for local folders".to_owned());
             return;
         };
         let live_progress = LiveOpProgress {
@@ -647,23 +705,43 @@ impl AppState {
         });
     }
 
-    /// Immediately moves the active pane's selected entry (or all multi-selected entries) to the
-    /// macOS Trash (`F8` / `⌘⌫`).
-    pub fn trigger_trash_selected(&mut self) {
+    /// Moves the active pane's selected local entries to the macOS Trash, or opens the inline
+    /// permanent-delete confirmation banner when the active pane is a remote SSH pane (`F8` / `⌘⌫`).
+    pub fn trigger_trash_selected(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
         }
         let targets = self.active_pane().action_targets();
         if targets.is_empty() {
+            if self
+                .active_pane()
+                .selected_entry()
+                .is_some_and(|entry| entry.kind == EntryKind::Parent)
+            {
+                self.status_notice = Some("Cannot delete parent directory (..)".to_owned());
+            }
             return;
         }
 
         let source_pane = self.active;
         if self.active_pane().is_remote() {
-            self.status_notice = Some(
-                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
-            );
+            let remote_targets: Vec<RemotePath> = targets
+                .iter()
+                .filter_map(|entry| entry.path.as_ssh().cloned())
+                .collect();
+            if remote_targets.is_empty() {
+                return;
+            }
+            let display_names: Vec<String> = targets.into_iter().map(|entry| entry.name).collect();
+            self.dismiss_transient_ui(tx);
+            self.pending_remote_delete = Some(RemoteDeletePrompt {
+                source_pane,
+                targets: remote_targets,
+                display_names,
+            });
+            self.status_notice = None;
+            self.sync_standard_undo_menu();
             return;
         }
         if targets.len() == 1 {
@@ -710,8 +788,106 @@ impl AppState {
         });
     }
 
-    /// Copies the active pane's selected entry (or all multi-selected entries) as macOS file URLs
-    /// to the system clipboard (`⌘C`).
+    /// Confirms the active inline remote permanent-delete prompt (`[D]` or `Delete Permanently`
+    /// button) and launches recursive off-thread deletion with cooperative `Escape` cancellation.
+    pub fn confirm_remote_delete(&mut self, tx: &mut Tx) {
+        let Some(prompt) = self.pending_remote_delete.take() else {
+            return;
+        };
+        if prompt.targets.is_empty() {
+            self.sync_standard_undo_menu();
+            return;
+        }
+
+        let entry_name = prompt
+            .display_names
+            .first()
+            .cloned()
+            .unwrap_or_else(|| prompt.targets[0].display_name().to_owned());
+        let total_items = prompt.targets.len();
+        let live_progress = LiveOpProgress {
+            kind: OpProgressKind::Delete,
+            entry_name,
+            current_item: 1,
+            total_items,
+            bytes_done: 0,
+            bytes_total: None,
+            files_done: 0,
+        };
+        let notice = live_progress.format_summary();
+        let op_id = self.allocate_op_id();
+        let control = TransferControl::new();
+        let worker_control = control.clone();
+        let started_at = Instant::now();
+
+        if self.app_handle.is_some() {
+            tx.wake_after(PROGRESS_SHOW_DELAY);
+        }
+
+        self.status_notice = Some(notice);
+        self.active_op = Some(ActiveOp::for_remote_delete(
+            op_id,
+            prompt.source_pane,
+            control,
+            live_progress,
+            false,
+        ));
+        self.sync_standard_undo_menu();
+
+        let targets = prompt.targets;
+        let backend = Arc::clone(&self.ssh_backend);
+        let run_sync = self.app_handle.is_none() || {
+            #[cfg(test)]
+            {
+                self.sync_remote_backend
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+
+        if run_sync {
+            let outcome = remote_ops::delete_remote_entries_with_progress(
+                backend.as_ref(),
+                &targets,
+                &worker_control,
+                |_| {},
+            );
+            self.finish_op_outcome(outcome, tx);
+            return;
+        }
+
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let _ = rune::task::spawn("zeropane remote delete", move || {
+            let mut emit = make_progress_emitter(&handle, op_id, &worker_control, started_at);
+            let outcome = remote_ops::delete_remote_entries_with_progress(
+                backend.as_ref(),
+                &targets,
+                &worker_control,
+                |snap| emit(snap),
+            );
+            handle.update_if(move |state, tx| {
+                state.finish_op_outcome(outcome, tx);
+                true
+            });
+        });
+    }
+
+    /// Cancels the active inline remote permanent-delete confirmation banner safely (`Esc`).
+    pub fn cancel_remote_delete(&mut self) {
+        if self.pending_remote_delete.take().is_some() {
+            self.status_notice = Some("Deletion cancelled".to_owned());
+            self.sync_standard_undo_menu();
+        }
+    }
+
+    /// Copies the active pane's selected entry (or all multi-selected entries) to the clipboard
+    /// (`⌘C`): macOS file URLs for local panes (clearing any remote clipboard), or zeropane's
+    /// in-memory remote clipboard for remote SSH panes (clearing stale macOS file URLs via plain
+    /// text copy so precedence stays deterministic with zero polling).
     pub fn copy_selected_to_clipboard(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
         let Some(targets) = self.active_action_targets_or_notice("copy", "No item selected") else {
@@ -719,11 +895,34 @@ impl AppState {
         };
 
         if self.active_pane().is_remote() {
-            self.status_notice = Some(
-                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
-            );
+            let label = targets
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let single_name = (targets.len() == 1).then(|| targets[0].name.clone());
+            let items: Vec<RemotePath> = targets
+                .into_iter()
+                .filter_map(|entry| entry.path.as_ssh().cloned())
+                .collect();
+            if items.is_empty() {
+                return;
+            }
+            let count = items.len();
+            self.remote_clipboard = Some(RemoteClipboardState { items });
+            // Writing plain text without `.with_files(...)` clears any stale local file URLs from
+            // the macOS pasteboard so subsequent `⌘V` deterministically prefers these remote items
+            // until the user copies local files again.
+            tx.copy_rich(ClipboardContent::new(label));
+            self.status_notice = Some(if let Some(name) = single_name {
+                format!("Copied \"{name}\" to clipboard")
+            } else {
+                format!("Copied {count} items to clipboard")
+            });
             return;
         }
+
+        self.remote_clipboard = None;
         if targets.len() == 1 {
             let entry = &targets[0];
             let Some(path) = entry.as_local_path().map(Path::to_path_buf) else {
@@ -750,17 +949,16 @@ impl AppState {
         self.status_notice = Some(format!("Copied {count} items to clipboard"));
     }
 
-    /// Reads file URLs from the macOS clipboard asynchronously and copies (`⌘V`) or moves (`⌥⌘V`)
-    /// them into the active pane's current directory.
+    /// Reads file URLs from the macOS clipboard asynchronously (falling back to zeropane's
+    /// in-memory remote clipboard when no local file URLs are present) and copies (`⌘V`) or moves
+    /// (`⌥⌘V`) them into the active local or remote pane's current directory.
     pub fn paste_from_clipboard(&mut self, kind: TransferKind, tx: &mut Tx) {
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
         }
-        if self.active_pane().is_remote() {
-            self.status_notice = Some(
-                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
-            );
+        if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
+            self.status_notice = Some("Destination folder is unavailable".to_owned());
             return;
         }
         tx.read_clipboard(
@@ -770,33 +968,54 @@ impl AppState {
         );
     }
 
-    /// Starts queued transfers for file paths delivered from the macOS clipboard.
+    /// Starts queued transfers for file paths delivered from the macOS clipboard, or falls back
+    /// to zeropane's in-memory remote clipboard when system file URLs are absent.
     pub fn handle_clipboard_files(&mut self, kind: TransferKind, files: &[PathBuf], tx: &mut Tx) {
         if !self.ensure_not_busy() {
             return;
         }
-        if files.is_empty() {
-            self.status_notice = Some("No files in clipboard".to_owned());
+        if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
+            self.status_notice = Some("Destination folder is unavailable".to_owned());
             return;
         }
-        let Some(dst_dir) = self.active_pane().local_cwd().map(Path::to_path_buf) else {
-            self.status_notice = Some(
-                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
-            );
+        let dst_dir = self.active_pane().cwd.clone();
+        if !files.is_empty() {
+            // Newer local files on the macOS clipboard take precedence over any older remote copy.
+            self.remote_clipboard = None;
+            let queue: VecDeque<QueuedTransfer> = files
+                .iter()
+                .cloned()
+                .map(|src| QueuedTransfer {
+                    kind,
+                    item: TransferItem {
+                        src: Location::Local(src),
+                        dst_dir: dst_dir.clone(),
+                    },
+                })
+                .collect();
+            self.start_transfer_queue(queue, None, tx);
             return;
-        };
-        let queue: VecDeque<QueuedTransfer> = files
-            .iter()
-            .cloned()
-            .map(|src| QueuedTransfer {
-                kind,
-                item: TransferItem {
-                    src,
-                    dst_dir: dst_dir.clone(),
-                },
-            })
-            .collect();
-        self.start_transfer_queue(queue, None, tx);
+        }
+
+        if let Some(remote_clip) = self.remote_clipboard.clone()
+            && !remote_clip.items.is_empty()
+        {
+            let queue: VecDeque<QueuedTransfer> = remote_clip
+                .items
+                .into_iter()
+                .map(|src| QueuedTransfer {
+                    kind,
+                    item: TransferItem {
+                        src: Location::Ssh(src),
+                        dst_dir: dst_dir.clone(),
+                    },
+                })
+                .collect();
+            self.start_transfer_queue(queue, None, tx);
+            return;
+        }
+
+        self.status_notice = Some("No files in clipboard".to_owned());
     }
 
     /// Resolves the active inline destination conflict prompt (`KeepBoth` or `Overwrite`).
@@ -1010,7 +1229,12 @@ impl AppState {
             }
             HistoryOutcome::Renamed { from, to } => {
                 let to_name = entry_display_name(&to);
-                self.refresh_panes_after_rename(&from, &to, &to_name, tx);
+                self.refresh_panes_after_rename(
+                    &Location::Local(from),
+                    &Location::Local(to),
+                    &to_name,
+                    tx,
+                );
                 self.push_opposite_history(direction, entry);
                 self.status_notice = Some(format!("{past} rename to \"{to_name}\""));
             }
@@ -1026,13 +1250,13 @@ impl AppState {
                         self.pane_mut(side).clear_selection();
                     }
                 }
-                self.refresh_panes_after_removal(&path, tx);
+                self.refresh_panes_after_removal(&Location::Local(path), tx);
                 self.push_opposite_history(direction, entry);
                 self.status_notice = Some(format!("{past} new folder \"{name}\""));
             }
             HistoryOutcome::RecreatedFolder { path } => {
                 let name = entry_display_name(&path);
-                self.refresh_panes_after_create(&path, &name, tx);
+                self.refresh_panes_after_create(&Location::Local(path), &name, tx);
                 self.push_opposite_history(direction, entry);
                 self.status_notice = Some(format!("{past} new folder \"{name}\""));
             }
@@ -1250,13 +1474,22 @@ impl AppState {
                 dst,
                 overwritten,
             } => {
-                self.clear_redo_history();
-                let dst_name = entry_display_name(&dst);
+                let both_local = src.is_local() && dst.is_local();
+                if both_local {
+                    self.clear_redo_history();
+                }
+                let dst_name = dst.display_name();
                 self.refresh_panes_after_transfer(kind, &src, &dst, overwritten, tx);
                 let mut progress = progress.unwrap_or_else(|| BatchProgress::single(kind));
                 progress.completed += 1;
-                if kind == TransferKind::Move && !overwritten {
-                    progress.recorded_moves.push(MoveRecord { src, dst });
+                if kind == TransferKind::Move
+                    && !overwritten
+                    && let (Location::Local(src_path), Location::Local(dst_path)) = (src, dst)
+                {
+                    progress.recorded_moves.push(MoveRecord {
+                        src: src_path,
+                        dst: dst_path,
+                    });
                 }
                 if was_cancelling && !remaining.is_empty() {
                     self.finish_cancelled_batch(Some(progress), active_step.as_ref(), tx);
@@ -1269,7 +1502,7 @@ impl AppState {
                 let name = entry_display_name(&path);
                 self.pane_mut(source_pane.unwrap_or(self.active))
                     .clear_selection();
-                self.refresh_panes_after_removal(&path, tx);
+                self.refresh_panes_after_removal(&Location::Local(path), tx);
                 self.status_notice = Some(format!("Moved \"{name}\" to Trash"));
             }
             OpOutcome::TrashedBatch { trashed, errors } => {
@@ -1277,20 +1510,47 @@ impl AppState {
                     .clear_selection();
                 if !trashed.is_empty() {
                     self.clear_redo_history();
-                    self.refresh_panes_after_batch_removal(&trashed, tx);
+                    let locs: Vec<Location> =
+                        trashed.iter().cloned().map(Location::Local).collect();
+                    self.refresh_panes_after_batch_removal(&locs, tx);
                 }
                 self.status_notice = Some(format_trash_batch_summary(&trashed, &errors));
             }
+            OpOutcome::DeletedRemote { path } => {
+                let name = path.display_name().to_owned();
+                self.pane_mut(source_pane.unwrap_or(self.active))
+                    .clear_selection();
+                self.refresh_panes_after_removal(&Location::Ssh(path), tx);
+                self.status_notice = Some(format!("Permanently deleted \"{name}\""));
+            }
+            OpOutcome::DeletedRemoteBatch { deleted, errors } => {
+                self.pane_mut(source_pane.unwrap_or(self.active))
+                    .clear_selection();
+                if !deleted.is_empty() {
+                    let locs: Vec<Location> = deleted.iter().cloned().map(Location::Ssh).collect();
+                    self.refresh_panes_after_batch_removal(&locs, tx);
+                }
+                self.status_notice = Some(format_remote_delete_batch_summary(&deleted, &errors));
+            }
             OpOutcome::Renamed { old_path, new_path } => {
-                let new_name = entry_display_name(&new_path);
+                let new_name = new_path.display_name();
                 self.refresh_panes_after_rename(&old_path, &new_path, &new_name, tx);
-                self.push_undo_entry(UndoEntry::Rename { old_path, new_path });
+                if let (Location::Local(old_local), Location::Local(new_local)) =
+                    (old_path, new_path)
+                {
+                    self.push_undo_entry(UndoEntry::Rename {
+                        old_path: old_local,
+                        new_path: new_local,
+                    });
+                }
                 self.status_notice = Some(format!("Renamed to \"{new_name}\""));
             }
             OpOutcome::CreatedFolder { path } => {
-                let folder_name = entry_display_name(&path);
+                let folder_name = path.display_name();
                 self.refresh_panes_after_create(&path, &folder_name, tx);
-                self.push_undo_entry(UndoEntry::CreateFolder { path });
+                if let Location::Local(local_path) = path {
+                    self.push_undo_entry(UndoEntry::CreateFolder { path: local_path });
+                }
                 if folder_name.starts_with('.') && !self.show_hidden {
                     self.status_notice = Some(format!(
                         "Created \"{folder_name}\" (hidden — press ⇧⌘. to show)"
@@ -1307,7 +1567,7 @@ impl AppState {
                 self.pane_mut(source_pane.unwrap_or(self.active))
                     .clear_selection();
                 let out_name = entry_display_name(&output_path);
-                self.refresh_panes_after_create(&output_path, &out_name, tx);
+                self.refresh_panes_after_create(&Location::Local(output_path), &out_name, tx);
                 self.status_notice = Some(if item_count > 1 {
                     format!("Compressed {item_count} items to \"{out_name}\"")
                 } else if let Some(src_name) = live_entry_name {
@@ -1322,7 +1582,7 @@ impl AppState {
             } => {
                 self.clear_redo_history();
                 let out_name = entry_display_name(&output_path);
-                self.refresh_panes_after_create(&output_path, &out_name, tx);
+                self.refresh_panes_after_create(&Location::Local(output_path), &out_name, tx);
                 self.status_notice =
                     Some(format!("Extracted \"{archive_name}\" to \"{out_name}\""));
             }
@@ -1368,16 +1628,25 @@ impl AppState {
         if let Some(step) = active_step {
             let src_parent = step.src.parent();
             for (idx, side) in [(0, PaneSide::Left), (1, PaneSide::Right)] {
-                let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
-                    continue;
-                };
-                let in_dst = same_directory(&cwd, &step.dst_dir);
-                let in_src = src_parent.is_some_and(|dir| same_directory(&cwd, dir));
+                let cwd = self.pane(side).cwd.clone();
+                let in_dst = same_location_dir(&cwd, &step.dst_dir);
+                let in_src = src_parent
+                    .as_ref()
+                    .is_some_and(|dir| same_location_dir(&cwd, dir));
                 if in_dst || in_src {
                     self.refresh_pane(side, None, tx);
                     refreshed[idx] = true;
                 }
             }
+        } else if let Some(source_side) = progress.as_ref().and_then(|p| p.source_pane) {
+            let idx = pane_side_index(source_side);
+            self.refresh_pane(source_side, None, tx);
+            refreshed[idx] = true;
+        } else if self.active_pane().is_remote() {
+            // Cancelled recursive remote delete: refresh active remote pane to show actual server state.
+            let side = self.active;
+            self.refresh_pane(side, None, tx);
+            refreshed[pane_side_index(side)] = true;
         }
 
         if let Some(progress) = progress {
@@ -1413,7 +1682,7 @@ impl AppState {
             self.status_notice = Some("Another file operation is in progress".to_owned());
             return false;
         }
-        self.pending_conflict.is_none()
+        !self.has_modal_banner()
     }
 
     pub(super) fn start_transfer_queue(
@@ -1459,7 +1728,7 @@ impl AppState {
         mut progress: BatchProgress,
         tx: &mut Tx,
     ) {
-        let name = entry_display_name(&step.item.src);
+        let name = step.item.src.display_name();
         let current_item = progress.current_item_index();
         let notice = if progress.is_batch() {
             format!(
@@ -1508,9 +1777,22 @@ impl AppState {
         let kind = step.kind;
         let src = step.item.src;
         let dst_dir = step.item.dst_dir;
+        let backend = Arc::clone(&self.ssh_backend);
 
-        let Some(handle) = self.app_handle.clone() else {
-            let outcome = ops::execute_transfer_with_progress(
+        let run_sync = self.app_handle.is_none() || {
+            #[cfg(test)]
+            {
+                self.sync_remote_backend && (src.is_remote() || dst_dir.is_remote())
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+
+        if run_sync {
+            let outcome = remote_ops::execute_location_transfer_with_progress(
+                backend.as_ref(),
                 kind,
                 &src,
                 &dst_dir,
@@ -1520,6 +1802,10 @@ impl AppState {
             );
             self.finish_op_outcome(outcome, tx);
             return;
+        }
+
+        let Some(handle) = self.app_handle.clone() else {
+            return;
         };
 
         let task_name = match kind {
@@ -1528,7 +1814,8 @@ impl AppState {
         };
         let _ = rune::task::spawn(task_name, move || {
             let mut emit = make_progress_emitter(&handle, op_id, &worker_control, batch_started_at);
-            let outcome = ops::execute_transfer_with_progress(
+            let outcome = remote_ops::execute_location_transfer_with_progress(
+                backend.as_ref(),
                 kind,
                 &src,
                 &dst_dir,
@@ -1546,28 +1833,31 @@ impl AppState {
     fn refresh_panes_after_transfer(
         &mut self,
         kind: TransferKind,
-        src: &Path,
-        dst: &Path,
+        src: &Location,
+        dst: &Location,
         overwritten: bool,
         tx: &mut Tx,
     ) {
         let src_parent = src.parent();
         let dst_parent = dst.parent();
-        let dst_name = dst.file_name().map(|n| n.to_string_lossy().into_owned());
-        let force_preview = overwritten
-            || self
-                .preview
-                .as_ref()
-                .is_some_and(|p| p.source_path == dst || p.source_path == src);
+        let dst_name = dst.file_name();
+        let preview_hit = self
+            .preview
+            .as_ref()
+            .is_some_and(|p| &p.source_path == dst || &p.source_path == src);
+        let force_preview = overwritten || preview_hit;
 
         for side in [PaneSide::Left, PaneSide::Right] {
-            let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
-                continue;
-            };
-            let in_dst = dst_parent.is_some_and(|dir| same_directory(&cwd, dir));
+            let cwd = self.pane(side).cwd.clone();
+            let in_dst = dst_parent
+                .as_ref()
+                .is_some_and(|dir| same_location_dir(&cwd, dir));
             let in_src_parent = kind == TransferKind::Move
-                && src_parent.is_some_and(|dir| same_directory(&cwd, dir));
-            let inside_moved = kind == TransferKind::Move && path_is_same_or_descendant(&cwd, src);
+                && src_parent
+                    .as_ref()
+                    .is_some_and(|dir| same_location_dir(&cwd, dir));
+            let inside_moved =
+                kind == TransferKind::Move && location_is_same_or_descendant(&cwd, src);
 
             if in_dst {
                 self.refresh_pane_with_options(
@@ -1585,53 +1875,80 @@ impl AppState {
                 );
             }
         }
+
+        if preview_hit
+            && kind == TransferKind::Move
+            && self.preview.as_ref().is_some_and(|p| &p.source_path == src)
+        {
+            self.refresh_preview_for_active(tx);
+        }
     }
 
-    fn refresh_panes_after_removal(&mut self, removed_path: &Path, tx: &mut Tx) {
-        self.refresh_panes_after_batch_removal(&[removed_path.to_path_buf()], tx);
+    fn refresh_panes_after_removal(&mut self, removed_path: &Location, tx: &mut Tx) {
+        self.refresh_panes_after_batch_removal(std::slice::from_ref(removed_path), tx);
     }
 
     pub(super) fn refresh_panes_after_batch_removal(
         &mut self,
-        removed_paths: &[PathBuf],
+        removed_paths: &[Location],
         tx: &mut Tx,
     ) {
+        let preview_deleted = self.preview.as_ref().is_some_and(|preview| {
+            removed_paths
+                .iter()
+                .any(|removed| location_is_same_or_descendant(&preview.source_path, removed))
+        });
+
         for side in [PaneSide::Left, PaneSide::Right] {
-            let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
-                continue;
-            };
+            let cwd = self.pane(side).cwd.clone();
             let affected = removed_paths.iter().any(|removed_path| {
                 let in_parent = removed_path
                     .parent()
-                    .is_some_and(|dir| same_directory(&cwd, dir));
-                in_parent || path_is_same_or_descendant(&cwd, removed_path)
+                    .as_ref()
+                    .is_some_and(|dir| same_location_dir(&cwd, dir));
+                in_parent || location_is_same_or_descendant(&cwd, removed_path)
             });
             if affected {
                 self.refresh_pane(side, None, tx);
             }
         }
+
+        if preview_deleted {
+            self.close_preview(tx);
+        }
     }
 
     fn refresh_panes_after_rename(
         &mut self,
-        old_path: &Path,
-        new_path: &Path,
+        old_path: &Location,
+        new_path: &Location,
         new_name: &str,
         tx: &mut Tx,
     ) {
         let parent = new_path.parent();
         let mut cwd_changed = false;
+        let preview_renamed = self
+            .preview
+            .as_ref()
+            .is_some_and(|p| location_is_same_or_descendant(&p.source_path, old_path));
+
         for side in [PaneSide::Left, PaneSide::Right] {
             self.pane_mut(side)
-                .rewrite_history_prefix(|dir| rewrite_path_prefix(dir, old_path, new_path));
-            let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
-                continue;
-            };
-            if parent.is_some_and(|dir| same_directory(&cwd, dir)) {
-                self.refresh_pane(side, Some(new_name.to_owned()), tx);
-            } else if let Some(updated_cwd) = rewrite_path_prefix(&cwd, old_path, new_path) {
+                .rewrite_history_prefix(|dir| rewrite_location_prefix(dir, old_path, new_path));
+            let cwd = self.pane(side).cwd.clone();
+            if parent
+                .as_ref()
+                .is_some_and(|dir| same_location_dir(&cwd, dir))
+            {
+                self.refresh_pane_with_options(
+                    side,
+                    Some(new_name.to_owned()),
+                    preview_renamed && side == self.active,
+                    tx,
+                );
+            } else if let Some(updated_cwd) = rewrite_location_prefix(&cwd, old_path, new_path) {
                 let pane = self.pane_mut(side);
-                pane.cwd = crate::location::Location::Local(updated_cwd);
+                pane.cwd = updated_cwd;
                 pane.canonical_cwd = None;
                 pane.dev_id = None;
                 cwd_changed = true;
@@ -1643,13 +1960,19 @@ impl AppState {
         }
     }
 
-    fn refresh_panes_after_create(&mut self, created_path: &Path, folder_name: &str, tx: &mut Tx) {
+    fn refresh_panes_after_create(
+        &mut self,
+        created_path: &Location,
+        folder_name: &str,
+        tx: &mut Tx,
+    ) {
         let parent = created_path.parent();
         for side in [PaneSide::Left, PaneSide::Right] {
-            let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
-                continue;
-            };
-            if parent.is_some_and(|dir| same_directory(&cwd, dir)) {
+            let cwd = self.pane(side).cwd.clone();
+            if parent
+                .as_ref()
+                .is_some_and(|dir| same_location_dir(&cwd, dir))
+            {
                 let select_name = if side == self.active {
                     Some(folder_name.to_owned())
                 } else {
@@ -1658,6 +1981,63 @@ impl AppState {
                 self.refresh_pane(side, select_name, tx);
             }
         }
+    }
+}
+
+fn same_location_dir(a: &Location, b: &Location) -> bool {
+    match (a, b) {
+        (Location::Local(pa), Location::Local(pb)) => same_directory(pa, pb),
+        (Location::Ssh(ra), Location::Ssh(rb)) => ra == rb,
+        _ => false,
+    }
+}
+
+fn location_is_same_or_descendant(candidate: &Location, ancestor: &Location) -> bool {
+    match (candidate, ancestor) {
+        (Location::Local(c), Location::Local(a)) => path_is_same_or_descendant(c, a),
+        (Location::Ssh(c), Location::Ssh(a)) => c.is_same_or_descendant_of(a),
+        _ => false,
+    }
+}
+
+fn rewrite_location_prefix(
+    candidate: &Location,
+    old_prefix: &Location,
+    new_prefix: &Location,
+) -> Option<Location> {
+    match (candidate, old_prefix, new_prefix) {
+        (Location::Local(c), Location::Local(old), Location::Local(new)) => {
+            rewrite_path_prefix(c, old, new).map(Location::Local)
+        }
+        (Location::Ssh(c), Location::Ssh(old), Location::Ssh(new)) => {
+            c.rewrite_prefix(old, new).map(Location::Ssh)
+        }
+        _ => None,
+    }
+}
+
+fn format_remote_delete_batch_summary(deleted: &[RemotePath], errors: &[String]) -> String {
+    let noun = |n: usize| if n == 1 { "item" } else { "items" };
+    if errors.is_empty() {
+        return match deleted.len() {
+            0 => "No items deleted".to_owned(),
+            1 => format!("Permanently deleted \"{}\"", deleted[0].display_name()),
+            n => format!("Permanently deleted {n} items"),
+        };
+    }
+    if !deleted.is_empty() {
+        let n = deleted.len();
+        return format!(
+            "Permanently deleted {n} {} ({} failed: {})",
+            noun(n),
+            errors.len(),
+            errors[0]
+        );
+    }
+    if errors.len() == 1 {
+        errors[0].clone()
+    } else {
+        format!("Failed to delete {} items ({})", errors.len(), errors[0])
     }
 }
 

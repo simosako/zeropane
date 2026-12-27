@@ -17,13 +17,17 @@ use crate::theme::{self, Palette};
 
 use overlays::{
     bookmarks_backdrop, bookmarks_popover_card, conflict_banner, connect_server_backdrop,
-    connect_server_popover_card, terminal_picker_backdrop, terminal_picker_card,
+    connect_server_popover_card, remote_delete_banner, terminal_picker_backdrop,
+    terminal_picker_card,
 };
 use pane::{pane_body, pane_header};
 use preview::preview_pane_shell;
 
-/// Bottom status bar shortcut hint text in normal browsing mode.
+/// Bottom status bar shortcut hint text in normal browsing mode on local panes.
 pub const STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane  [Space] Quick Look  [F2] Rename  [F5] Copy  [F6] Move  [F7] New Folder  [F8 / ⌘⌫] Trash";
+
+/// Bottom status bar shortcut hint text in normal browsing mode on remote SSH panes.
+pub const REMOTE_STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane  [Space] Quick Look  [F2] Rename  [F5] Copy  [F6] Move  [F7] New Folder  [F8 / ⌘⌫] Delete";
 
 /// Bottom status bar shortcut hint text while inline direct path editing is active.
 pub const PATH_JUMP_STATUS_HINTS: &str = "[Return] Go   [Esc] Cancel";
@@ -59,7 +63,9 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(titlebar(p, state, insets, hair))
         .child(dual_panes(p, state, hair));
 
-    if let Some(conflict) = &state.pending_conflict {
+    if let Some(delete_prompt) = &state.pending_remote_delete {
+        root = root.child(remote_delete_banner(p, delete_prompt, hair));
+    } else if let Some(conflict) = &state.pending_conflict {
         root = root.child(conflict_banner(p, state, conflict, hair));
     }
 
@@ -409,6 +415,8 @@ fn status_shortcut_hints(state: &AppState) -> &'static str {
         }
     } else if state.path_jump.is_some() {
         PATH_JUMP_STATUS_HINTS
+    } else if state.active_pane().is_remote() {
+        REMOTE_STATUS_SHORTCUT_HINTS
     } else {
         STATUS_SHORTCUT_HINTS
     }
@@ -591,7 +599,7 @@ fn format_status_summary(state: &AppState) -> String {
                 TransferKind::Copy => "Copy",
                 TransferKind::Move => "Move",
             };
-            let dst_display = fs::abbreviate_home(&hovered.dst_dir, state.home_dir.as_deref());
+            let dst_display = hovered.dst_dir.header_path_label(state.home_dir.as_deref());
             return format!("{action} {item_desc} → {dst_display}");
         }
         return format!("Dragging {item_desc}…");
@@ -607,7 +615,7 @@ fn format_status_summary(state: &AppState) -> String {
                 TransferKind::Copy => "Copy",
                 TransferKind::Move => "Move",
             };
-            let dst_display = fs::abbreviate_home(&hovered.dst_dir, state.home_dir.as_deref());
+            let dst_display = hovered.dst_dir.header_path_label(state.home_dir.as_deref());
             return format!("{action} {item_desc} → {dst_display}");
         }
         let verb = match ext.resolved_kind {

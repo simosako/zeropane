@@ -12,7 +12,8 @@ use rune_kit_core::diff::{self, DiffMode};
 use crate::app::{
     ActiveDragState, ActiveOp, AppState, BatchProgress, ConflictPrompt, DragSourceItem, DropTarget,
     ExternalDropState, FileDragPayload, HoveredDropTarget, LiveOpProgress, NewFolderMeta,
-    OpProgressKind, PathJumpMeta, QueuedTransfer, QuickAccessItem, QuickAccessKind, RenameMeta,
+    OpProgressKind, PathJumpMeta, QueuedTransfer, QuickAccessItem, QuickAccessKind,
+    RemoteDeletePrompt, RenameMeta,
 };
 use crate::dir_size::{DirSizeResult, PaneDirSizeResult};
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
@@ -64,6 +65,8 @@ pub const SCENES: &[(&str, SceneFn)] = &[
     ("dir-size", scene_dir_size),
     ("ssh-remote", scene_ssh_remote),
     ("connect-server", scene_connect_server),
+    ("remote-delete-banner", scene_remote_delete_banner),
+    ("remote-transfer-progress", scene_remote_transfer_progress),
 ];
 
 fn demo_left_pane() -> PaneState {
@@ -818,8 +821,8 @@ fn scene_conflict_banner(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: PathBuf::from("/Users/demo/Projects/zeropane/README.md"),
-        dst_dir: PathBuf::from("/Users/demo/Applications"),
+        src: Location::local("/Users/demo/Projects/zeropane/README.md"),
+        dst_dir: Location::local("/Users/demo/Applications"),
         target_name: "README.md".to_owned(),
         allow_overwrite: true,
     }));
@@ -830,8 +833,8 @@ fn scene_conflict_same_dir(state: &mut AppState) {
     state.right = demo_left_pane();
     state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: PathBuf::from("/Users/demo/Projects/zeropane/main.rs"),
-        dst_dir: PathBuf::from("/Users/demo/Projects/zeropane"),
+        src: Location::local("/Users/demo/Projects/zeropane/main.rs"),
+        dst_dir: Location::local("/Users/demo/Projects/zeropane"),
         target_name: "main.rs".to_owned(),
         allow_overwrite: false,
     }));
@@ -852,9 +855,7 @@ fn scene_path_jump(state: &mut AppState) {
 fn scene_inline_rename(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     let index = state.left.selected;
-    if let Some(entry) = state.left.selected_entry().cloned()
-        && let Some(src_path) = entry.as_local_path().map(PathBuf::from)
-    {
+    if let Some(entry) = state.left.selected_entry().cloned() {
         let selection_end = ops::rename_selection_end(&entry.name, entry.kind);
         let mut edit = TextEdit::new(entry.name.clone());
         edit.anchor = 0;
@@ -864,7 +865,7 @@ fn scene_inline_rename(state: &mut AppState) {
         state.rename = Some(RenameMeta {
             side: PaneSide::Left,
             index,
-            src_path,
+            src_path: entry.path,
             original_name: entry.name,
             error: None,
         });
@@ -880,11 +881,7 @@ fn scene_new_folder(state: &mut AppState) {
     state.new_folder_edit = edit;
     state.new_folder = Some(NewFolderMeta {
         side: PaneSide::Left,
-        parent_dir: state
-            .left
-            .local_cwd()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/")),
+        parent_dir: state.left.cwd.clone(),
         error: None,
     });
 }
@@ -913,8 +910,8 @@ fn scene_conflict_batch(state: &mut AppState) {
     state.pending_conflict = Some(ConflictPrompt {
         info: ConflictInfo {
             kind: TransferKind::Copy,
-            src: PathBuf::from("/Users/demo/Projects/zeropane/README.md"),
-            dst_dir: PathBuf::from("/Users/demo/Applications"),
+            src: Location::local("/Users/demo/Projects/zeropane/README.md"),
+            dst_dir: Location::local("/Users/demo/Applications"),
             target_name: "README.md".to_owned(),
             allow_overwrite: true,
         },
@@ -922,15 +919,15 @@ fn scene_conflict_batch(state: &mut AppState) {
             QueuedTransfer {
                 kind: TransferKind::Copy,
                 item: TransferItem {
-                    src: PathBuf::from("/Users/demo/Projects/zeropane/Cargo.toml"),
-                    dst_dir: PathBuf::from("/Users/demo/Applications"),
+                    src: Location::local("/Users/demo/Projects/zeropane/Cargo.toml"),
+                    dst_dir: Location::local("/Users/demo/Applications"),
                 },
             },
             QueuedTransfer {
                 kind: TransferKind::Copy,
                 item: TransferItem {
-                    src: PathBuf::from("/Users/demo/Projects/zeropane/main.rs"),
-                    dst_dir: PathBuf::from("/Users/demo/Applications"),
+                    src: Location::local("/Users/demo/Projects/zeropane/main.rs"),
+                    dst_dir: Location::local("/Users/demo/Applications"),
                 },
             },
         ]),
@@ -993,23 +990,20 @@ fn scene_drag_drop(state: &mut AppState) {
     let dragged_entries = state.left.action_targets();
     let items: Vec<DragSourceItem> = dragged_entries
         .iter()
-        .filter_map(|entry| {
-            let path = entry.as_local_path()?.to_path_buf();
-            Some(DragSourceItem {
-                path,
-                name: entry.name.clone(),
-                kind: entry.kind,
-            })
+        .map(|entry| DragSourceItem {
+            path: entry.path.clone(),
+            name: entry.name.clone(),
+            kind: entry.kind,
         })
         .collect();
-    let source_paths: HashSet<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+    let source_paths: HashSet<Location> = items.iter().map(|i| i.path.clone()).collect();
     let target_dir = state
         .right
         .entries
         .iter()
         .enumerate()
         .find(|(_, entry)| entry.kind == EntryKind::Directory)
-        .and_then(|(index, entry)| Some((index, entry.as_local_path()?.to_path_buf())));
+        .map(|(index, entry)| (index, entry.path.clone()));
     let hovered_target = target_dir.map(|(index, path)| HoveredDropTarget {
         target: DropTarget::DirectoryRow {
             side: PaneSide::Right,
@@ -1041,7 +1035,7 @@ fn scene_external_drop(state: &mut AppState) {
         .iter()
         .enumerate()
         .find(|(_, entry)| entry.kind == EntryKind::Directory)
-        .and_then(|(index, entry)| Some((index, entry.as_local_path()?.to_path_buf())));
+        .map(|(index, entry)| (index, entry.path.clone()));
     let hovered_target = target_dir.map(|(index, path)| HoveredDropTarget {
         target: DropTarget::DirectoryRow {
             side: PaneSide::Right,
@@ -1075,8 +1069,8 @@ fn scene_op_progress(state: &mut AppState) {
         VecDeque::new(),
         batch,
         TransferItem {
-            src: PathBuf::from("/Users/demo/Projects/zeropane/archive.iso"),
-            dst_dir: PathBuf::from("/Users/demo/Applications"),
+            src: Location::local("/Users/demo/Projects/zeropane/archive.iso"),
+            dst_dir: Location::local("/Users/demo/Applications"),
         },
         TransferControl::new(),
         LiveOpProgress {
@@ -1294,4 +1288,49 @@ fn scene_connect_server(state: &mut AppState) {
         vec![SshTarget::new("prod-web")],
     );
     state.connect_server_edit.focused = true;
+}
+
+fn scene_remote_delete_banner(state: &mut AppState) {
+    state.reset_for_scene(
+        demo_remote_ssh_pane(),
+        demo_left_pane(),
+        PaneSide::Left,
+        Some(PathBuf::from("/Users/demo")),
+    );
+    let target = RemotePath::new(SshTarget::new("prod-web"), "/var/log/syslog");
+    state.pending_remote_delete = Some(RemoteDeletePrompt {
+        source_pane: PaneSide::Left,
+        targets: vec![target],
+        display_names: vec!["syslog".to_owned()],
+    });
+}
+
+fn scene_remote_transfer_progress(state: &mut AppState) {
+    state.reset_for_scene(
+        demo_remote_ssh_pane(),
+        demo_left_pane(),
+        PaneSide::Left,
+        Some(PathBuf::from("/Users/demo")),
+    );
+    let mut batch = BatchProgress::single(TransferKind::Copy);
+    batch.progress_visible = true;
+    state.active_op = Some(ActiveOp::for_transfer(
+        1,
+        VecDeque::new(),
+        batch,
+        TransferItem {
+            src: Location::ssh(SshTarget::new("prod-web"), "/var/log/syslog"),
+            dst_dir: Location::local("/Users/demo/Projects/zeropane"),
+        },
+        TransferControl::new(),
+        LiveOpProgress {
+            kind: OpProgressKind::Copy,
+            entry_name: "syslog".to_owned(),
+            current_item: 1,
+            total_items: 1,
+            bytes_done: 1_537_679,
+            bytes_total: Some(2_480_128),
+            files_done: 0,
+        },
+    ));
 }

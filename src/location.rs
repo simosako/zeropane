@@ -114,6 +114,50 @@ impl RemotePath {
         posix_file_name(&self.path)
     }
 
+    /// Returns the final entry name, or `"/"` when pointing at root.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        self.file_name().unwrap_or("/")
+    }
+
+    /// Returns `true` when `self` equals `ancestor` or is a POSIX path descendant of `ancestor`
+    /// on the exact same [`SshTarget`] (respecting segment boundaries so `/var/log2` does not
+    /// match `/var/log`).
+    #[must_use]
+    pub fn is_same_or_descendant_of(&self, ancestor: &Self) -> bool {
+        if self.target != ancestor.target {
+            return false;
+        }
+        if self.path == ancestor.path {
+            return true;
+        }
+        if ancestor.path == "/" {
+            return true;
+        }
+        self.path
+            .strip_prefix(&ancestor.path)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    /// Rewrites `self` by replacing a matching `old_prefix` with `new_prefix` (for example when
+    /// an ancestor directory is renamed or moved). Returns `None` if `self` is not equal to or
+    /// inside `old_prefix`.
+    #[must_use]
+    pub fn rewrite_prefix(&self, old_prefix: &Self, new_prefix: &Self) -> Option<Self> {
+        if !self.is_same_or_descendant_of(old_prefix) {
+            return None;
+        }
+        if self.path == old_prefix.path {
+            return Some(new_prefix.clone());
+        }
+        let suffix = if old_prefix.path == "/" {
+            self.path.trim_start_matches('/')
+        } else {
+            &self.path[old_prefix.path.len() + 1..]
+        };
+        Some(new_prefix.join(suffix))
+    }
+
     /// Formats this location as a canonical `ssh://[user@]host[:port]/path` URI.
     #[must_use]
     pub fn to_uri(&self) -> String {
@@ -136,14 +180,12 @@ impl Location {
     }
 
     /// Wraps a remote SSH target and POSIX path (normalized automatically).
-    #[cfg(test)]
     #[must_use]
     pub fn ssh(target: SshTarget, path: impl AsRef<str>) -> Self {
         Self::Ssh(RemotePath::new(target, path))
     }
 
     /// Returns `true` when this location points to the local macOS filesystem.
-    #[cfg(test)]
     #[must_use]
     pub const fn is_local(&self) -> bool {
         matches!(self, Self::Local(_))
@@ -211,6 +253,43 @@ impl Location {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned()),
             Self::Ssh(remote) => remote.file_name().map(str::to_owned),
+        }
+    }
+
+    /// Returns the final entry name, falling back to the full POSIX path for roots.
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        self.file_name().unwrap_or_else(|| self.posix_path_string())
+    }
+
+    /// Returns `true` when `self` equals `ancestor` or is a descendant of `ancestor` on the same
+    /// filesystem/host boundary.
+    #[must_use]
+    pub fn is_same_or_descendant_of(&self, ancestor: &Self) -> bool {
+        match (self, ancestor) {
+            (Self::Local(path), Self::Local(anc)) => path == anc || path.starts_with(anc),
+            (Self::Ssh(remote), Self::Ssh(anc)) => remote.is_same_or_descendant_of(anc),
+            _ => false,
+        }
+    }
+
+    /// Rewrites `self` by replacing a matching `old_prefix` with `new_prefix`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn rewrite_prefix(&self, old_prefix: &Self, new_prefix: &Self) -> Option<Self> {
+        match (self, old_prefix, new_prefix) {
+            (Self::Local(path), Self::Local(old), Self::Local(new)) => {
+                let rel = path.strip_prefix(old).ok()?;
+                if rel.as_os_str().is_empty() {
+                    Some(Self::Local(new.clone()))
+                } else {
+                    Some(Self::Local(new.join(rel)))
+                }
+            }
+            (Self::Ssh(remote), Self::Ssh(old), Self::Ssh(new)) => {
+                remote.rewrite_prefix(old, new).map(Self::Ssh)
+            }
+            _ => None,
         }
     }
 
@@ -735,5 +814,65 @@ mod tests {
         );
         assert_eq!(strip_file_uri("/Users/demo"), None);
         assert_eq!(strip_file_uri("ssh://prod-web/tmp"), None);
+    }
+
+    #[test]
+    fn remote_and_location_prefix_matching_and_rewriting_respect_boundaries() {
+        let host_a = SshTarget::new("prod-web");
+        let host_b = SshTarget::new("staging");
+
+        let root = RemotePath::new(host_a.clone(), "/");
+        let log_dir = RemotePath::new(host_a.clone(), "/var/log");
+        let log_child = RemotePath::new(host_a.clone(), "/var/log/nginx/access.log");
+        let log_sibling = RemotePath::new(host_a.clone(), "/var/log2/app.log");
+        let other_host = RemotePath::new(host_b, "/var/log/nginx");
+
+        // Same-or-descendant checks.
+        assert!(log_dir.is_same_or_descendant_of(&log_dir));
+        assert!(log_child.is_same_or_descendant_of(&log_dir));
+        assert!(log_dir.is_same_or_descendant_of(&root));
+        assert!(root.is_same_or_descendant_of(&root));
+        assert!(!log_sibling.is_same_or_descendant_of(&log_dir));
+        assert!(!other_host.is_same_or_descendant_of(&log_dir));
+
+        // Prefix rewriting on directory rename.
+        let renamed_log = RemotePath::new(host_a.clone(), "/var/logs");
+        assert_eq!(
+            log_dir.rewrite_prefix(&log_dir, &renamed_log),
+            Some(renamed_log.clone())
+        );
+        assert_eq!(
+            log_child.rewrite_prefix(&log_dir, &renamed_log),
+            Some(RemotePath::new(
+                host_a.clone(),
+                "/var/logs/nginx/access.log"
+            ))
+        );
+        assert_eq!(log_sibling.rewrite_prefix(&log_dir, &renamed_log), None);
+        assert_eq!(other_host.rewrite_prefix(&log_dir, &renamed_log), None);
+        assert_eq!(
+            log_dir.rewrite_prefix(&root, &RemotePath::new(host_a.clone(), "/mnt")),
+            Some(RemotePath::new(host_a.clone(), "/mnt/var/log"))
+        );
+
+        // Display names.
+        assert_eq!(root.display_name(), "/");
+        assert_eq!(log_dir.display_name(), "log");
+        assert_eq!(Location::Ssh(root).display_name(), "/");
+        assert_eq!(Location::local("/tmp/alpha").display_name(), "alpha");
+
+        // Location-level prefix helpers across local and remote.
+        let local_dir = Location::local("/tmp/a");
+        let local_child = Location::local("/tmp/a/b/c.txt");
+        let local_sibling = Location::local("/tmp/a2/c.txt");
+        let local_new = Location::local("/tmp/renamed");
+        assert!(local_child.is_same_or_descendant_of(&local_dir));
+        assert!(!local_sibling.is_same_or_descendant_of(&local_dir));
+        assert!(!local_child.is_same_or_descendant_of(&Location::Ssh(log_dir.clone())));
+        assert_eq!(
+            local_child.rewrite_prefix(&local_dir, &local_new),
+            Some(Location::local("/tmp/renamed/b/c.txt"))
+        );
+        assert_eq!(local_sibling.rewrite_prefix(&local_dir, &local_new), None);
     }
 }

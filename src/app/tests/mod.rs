@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rune::{Key, KeyEvent, Mods};
 
 use crate::fs::{self, DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
+use crate::location::Location;
 use crate::ops::{ConflictInfo, TransferKind};
 use crate::pane::{PaneLoadState, PaneSide, PaneState};
 use crate::state_store::PersistedState;
@@ -1462,8 +1463,8 @@ fn fs_watch_event_quietly_refreshes_preserves_notice_syncs_quick_look_and_defers
     // During active conflict prompt, watch events are safely suppressed.
     rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: left.join("alpha.txt"),
-        dst_dir: right.clone(),
+        src: Location::Local(left.join("alpha.txt")),
+        dst_dir: Location::Local(right.clone()),
         target_name: "beta.txt".to_owned(),
         allow_overwrite: true,
     }));
@@ -1564,8 +1565,8 @@ fn dock_bookmark_opens_left_pane_preserves_right_dismisses_left_preview_and_guar
     // Pending conflict prompt also defers navigation without clearing the prompt.
     rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: left.join("left.txt"),
-        dst_dir: right,
+        src: Location::Local(left.join("left.txt")),
+        dst_dir: Location::Local(right),
         target_name: "right.txt".to_owned(),
         allow_overwrite: true,
     }));
@@ -1697,8 +1698,8 @@ fn terminal_picker_blocks_drag_and_is_dismissed_by_editors_and_conflicts() {
         s.finish_op_outcome(
             crate::ops::OpOutcome::Conflict(ConflictInfo {
                 kind: TransferKind::Copy,
-                src: PathBuf::from("/Users/demo/a.txt"),
-                dst_dir: PathBuf::from("/Users/demo/Documents"),
+                src: Location::local("/Users/demo/a.txt"),
+                dst_dir: Location::local("/Users/demo/Documents"),
                 target_name: "a.txt".to_owned(),
                 allow_overwrite: true,
             }),

@@ -131,15 +131,15 @@ impl AppState {
             self.window_closed = false;
             self.ensure_directory_watcher();
             self.sync_directory_watcher();
-            if self.active_op.is_none() && self.pending_conflict.is_none() {
+            if self.active_op.is_none() && !self.has_modal_banner() {
                 self.refresh_pane_quietly(PaneSide::Right, tx);
             }
         }
         if let Some(handle) = self.app_handle.as_ref() {
             handle.open();
         }
-        if self.active_op.is_some() || self.pending_conflict.is_some() {
-            if self.pending_conflict.is_none() {
+        if self.active_op.is_some() || self.has_modal_banner() {
+            if !self.has_modal_banner() {
                 self.status_notice = Some("File operation in progress".to_owned());
             }
             return false;
@@ -209,7 +209,7 @@ impl AppState {
 
     /// Opens the on-demand Bookmarks popover anchored below the titlebar trigger (`⌘B`).
     pub fn open_bookmarks_popover(&mut self, tx: &mut Tx) -> bool {
-        if self.window_closed || self.pending_conflict.is_some() {
+        if self.window_closed || self.has_modal_banner() {
             return false;
         }
         self.dismiss_transient_ui(tx);
@@ -303,7 +303,7 @@ impl AppState {
 
     /// Adds or removes the active pane's current directory from user bookmarks (`⌘D`).
     pub fn toggle_bookmark_active(&mut self, _tx: &mut Tx) -> bool {
-        if self.window_closed || self.pending_conflict.is_some() {
+        if self.window_closed || self.has_modal_banner() {
             return false;
         }
         let Some(cwd) = self.active_pane().local_cwd().map(Path::to_path_buf) else {
@@ -371,7 +371,7 @@ impl AppState {
         if self.window_closed {
             self.reopen_window(tx);
         }
-        if self.pending_conflict.is_some() {
+        if self.has_modal_banner() {
             return false;
         }
         self.dismiss_transient_ui(tx);

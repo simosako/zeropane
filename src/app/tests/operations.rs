@@ -3,6 +3,7 @@ use std::time::Duration;
 use rune::{Key, KeyEvent, Mods, StandardUndoItem, StandardUndoState};
 
 use crate::fs::EntryKind;
+use crate::location::Location;
 use crate::ops::{
     self, ConflictInfo, ConflictResolution, MoveRecord, OpOutcome, TransferControl, TransferItem,
     TransferKind, TransferProgress, UndoEntry,
@@ -495,8 +496,8 @@ fn batch_conflict_resolution_supports_skip_apply_to_all_cancel_and_same_dir_guar
             VecDeque::new(),
             progress,
             TransferItem {
-                src: left.join("a.txt"),
-                dst_dir: left.clone(),
+                src: Location::Local(left.join("a.txt")),
+                dst_dir: Location::Local(left.clone()),
             },
             TransferControl::new(),
             LiveOpProgress {
@@ -512,8 +513,8 @@ fn batch_conflict_resolution_supports_skip_apply_to_all_cancel_and_same_dir_guar
         s.finish_op_outcome(
             OpOutcome::Conflict(ConflictInfo {
                 kind: TransferKind::Copy,
-                src: left.join("a.txt"),
-                dst_dir: left.clone(),
+                src: Location::Local(left.join("a.txt")),
+                dst_dir: Location::Local(left.clone()),
                 target_name: "a.txt".to_owned(),
                 allow_overwrite: false,
             }),
@@ -590,8 +591,8 @@ fn undo_history_enforces_cap_records_safe_mixed_batch_moves_and_clears_redo_on_m
         s.finish_op_outcome(
             OpOutcome::Transferred {
                 kind: TransferKind::Copy,
-                src: e.clone(),
-                dst: right.join("e 2.txt"),
+                src: Location::Local(e.clone()),
+                dst: Location::Local(right.join("e 2.txt")),
                 overwritten: false,
             },
             tx,
@@ -869,8 +870,8 @@ fn trigger_undo_retention_policy_handles_collision_retry_stale_drop_partial_batc
 
     rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: left.join("x"),
-        dst_dir: right.clone(),
+        src: Location::Local(left.join("x")),
+        dst_dir: Location::Local(right.clone()),
         target_name: "x".to_owned(),
         allow_overwrite: true,
     }));
@@ -999,8 +1000,8 @@ fn standard_undo_state_tracks_history_titles_and_disables_when_empty_busy_or_mod
 
     rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Move,
-        src: right.join("notes.md"),
-        dst_dir: left.clone(),
+        src: Location::Local(right.join("notes.md")),
+        dst_dir: Location::Local(left.clone()),
         target_name: "notes.md".to_owned(),
         allow_overwrite: true,
     }));
@@ -1055,8 +1056,8 @@ fn active_op_delayed_reveal_stale_op_id_and_live_progress_updates() {
         VecDeque::new(),
         batch,
         TransferItem {
-            src: left.join("archive.iso"),
-            dst_dir: right.clone(),
+            src: Location::Local(left.join("archive.iso")),
+            dst_dir: Location::Local(right.clone()),
         },
         control,
         live,
@@ -1161,8 +1162,8 @@ fn cancel_active_op_and_cancelled_outcome_discard_remaining_refresh_panes_and_pr
     remaining.push_back(QueuedTransfer {
         kind: TransferKind::Move,
         item: TransferItem {
-            src: left.join("c.txt"),
-            dst_dir: right.clone(),
+            src: Location::Local(left.join("c.txt")),
+            dst_dir: Location::Local(right.clone()),
         },
     });
     rt.state.active_op = Some(ActiveOp::for_transfer(
@@ -1170,8 +1171,8 @@ fn cancel_active_op_and_cancelled_outcome_discard_remaining_refresh_panes_and_pr
         remaining,
         batch,
         TransferItem {
-            src: left.join("b.txt"),
-            dst_dir: right.clone(),
+            src: Location::Local(left.join("b.txt")),
+            dst_dir: Location::Local(right.clone()),
         },
         control.clone(),
         LiveOpProgress {
@@ -1216,8 +1217,8 @@ fn cancel_active_op_and_cancelled_outcome_discard_remaining_refresh_panes_and_pr
     race_remaining.push_back(QueuedTransfer {
         kind: TransferKind::Move,
         item: TransferItem {
-            src: left.join("c.txt"),
-            dst_dir: right.clone(),
+            src: Location::Local(left.join("c.txt")),
+            dst_dir: Location::Local(right.clone()),
         },
     });
     rt.state.active_op = Some(ActiveOp::for_transfer(
@@ -1225,8 +1226,8 @@ fn cancel_active_op_and_cancelled_outcome_discard_remaining_refresh_panes_and_pr
         race_remaining,
         race_batch,
         TransferItem {
-            src: left.join("b.txt"),
-            dst_dir: right.clone(),
+            src: Location::Local(left.join("b.txt")),
+            dst_dir: Location::Local(right.clone()),
         },
         race_control,
         LiveOpProgress {
@@ -1245,8 +1246,8 @@ fn cancel_active_op_and_cancelled_outcome_discard_remaining_refresh_panes_and_pr
         s.finish_op_outcome(
             OpOutcome::Transferred {
                 kind: TransferKind::Move,
-                src: left.join("b.txt"),
-                dst: right.join("b.txt"),
+                src: Location::Local(left.join("b.txt")),
+                dst: Location::Local(right.join("b.txt")),
                 overwritten: false,
             },
             tx,

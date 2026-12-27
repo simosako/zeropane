@@ -13,6 +13,7 @@ mod menu;
 mod ops;
 mod pane;
 mod preview;
+mod remote_ops;
 mod scenes;
 mod ssh;
 mod state_store;

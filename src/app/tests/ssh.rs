@@ -9,7 +9,8 @@ use crate::location::{Location, ParsedSshLocation, RemotePath, SshTarget, parse_
 use crate::pane::{PaneLoadState, PaneSide};
 use crate::preview::{DirSizeDisplay, PreviewContent, PreviewState};
 use crate::ssh::config::SshHostEntry;
-use crate::ssh::session::{RemoteFsBackend, RemoteStatKind};
+use crate::ssh::session::{RemoteFsBackend, RemoteFsError, RemoteStatKind};
+use crate::ssh::sftp::{SftpAttrs, SftpRawEntry};
 
 use super::*;
 
@@ -131,6 +132,93 @@ impl RemoteFsBackend for MockRemoteBackend {
             .get(remote)
             .cloned()
             .unwrap_or_else(|| Err("No such file or directory".to_owned()))
+    }
+
+    fn lstat(&self, _remote: &RemotePath) -> Result<Option<SftpAttrs>, String> {
+        Ok(None)
+    }
+
+    fn read_dir_raw(
+        &self,
+        _remote: &RemotePath,
+        _is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Vec<SftpRawEntry>, RemoteFsError> {
+        Ok(Vec::new())
+    }
+
+    fn mkdir(&self, _remote: &RemotePath, _permissions: Option<u32>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn remove_file(&self, _remote: &RemotePath) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn rmdir(&self, _remote: &RemotePath) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn rename(&self, _old: &RemotePath, _new: &RemotePath, _overwrite: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn setstat_best_effort(&self, _remote: &RemotePath, _attrs: SftpAttrs) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn readlink(&self, _remote: &RemotePath) -> Result<String, String> {
+        Err("No such symlink".to_owned())
+    }
+
+    fn symlink(&self, _target_path: &str, _link: &RemotePath) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn upload_file(
+        &self,
+        _local_src: &std::path::Path,
+        _remote_dst: &RemotePath,
+        _attrs: SftpAttrs,
+        _exclusive: bool,
+        _is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        _on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError> {
+        Ok(0)
+    }
+
+    fn download_file(
+        &self,
+        _remote_src: &RemotePath,
+        _local_dst: &std::path::Path,
+        _known_size: Option<u64>,
+        _is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        _on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError> {
+        Ok(0)
+    }
+
+    fn copy_remote_file_same_host(
+        &self,
+        _src: &RemotePath,
+        _dst: &RemotePath,
+        _total_bytes: u64,
+        _dst_attrs: SftpAttrs,
+        _is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        _on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError> {
+        Ok(0)
+    }
+
+    fn copy_remote_file_cross_host(
+        &self,
+        _src: &RemotePath,
+        _dst: &RemotePath,
+        _known_size: Option<u64>,
+        _dst_attrs: SftpAttrs,
+        _is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        _on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError> {
+        Ok(0)
     }
 
     fn active_targets(&self) -> Vec<SshTarget> {
@@ -509,7 +597,7 @@ fn ssh_session_lifecycle_preserves_quick_look_shadow_and_persists_local_only() {
 }
 
 #[test]
-fn remote_phase1_guards_refuse_mutations_and_local_only_actions_while_keeping_copy_path() {
+fn remote_local_only_guards_keep_macos_actions_disabled_while_keeping_copy_path() {
     let (_ws, left, right, backend, host) = setup_remote_fixture();
     let mut state = real_dir_state(&left, &right);
     state.set_remote_backend(Arc::new(backend.clone()));
@@ -535,65 +623,22 @@ fn remote_phase1_guards_refuse_mutations_and_local_only_actions_while_keeping_co
         ..Mods::default()
     };
 
-    // Mutating operations refused on remote pane with clear notice.
-    send_key(&mut rt, Key::Function(2), Mods::default());
-    assert!(rt.state.rename.is_none());
-    assert!(
-        rt.state
-            .status_notice
-            .as_deref()
-            .is_some_and(|n| n.contains("read-only SSH"))
-    );
-
-    send_key(&mut rt, Key::Function(7), Mods::default());
-    assert!(rt.state.new_folder.is_none());
-
-    send_key(&mut rt, Key::Function(5), Mods::default());
-    assert!(rt.state.active_op.is_none());
-    assert!(
-        rt.state
-            .status_notice
-            .as_deref()
-            .is_some_and(|n| n.contains("read-only SSH"))
-    );
-
-    send_key(&mut rt, Key::Function(6), Mods::default());
-    assert!(rt.state.active_op.is_none());
-
-    send_key(&mut rt, Key::Function(8), Mods::default());
-    assert!(rt.state.active_op.is_none());
-
-    send_key(&mut rt, Key::Command('c'), cmd);
-    assert!(
-        rt.state
-            .status_notice
-            .as_deref()
-            .is_some_and(|n| n.contains("read-only SSH"))
-    );
-
-    rt.update(|s, tx| s.paste_from_clipboard(TransferKind::Copy, tx));
-    assert!(
-        rt.state
-            .status_notice
-            .as_deref()
-            .is_some_and(|n| n.contains("read-only SSH"))
-    );
-
+    // Local-only macOS actions remain cleanly refused on remote panes.
     rt.update(|s, tx| s.trigger_compress_selected(tx));
     assert!(rt.state.active_op.is_none());
-
-    // Drag-and-drop refused from and onto remote pane.
     assert!(
         rt.state
-            .build_row_drag_payload(PaneSide::Left, syslog_idx)
-            .is_none()
+            .status_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("local folders"))
     );
+
+    // External Finder drop-in onto a remote pane remains rejected in Phase 2.
     assert!(!rt.state.accepts_external_drop_target(
         &[right.join("right.txt")],
         &DropTarget::Pane(PaneSide::Left)
     ));
 
-    // Local-only actions refused on remote pane.
     send_key(&mut rt, Key::Command('r'), cmd_alt);
     assert!(rt.state.last_finder_launch.is_none());
     assert!(
@@ -630,21 +675,7 @@ fn remote_phase1_guards_refuse_mutations_and_local_only_actions_while_keeping_co
             .is_some_and(|n| n.contains("local folders"))
     );
 
-    // Local -> Remote transfer (from Right local pane to Left SSH pane) is also refused!
-    rt.state.active = PaneSide::Right;
-    let right_file_idx = entry_index(&rt.state.right, "right.txt");
-    rt.state.right.select_index(right_file_idx);
-    send_key(&mut rt, Key::Function(5), Mods::default());
-    assert!(rt.state.active_op.is_none());
-    assert!(
-        rt.state
-            .status_notice
-            .as_deref()
-            .is_some_and(|n| n.contains("read-only SSH"))
-    );
-
-    // Plain-text Copy Path (`⌥⌘C`) WORKS on remote pane and copies remote POSIX path!
-    rt.state.active = PaneSide::Left;
+    // Plain-text Copy Path (`⌥⌘C`) continues working on remote panes.
     let mem = rune::clipboard::memory();
     rt.use_clipboard(&mem);
     send_key(&mut rt, Key::Command('c'), cmd_alt);
@@ -654,31 +685,402 @@ fn remote_phase1_guards_refuse_mutations_and_local_only_actions_while_keeping_co
     );
     assert!(mem.content().expect("clipboard").files().is_empty());
 
-    // Remote context menus expose only supported Phase 1 actions + Disconnect.
+    assert_eq!(rt.state.left.ssh_target(), Some(&host));
+}
+
+#[test]
+fn remote_rename_new_folder_and_cross_pane_transfers_skip_local_undo_stack() {
+    use crate::remote_ops::test_virtual_fs::VirtualRemoteFs;
+
+    let (_ws, left, right) = temp_workspace("ssh-phase2-ops");
+    std::fs::write(left.join("upload.txt"), b"from-local").expect("write upload.txt");
+
+    let vfs = VirtualRemoteFs::new();
+    let host = SshTarget::new("prod-web");
+    vfs.add_host(host.clone(), "/home/deploy");
+    let remote_dir = RemotePath::new(host.clone(), "/home/deploy");
+    vfs.put_file(&remote_dir.join("server.txt"), b"from-remote", 0o644, None);
+    vfs.put_dir(&remote_dir.join("sub"));
+    vfs.put_file(&remote_dir.join("sub/nested.txt"), b"nested", 0o644, None);
+
+    let mut state = real_dir_state(&left, &right);
+    state.set_remote_backend(Arc::new(vfs.clone()));
+    let mut rt = runtime_with_keys(state);
+
+    // Connect Right pane to prod-web:/home/deploy (Left stays local).
+    let parsed = parse_ssh_uri("ssh://prod-web/home/deploy").expect("parse");
+    rt.update(|s, tx| s.connect_ssh_pane(PaneSide::Right, parsed, tx));
+
+    // 1. F5 uploads upload.txt from Left (local) to Right (remote) without touching undo_stack.
+    let upload_idx = entry_index(&rt.state.left, "upload.txt");
+    rt.state.left.select_index(upload_idx);
+    send_key(&mut rt, Key::Function(5), Mods::default());
+    assert_eq!(
+        vfs.read_file(&remote_dir.join("upload.txt")).as_deref(),
+        Some(b"from-local".as_slice())
+    );
+    assert!(rt.state.undo_stack.is_empty());
+
+    // 2. Switch to Right (remote): F2 renames server.txt -> app.txt (updates listing, no undo).
+    send_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(rt.state.active, PaneSide::Right);
+    let server_idx = entry_index(&rt.state.right, "server.txt");
+    rt.state.right.select_index(server_idx);
+    send_key(&mut rt, Key::Function(2), Mods::default());
+    assert!(rt.state.rename.is_some());
+
+    // Colliding rename keeps editor open with error.
+    rt.update(|s, tx| {
+        s.rename_edit = rune::TextEdit::new("upload.txt".to_owned());
+        assert!(!s.submit_rename(tx));
+    });
+    assert!(rt.state.rename.is_some());
+
+    rt.update(|s, tx| {
+        s.rename_edit = rune::TextEdit::new("app.txt".to_owned());
+        assert!(s.submit_rename(tx));
+    });
+    assert!(rt.state.rename.is_none());
+    assert!(!vfs.node_exists(&remote_dir.join("server.txt")));
+    assert!(vfs.node_exists(&remote_dir.join("app.txt")));
+    assert_eq!(
+        rt.state.right.selected_entry().map(|e| e.name.as_str()),
+        Some("app.txt")
+    );
+    assert!(rt.state.undo_stack.is_empty());
+
+    // 3. F7 creates a new remote folder with unique default name and selects it (no undo).
+    send_key(&mut rt, Key::Function(7), Mods::default());
+    assert!(rt.state.new_folder.is_some());
+    assert_eq!(rt.state.new_folder_edit.text, "untitled folder");
+    rt.update(|s, tx| {
+        s.new_folder_edit = rune::TextEdit::new("releases".to_owned());
+        assert!(s.submit_new_folder(tx));
+    });
+    assert!(rt.state.new_folder.is_none());
+    assert!(vfs.node_exists(&remote_dir.join("releases")));
+    assert_eq!(
+        rt.state.right.selected_entry().map(|e| e.name.as_str()),
+        Some("releases")
+    );
+    assert!(rt.state.undo_stack.is_empty());
+
+    // 4. F6 downloads app.txt from Right (remote) to Left (local) and removes remote source.
+    let app_idx = entry_index(&rt.state.right, "app.txt");
+    rt.state.right.select_index(app_idx);
+    send_key(&mut rt, Key::Function(6), Mods::default());
+    assert_eq!(
+        std::fs::read(left.join("app.txt")).expect("read downloaded"),
+        b"from-remote"
+    );
+    assert!(!vfs.node_exists(&remote_dir.join("app.txt")));
+    assert!(rt.state.undo_stack.is_empty());
+}
+
+#[test]
+fn remote_permanent_delete_banner_requires_d_ignores_return_and_cancels_on_escape() {
+    use crate::remote_ops::test_virtual_fs::VirtualRemoteFs;
+
+    let (_ws, left, right) = temp_workspace("ssh-delete-banner");
+    let vfs = VirtualRemoteFs::new();
+    let host = SshTarget::new("prod-web");
+    vfs.add_host(host.clone(), "/home/deploy");
+    let remote_dir = RemotePath::new(host.clone(), "/home/deploy");
+    vfs.put_file(&remote_dir.join("alpha.txt"), b"a", 0o644, None);
+    vfs.put_file(&remote_dir.join("beta.txt"), b"b", 0o644, None);
+    vfs.put_file(&remote_dir.join("keep_dir/file.txt"), b"safe", 0o644, None);
+    vfs.put_symlink(&remote_dir.join("dir_sym"), "/home/deploy/keep_dir");
+
+    let mut state = real_dir_state(&left, &right);
+    state.set_remote_backend(Arc::new(vfs.clone()));
+    let mut rt = runtime_with_keys(state);
+
+    let parsed = parse_ssh_uri("ssh://prod-web/home/deploy").expect("parse");
+    rt.update(|s, tx| s.connect_ssh_pane(PaneSide::Left, parsed, tx));
+
+    // Open Quick Look on alpha.txt so we also verify deletion closes Quick Look.
+    let alpha_idx = entry_index(&rt.state.left, "alpha.txt");
+    rt.state.left.select_index(alpha_idx);
+    send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+    assert!(rt.state.preview.is_some());
+
+    // Pressing F8 opens inline permanent-delete banner without deleting immediately.
+    send_key(&mut rt, Key::Function(8), Mods::default());
+    assert!(rt.state.pending_remote_delete.is_some());
+    assert!(vfs.node_exists(&remote_dir.join("alpha.txt")));
+    assert!(!rt.state.can_mutate());
+    assert_eq!(
+        rt.state.standard_undo_state().undo,
+        rune::StandardUndoItem::disabled()
+    );
+
+    // Pressing Return MUST NOT confirm deletion; navigation and popovers are blocked too!
+    send_key(&mut rt, Key::Enter, Mods::default());
+    send_key(&mut rt, Key::Down, Mods::default());
+    send_key(&mut rt, Key::Command('b'), Mods::CMD);
+    assert!(rt.state.pending_remote_delete.is_some());
+    assert!(rt.state.bookmarks_popover.is_none());
+    assert!(vfs.node_exists(&remote_dir.join("alpha.txt")));
+
+    // Pressing Escape dismisses cleanly without deleting.
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.pending_remote_delete.is_none());
+    assert!(vfs.node_exists(&remote_dir.join("alpha.txt")));
+
+    // Cmd+Backspace opens banner again; pressing D confirms permanent deletion and closes Quick Look.
+    send_key(&mut rt, Key::Backspace, Mods::CMD);
+    assert!(rt.state.pending_remote_delete.is_some());
+    send_key(&mut rt, Key::Text("d".to_owned()), Mods::default());
+    assert!(rt.state.pending_remote_delete.is_none());
+    assert!(!vfs.node_exists(&remote_dir.join("alpha.txt")));
+    assert!(rt.state.preview.is_none());
+    assert!(rt.state.undo_stack.is_empty());
+
+    // Multi-select beta.txt + dir_sym -> F8 -> D deletes both without touching symlink target!
+    let beta_idx = entry_index(&rt.state.left, "beta.txt");
+    let sym_idx = entry_index(&rt.state.left, "dir_sym");
+    rt.state.left.select_index(beta_idx);
+    rt.state.left.toggle_selection_at(sym_idx);
+    send_key(&mut rt, Key::Function(8), Mods::default());
+    assert_eq!(
+        rt.state
+            .pending_remote_delete
+            .as_ref()
+            .map(|p| p.targets.len()),
+        Some(2)
+    );
+    send_key(&mut rt, Key::Text("D".to_owned()), Mods::default());
+    assert!(!vfs.node_exists(&remote_dir.join("beta.txt")));
+    assert!(!vfs.node_exists(&remote_dir.join("dir_sym")));
+    assert!(vfs.node_exists(&remote_dir.join("keep_dir/file.txt")));
+}
+
+#[test]
+fn remote_clipboard_handles_local_to_remote_remote_to_local_remote_to_remote_and_precedence() {
+    use crate::remote_ops::test_virtual_fs::VirtualRemoteFs;
+
+    let (_ws, left, right) = temp_workspace("ssh-clipboard");
+    std::fs::write(left.join("local_note.txt"), b"local-body").expect("write local_note");
+
+    let vfs = VirtualRemoteFs::new();
+    let host_a = SshTarget::new("alpha");
+    let host_b = SshTarget::new("beta");
+    vfs.add_host(host_a.clone(), "/src");
+    vfs.add_host(host_b.clone(), "/dst");
+    let dir_a = RemotePath::new(host_a.clone(), "/src");
+    let dir_b = RemotePath::new(host_b.clone(), "/dst");
+    vfs.put_file(&dir_a.join("remote_a.txt"), b"remote-body", 0o644, None);
+
+    let mut state = real_dir_state(&left, &right);
+    state.set_remote_backend(Arc::new(vfs.clone()));
+    let mem = rune::clipboard::memory();
+    let mut rt = runtime_with_keys(state);
+    rt.use_clipboard(&mem);
+
+    let parsed_a = parse_ssh_uri("ssh://alpha/src").expect("parse a");
+    rt.update(|s, tx| s.connect_ssh_pane(PaneSide::Right, parsed_a, tx));
+
+    // 1. Local Cmd+C -> switch to Remote Right -> Cmd+V uploads local_note.txt.
+    let local_idx = entry_index(&rt.state.left, "local_note.txt");
+    rt.state.left.select_index(local_idx);
+    send_key(&mut rt, Key::Command('c'), Mods::CMD);
+    assert!(rt.state.remote_clipboard.is_none());
+    assert_eq!(mem.content().expect("clip").files().len(), 1);
+
+    send_key(&mut rt, Key::Tab, Mods::default());
+    send_key(&mut rt, Key::Command('v'), Mods::CMD);
+    rt.frame(0.0);
+    assert_eq!(
+        vfs.read_file(&dir_a.join("local_note.txt")).as_deref(),
+        Some(b"local-body".as_slice())
+    );
+
+    // 2. Remote Cmd+C stores remote path AND clears system clipboard file URLs so precedence
+    // switches cleanly to remote_a.txt -> Cmd+V in Local Left downloads remote_a.txt!
+    let rem_idx = entry_index(&rt.state.right, "remote_a.txt");
+    rt.state.right.select_index(rem_idx);
+    send_key(&mut rt, Key::Command('c'), Mods::CMD);
+    assert_eq!(
+        rt.state
+            .remote_clipboard
+            .as_ref()
+            .map(|c| c.items.as_slice()),
+        Some(std::slice::from_ref(&dir_a.join("remote_a.txt")))
+    );
+    assert!(mem.content().expect("clip").files().is_empty());
+
+    send_key(&mut rt, Key::Tab, Mods::default());
+    send_key(&mut rt, Key::Command('v'), Mods::CMD);
+    rt.frame(0.0);
+    assert_eq!(
+        std::fs::read(left.join("remote_a.txt")).expect("read downloaded clip"),
+        b"remote-body"
+    );
+
+    // 3. Remote-to-Remote paste (Alt+Cmd+V Move Items Here) into beta:/dst moves remote_a.txt!
+    let parsed_b = parse_ssh_uri("ssh://beta/dst").expect("parse b");
+    rt.update(|s, tx| s.connect_ssh_pane(PaneSide::Left, parsed_b, tx));
+    send_key(&mut rt, Key::Command('v'), Mods::CMD | Mods::ALT);
+    rt.frame(0.0);
+    assert_eq!(
+        vfs.read_file(&dir_b.join("remote_a.txt")).as_deref(),
+        Some(b"remote-body".as_slice())
+    );
+    assert!(!vfs.node_exists(&dir_a.join("remote_a.txt")));
+
+    // 4. Subsequent external/local system clipboard file URLs take precedence over remote clipboard.
+    mem.set_content(
+        rune::ClipboardContent::new("local_note.txt").with_files([left.join("local_note.txt")]),
+    );
+    send_key(&mut rt, Key::Command('v'), Mods::CMD);
+    rt.frame(0.0);
+    assert_eq!(
+        vfs.read_file(&dir_b.join("local_note.txt")).as_deref(),
+        Some(b"local-body".as_slice())
+    );
+    assert!(rt.state.remote_clipboard.is_none());
+}
+
+#[test]
+fn remote_context_menus_expose_phase2_mutations_delete_permanently_and_disable_when_busy() {
+    let (_ws, left, right, backend, _host) = setup_remote_fixture();
+    let mut state = real_dir_state(&left, &right);
+    state.set_remote_backend(Arc::new(backend));
+    let mut rt = runtime_with_keys(state);
+
+    let parsed = parse_ssh_uri("ssh://prod-web/var/log").expect("parse uri");
+    rt.update(|s, tx| s.connect_ssh_pane(PaneSide::Left, parsed, tx));
+    let syslog_idx = entry_index(&rt.state.left, "syslog");
+    rt.state.left.select_index(syslog_idx);
+
+    // 1. Single remote entry menu exposes Rename, Copy/Move to Opposite, Copy, Copy Path,
+    // destructive Delete Permanently, Quick Look, Refresh, Disconnect — omitting local-only items.
     let entry_menu = rt
         .state
         .build_entry_context_menu(&rt.state.left.entries[syslog_idx]);
-    assert!(entry_menu.find("quick-look").is_some());
+    assert!(entry_menu.find("rename").is_some_and(|i| i.is_enabled()));
+    assert!(
+        entry_menu
+            .find("copy-opposite")
+            .is_some_and(|i| i.is_enabled())
+    );
+    assert!(
+        entry_menu
+            .find("move-opposite")
+            .is_some_and(|i| i.is_enabled())
+    );
+    assert!(entry_menu.find("copy-clipboard").is_some());
     assert!(entry_menu.find("copy-path").is_some());
+    assert_eq!(
+        entry_menu
+            .find("trash")
+            .map(|i| (i.title(), i.is_enabled(), i.is_destructive())),
+        Some(("Delete Permanently", true, true))
+    );
+    assert!(entry_menu.find("quick-look").is_some());
+    assert!(entry_menu.find("refresh").is_some());
     assert!(entry_menu.find("disconnect-ssh").is_some());
-    assert!(entry_menu.find("rename").is_none());
-    assert!(entry_menu.find("trash").is_none());
+    // Local-only actions remain omitted on remote panes.
+    assert!(entry_menu.find("compress").is_none());
+    assert!(entry_menu.find("extract").is_none());
     assert!(entry_menu.find("reveal-in-finder").is_none());
     assert!(entry_menu.find("open-terminal-entry").is_none());
     assert!(entry_menu.find("calculate-size").is_none());
 
-    let pane_menu = rt.state.build_pane_context_menu(PaneSide::Left, 1);
-    assert!(pane_menu.find("copy-pane-path").is_some());
-    assert!(pane_menu.find("refresh").is_some());
-    assert!(pane_menu.find("disconnect-ssh").is_some());
-    assert!(pane_menu.find("new-folder").is_none());
-    assert!(pane_menu.find("paste-copy").is_none());
-    assert!(pane_menu.find("open-finder-pane").is_none());
-    assert!(pane_menu.find("open-terminal-pane").is_none());
-    assert!(pane_menu.find("calculate-folder-size").is_none());
+    // 2. Multi-selection remote menu exposes batch mutations + Delete N Items Permanently.
+    let batch_menu = rt.state.build_batch_context_menu(3);
+    assert!(
+        batch_menu
+            .find("copy-opposite")
+            .is_some_and(|i| i.is_enabled())
+    );
+    assert!(
+        batch_menu
+            .find("move-opposite")
+            .is_some_and(|i| i.is_enabled())
+    );
+    assert!(batch_menu.find("copy-clipboard").is_some());
+    assert!(batch_menu.find("copy-path").is_some());
+    assert_eq!(
+        batch_menu
+            .find("trash")
+            .map(|i| (i.title(), i.is_enabled(), i.is_destructive())),
+        Some(("Delete 3 Items Permanently", true, true))
+    );
+    assert!(batch_menu.find("clear-selection").is_some());
+    assert!(batch_menu.find("compress").is_none());
+    assert!(batch_menu.find("reveal-in-finder").is_none());
 
-    // Cleanly keep compiler happy on host binding.
-    assert_eq!(rt.state.left.ssh_target(), Some(&host));
+    // 3. Empty remote pane menu exposes New Folder…, Paste / Move Items Here, Refresh, Disconnect.
+    let pane_menu_empty = rt.state.build_pane_context_menu(PaneSide::Left, 0);
+    assert!(
+        pane_menu_empty
+            .find("new-folder")
+            .is_some_and(|i| i.is_enabled())
+    );
+    assert!(
+        pane_menu_empty
+            .find("paste-copy")
+            .is_some_and(|i| !i.is_enabled())
+    );
+    assert!(pane_menu_empty.find("open-finder-pane").is_none());
+    assert!(pane_menu_empty.find("open-terminal-pane").is_none());
+    assert!(pane_menu_empty.find("calculate-folder-size").is_none());
+
+    let pane_menu_paste = rt.state.build_pane_context_menu(PaneSide::Left, 2);
+    assert!(
+        pane_menu_paste
+            .find("paste-copy")
+            .is_some_and(|i| i.is_enabled() && i.title() == "Paste 2 Items")
+    );
+    assert!(
+        pane_menu_paste
+            .find("paste-move")
+            .is_some_and(|i| i.is_enabled() && i.title() == "Move 2 Items Here")
+    );
+
+    // 4. While permanent-delete confirmation banner is open, mutating items are disabled.
+    send_key(&mut rt, Key::Function(8), Mods::default());
+    assert!(rt.state.pending_remote_delete.is_some());
+    let guarded = rt
+        .state
+        .build_entry_context_menu(&rt.state.left.entries[syslog_idx]);
+    assert!(guarded.find("rename").is_some_and(|i| !i.is_enabled()));
+    assert!(
+        guarded
+            .find("copy-opposite")
+            .is_some_and(|i| !i.is_enabled())
+    );
+    assert!(guarded.find("trash").is_some_and(|i| !i.is_enabled()));
+    let guarded_pane = rt.state.build_pane_context_menu(PaneSide::Left, 1);
+    assert!(
+        guarded_pane
+            .find("new-folder")
+            .is_some_and(|i| !i.is_enabled())
+    );
+    assert!(
+        guarded_pane
+            .find("paste-copy")
+            .is_some_and(|i| !i.is_enabled())
+    );
+    rt.state.cancel_remote_delete();
+
+    // 5. Local opposite pane enables Copy/Move to Opposite Pane when targeting a remote pane.
+    rt.state.active = PaneSide::Right;
+    let right_idx = entry_index(&rt.state.right, "right.txt");
+    let local_menu = rt
+        .state
+        .build_entry_context_menu(&rt.state.right.entries[right_idx]);
+    assert!(
+        local_menu
+            .find("copy-opposite")
+            .is_some_and(|i| i.is_enabled())
+    );
+    assert!(
+        local_menu
+            .find("move-opposite")
+            .is_some_and(|i| i.is_enabled())
+    );
 }
 
 #[test]

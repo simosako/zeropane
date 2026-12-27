@@ -160,10 +160,11 @@ impl AppState {
         }
     }
 
-    /// Returns `true` when file-mutating actions are allowed (no busy operation or conflict banner).
+    /// Returns `true` when file-mutating actions are allowed (no busy operation, conflict banner,
+    /// or permanent-delete confirmation banner).
     #[must_use]
     pub const fn can_mutate(&self) -> bool {
-        self.active_op.is_none() && self.pending_conflict.is_none()
+        self.active_op.is_none() && !self.has_modal_banner()
     }
 
     /// Builds a native macOS context menu for a single non-parent entry row.
@@ -180,6 +181,12 @@ impl AppState {
             "Quick Look"
         };
 
+        let can_transfer_opposite = can_mutate
+            && !matches!(
+                self.pane(self.active.opposite()).load_state,
+                PaneLoadState::Error(_)
+            );
+
         if entry.is_remote() {
             let mut menu = PopupMenu::new();
             if entry.kind == EntryKind::Directory || entry.is_symlink {
@@ -187,13 +194,29 @@ impl AppState {
             }
             return menu
                 .item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")))
+                .separator()
+                .item(popup_item(CTX_RENAME, "Rename", Some("f2")).enabled(can_mutate))
+                .item(
+                    popup_item(CTX_COPY_OPPOSITE, "Copy to Opposite Pane", Some("f5"))
+                        .enabled(can_transfer_opposite),
+                )
+                .item(
+                    popup_item(CTX_MOVE_OPPOSITE, "Move to Opposite Pane", Some("f6"))
+                        .enabled(can_transfer_opposite),
+                )
+                .item(popup_item(CTX_COPY_CLIPBOARD, "Copy", Some("cmd+c")))
                 .item(popup_item(CTX_COPY_PATH, "Copy Path", Some("alt+cmd+c")))
+                .separator()
+                .item(
+                    popup_item(CTX_TRASH, "Delete Permanently", Some("cmd+backspace"))
+                        .enabled(can_mutate)
+                        .destructive(true),
+                )
                 .separator()
                 .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
                 .item(popup_item(CTX_DISCONNECT_SSH, "Disconnect", None));
         }
 
-        let can_transfer_opposite = can_mutate && !self.pane(self.active.opposite()).is_remote();
         let mut menu = PopupMenu::new()
             .item(popup_item(CTX_OPEN, "Open", Some("enter")))
             .item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")));
@@ -244,13 +267,51 @@ impl AppState {
     /// Builds a native macOS context menu for an active multi-selection of `count` entries.
     #[must_use]
     pub fn build_batch_context_menu(&self, count: usize) -> PopupMenu {
+        let can_mutate = self.can_mutate();
+        let can_transfer_opposite = can_mutate
+            && !matches!(
+                self.pane(self.active.opposite()).load_state,
+                PaneLoadState::Error(_)
+            );
+
         if self.active_pane().is_remote() {
             return PopupMenu::new()
+                .item(
+                    popup_item(
+                        CTX_COPY_OPPOSITE,
+                        format!("Copy {count} Items to Opposite Pane"),
+                        Some("f5"),
+                    )
+                    .enabled(can_transfer_opposite),
+                )
+                .item(
+                    popup_item(
+                        CTX_MOVE_OPPOSITE,
+                        format!("Move {count} Items to Opposite Pane"),
+                        Some("f6"),
+                    )
+                    .enabled(can_transfer_opposite),
+                )
+                .item(popup_item(
+                    CTX_COPY_CLIPBOARD,
+                    format!("Copy {count} Items"),
+                    Some("cmd+c"),
+                ))
                 .item(popup_item(
                     CTX_COPY_PATH,
                     format!("Copy {count} Paths"),
                     Some("alt+cmd+c"),
                 ))
+                .separator()
+                .item(
+                    popup_item(
+                        CTX_TRASH,
+                        format!("Delete {count} Items Permanently"),
+                        Some("cmd+backspace"),
+                    )
+                    .enabled(can_mutate)
+                    .destructive(true),
+                )
                 .separator()
                 .item(popup_item(
                     CTX_CLEAR_SELECTION,
@@ -261,8 +322,6 @@ impl AppState {
                 .item(popup_item(CTX_DISCONNECT_SSH, "Disconnect", None));
         }
 
-        let can_mutate = self.can_mutate();
-        let can_transfer_opposite = can_mutate && !self.pane(self.active.opposite()).is_remote();
         let has_dir_or_app = self
             .active_pane()
             .action_target_entries()
@@ -327,6 +386,8 @@ impl AppState {
     /// Builds a minimal safe context menu for the synthetic `..` parent directory row.
     #[must_use]
     pub fn build_parent_context_menu(&self, side: PaneSide) -> PopupMenu {
+        let can_create =
+            self.can_mutate() && !matches!(self.pane(side).load_state, PaneLoadState::Error(_));
         if self.pane(side).is_remote() {
             return PopupMenu::new()
                 .item(popup_item(
@@ -335,11 +396,13 @@ impl AppState {
                     Some("enter"),
                 ))
                 .separator()
+                .item(
+                    popup_item(CTX_NEW_FOLDER, "New Folder…", Some("cmd+shift+n"))
+                        .enabled(can_create),
+                )
                 .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
                 .item(popup_item(CTX_DISCONNECT_SSH, "Disconnect", None));
         }
-        let can_create =
-            self.can_mutate() && !matches!(self.pane(side).load_state, PaneLoadState::Error(_));
         PopupMenu::new()
             .item(popup_item(
                 CTX_OPEN_PARENT,
@@ -378,9 +441,29 @@ impl AppState {
                     .checked(sort.direction == SortDirection::Descending),
             );
 
+        let readable = !matches!(self.pane(side).load_state, PaneLoadState::Error(_));
+        let can_mutate = self.can_mutate();
+        let can_create = can_mutate && readable;
+        let can_paste = can_create && clipboard_file_count > 0;
+        let (paste_title, move_here_title) = match clipboard_file_count {
+            0 => ("Paste".to_owned(), "Move Items Here".to_owned()),
+            1 => ("Paste Item".to_owned(), "Move Item Here".to_owned()),
+            n => (format!("Paste {n} Items"), format!("Move {n} Items Here")),
+        };
+
         if self.pane(side).is_remote() {
             return PopupMenu::new()
+                .item(
+                    popup_item(CTX_NEW_FOLDER, "New Folder…", Some("cmd+shift+n"))
+                        .enabled(can_create),
+                )
                 .item(popup_item(CTX_COPY_PANE_PATH, "Copy Folder Path", None))
+                .separator()
+                .item(popup_item(CTX_PASTE_COPY, paste_title, Some("cmd+v")).enabled(can_paste))
+                .item(
+                    popup_item(CTX_PASTE_MOVE, move_here_title, Some("alt+cmd+v"))
+                        .enabled(can_paste),
+                )
                 .separator()
                 .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
                 .item(
@@ -391,16 +474,6 @@ impl AppState {
                 .separator()
                 .item(popup_item(CTX_DISCONNECT_SSH, "Disconnect", None));
         }
-
-        let readable = !matches!(self.pane(side).load_state, PaneLoadState::Error(_));
-        let can_mutate = self.can_mutate();
-        let can_create = can_mutate && readable;
-        let can_paste = can_create && clipboard_file_count > 0;
-        let (paste_title, move_here_title) = match clipboard_file_count {
-            0 => ("Paste".to_owned(), "Move Items Here".to_owned()),
-            1 => ("Paste Item".to_owned(), "Move Item Here".to_owned()),
-            n => (format!("Paste {n} Items"), format!("Move {n} Items Here")),
-        };
 
         PopupMenu::new()
             .item(
@@ -489,7 +562,14 @@ impl AppState {
 
         tx.read_clipboard(
             move |state: &mut AppState, content: &ClipboardContent, tx: &mut Tx| {
-                let clipboard_file_count = content.files().len();
+                let clipboard_file_count = if !content.files().is_empty() {
+                    content.files().len()
+                } else {
+                    state
+                        .remote_clipboard
+                        .as_ref()
+                        .map_or(0, |clip| clip.items.len())
+                };
                 let menu = state.build_pane_context_menu(side, clipboard_file_count);
                 tx.popup_menu(menu, press, move |s: &mut AppState, picked, tx: &mut Tx| {
                     if let Some(action_id) = picked {
@@ -544,7 +624,7 @@ impl AppState {
                 let _ = self.open_pane_in_finder(side, tx);
             }
             CTX_TRASH => {
-                self.trigger_trash_selected();
+                self.trigger_trash_selected(tx);
             }
             CTX_CLEAR_SELECTION => {
                 if self.pane_mut(side).clear_selection() {
@@ -726,6 +806,38 @@ impl AppState {
         }
     }
 
+    fn handle_remote_delete_key(&mut self, ev: &KeyEvent, no_mods: bool, tx: &mut Tx) -> bool {
+        if self.pending_remote_delete.is_none() {
+            return false;
+        }
+        if ev.mods.cmd {
+            let cmd_only = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+            if cmd_only
+                && (is_letter_key(&ev.key, tx.key_base(), 'q')
+                    || is_letter_key(&ev.key, tx.key_base(), 'w')
+                    || is_letter_key(&ev.key, tx.key_base(), 'm')
+                    || is_letter_key(&ev.key, tx.key_base(), 'h'))
+            {
+                return false;
+            }
+            return true;
+        }
+        self.clear_type_ahead();
+        match &ev.key {
+            Key::Text(s) if no_mods && s.eq_ignore_ascii_case("d") => {
+                self.confirm_remote_delete(tx);
+                true
+            }
+            Key::Escape if no_mods => {
+                self.cancel_remote_delete();
+                true
+            }
+            // Return and all other navigation/mutation keys are intentionally ignored so
+            // accidental Return presses cannot permanently erase remote data.
+            _ => true,
+        }
+    }
+
     fn handle_conflict_key(&mut self, ev: &KeyEvent, no_mods: bool, tx: &mut Tx) -> bool {
         let Some(conflict) = self.pending_conflict.as_ref() else {
             return false;
@@ -900,6 +1012,9 @@ impl AppState {
         let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
         let cmd_ctrl_only = ev.mods.cmd && ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
 
+        if self.pending_remote_delete.is_some() {
+            return self.handle_remote_delete_key(ev, no_mods, tx);
+        }
         if self.pending_conflict.is_some() {
             return self.handle_conflict_key(ev, no_mods, tx);
         }
@@ -1032,11 +1147,11 @@ impl AppState {
                 true
             }
             Key::Function(8) if no_mods => {
-                self.trigger_trash_selected();
+                self.trigger_trash_selected(tx);
                 true
             }
             Key::Backspace if cmd_only => {
-                self.trigger_trash_selected();
+                self.trigger_trash_selected(tx);
                 true
             }
             _ if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'c') => {

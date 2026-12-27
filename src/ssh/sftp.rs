@@ -1,9 +1,12 @@
-//! Pure-Rust SFTP v3 binary packet framing and read-only directory operations.
+//! Pure-Rust SFTP v3 binary packet framing, directory browsing, write primitives, OpenSSH
+//! extensions (`posix-rename@openssh.com`, `copy-data`), and bounded in-flight pipelined
+//! streaming.
 //!
 //! Speaks OpenSSH's SFTP v3 protocol over any `Read` + `Write` byte stream (such as the stdio
 //! pipes of `/usr/bin/ssh -s sftp` in production or an in-memory mock stream in unit tests) with
 //! zero external dependencies and `#![deny(unsafe_code)]`.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,20 +22,53 @@ pub const MAX_REMOTE_DIR_ENTRIES: usize = 20_000;
 /// SFTP protocol version negotiated with the server.
 pub const SFTP_PROTOCOL_VERSION: u32 = 3;
 
+/// Chunk size for bounded in-flight pipelined `SSH_FXP_READ` / `SSH_FXP_WRITE` transfers (32 KiB).
+pub const SFTP_PIPELINE_CHUNK_SIZE: usize = 32 * 1024;
+
+/// Maximum concurrent in-flight `READ` / `WRITE` requests per SFTP stream (12 × 32 KiB = 384 KiB).
+pub const SFTP_PIPELINE_WINDOW: usize = 12;
+
+/// Slice size per server-side `copy-data` request (16 MiB) so progress and cancellation stay responsive.
+pub const SFTP_COPY_DATA_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// OpenSSH extension name for atomic POSIX overwrite rename.
+pub const EXT_POSIX_RENAME: &str = "posix-rename@openssh.com";
+
+/// OpenSSH extension name for server-side file-to-file data copy.
+pub const EXT_COPY_DATA: &str = "copy-data";
+
 // SFTP v3 packet type identifiers.
 pub const SSH_FXP_INIT: u8 = 1;
 pub const SSH_FXP_VERSION: u8 = 2;
+pub const SSH_FXP_OPEN: u8 = 3;
 pub const SSH_FXP_CLOSE: u8 = 4;
-#[cfg(test)]
+pub const SSH_FXP_READ: u8 = 5;
+pub const SSH_FXP_WRITE: u8 = 6;
 pub const SSH_FXP_LSTAT: u8 = 7;
+pub const SSH_FXP_SETSTAT: u8 = 9;
 pub const SSH_FXP_OPENDIR: u8 = 11;
 pub const SSH_FXP_READDIR: u8 = 12;
+pub const SSH_FXP_REMOVE: u8 = 13;
+pub const SSH_FXP_MKDIR: u8 = 14;
+pub const SSH_FXP_RMDIR: u8 = 15;
 pub const SSH_FXP_REALPATH: u8 = 16;
 pub const SSH_FXP_STAT: u8 = 17;
+pub const SSH_FXP_RENAME: u8 = 18;
+pub const SSH_FXP_READLINK: u8 = 19;
+pub const SSH_FXP_SYMLINK: u8 = 20;
 pub const SSH_FXP_STATUS: u8 = 101;
 pub const SSH_FXP_HANDLE: u8 = 102;
+pub const SSH_FXP_DATA: u8 = 103;
 pub const SSH_FXP_NAME: u8 = 104;
 pub const SSH_FXP_ATTRS: u8 = 105;
+pub const SSH_FXP_EXTENDED: u8 = 200;
+
+// SFTP v3 OPEN pflags.
+pub const SSH_FXF_READ: u32 = 0x0000_0001;
+pub const SSH_FXF_WRITE: u32 = 0x0000_0002;
+pub const SSH_FXF_CREAT: u32 = 0x0000_0008;
+pub const SSH_FXF_TRUNC: u32 = 0x0000_0010;
+pub const SSH_FXF_EXCL: u32 = 0x0000_0020;
 
 // SFTP v3 status codes.
 pub const SSH_FX_OK: u32 = 0;
@@ -156,6 +192,19 @@ impl SftpAttrs {
         }
     }
 
+    /// Returns `true` when POSIX mode bits indicate a special non-regular entry (FIFO, socket,
+    /// block/char device) that cannot be safely copied over SFTP.
+    #[must_use]
+    pub const fn is_special_file(&self) -> bool {
+        match self.permissions {
+            Some(mode) => {
+                let kind = mode & S_IFMT;
+                kind != 0 && kind != S_IFREG && kind != S_IFDIR && kind != S_IFLNK
+            }
+            None => false,
+        }
+    }
+
     /// Converts the SFTP `mtime` Unix timestamp into a [`SystemTime`].
     #[must_use]
     pub fn modified_system_time(&self) -> Option<SystemTime> {
@@ -196,17 +245,26 @@ impl SftpRawEntry {
     }
 }
 
+/// Server-advertised SFTP extensions parsed during the `SSH_FXP_VERSION` handshake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SftpExtensions {
+    pub posix_rename: bool,
+    pub copy_data: bool,
+}
+
 /// Stateful SFTP v3 client operating over paired `Read` and `Write` streams.
 pub struct SftpClient<R, W> {
     reader: R,
     writer: W,
     next_request_id: u32,
+    extensions: SftpExtensions,
     #[cfg(test)]
     server_version: u32,
 }
 
 impl<R: Read, W: Write> SftpClient<R, W> {
-    /// Performs the SFTP v3 `INIT` / `VERSION` handshake on `(reader, writer)`.
+    /// Performs the SFTP v3 `INIT` / `VERSION` handshake on `(reader, writer)`, caching
+    /// server-advertised OpenSSH extension support (`posix-rename@openssh.com`, `copy-data`).
     pub fn connect(mut reader: R, mut writer: W) -> Result<Self, SftpError> {
         let mut init_payload = Vec::with_capacity(4);
         push_u32(&mut init_payload, SFTP_PROTOCOL_VERSION);
@@ -220,11 +278,22 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         }
         let mut dec = PacketDecoder::new(&body);
         let _server_version = dec.read_u32()?;
+        let mut extensions = SftpExtensions::default();
+        while dec.remaining() > 0 {
+            let ext_name = dec.read_string_lossy()?;
+            let ext_data = dec.read_bytes()?;
+            if ext_name == EXT_POSIX_RENAME && ext_data.as_slice() == b"1" {
+                extensions.posix_rename = true;
+            } else if ext_name == EXT_COPY_DATA && ext_data.as_slice() == b"1" {
+                extensions.copy_data = true;
+            }
+        }
 
         Ok(Self {
             reader,
             writer,
             next_request_id: 1,
+            extensions,
             #[cfg(test)]
             server_version: _server_version,
         })
@@ -235,6 +304,25 @@ impl<R: Read, W: Write> SftpClient<R, W> {
     #[must_use]
     pub const fn server_version(&self) -> u32 {
         self.server_version
+    }
+
+    /// Returns parsed server extension capabilities advertised during `SSH_FXP_VERSION`.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn extensions(&self) -> SftpExtensions {
+        self.extensions
+    }
+
+    /// Returns `true` when the server advertised `posix-rename@openssh.com` v1.
+    #[must_use]
+    pub const fn supports_posix_rename(&self) -> bool {
+        self.extensions.posix_rename
+    }
+
+    /// Returns `true` when the server advertised `copy-data` v1.
+    #[must_use]
+    pub const fn supports_copy_data(&self) -> bool {
+        self.extensions.copy_data
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -278,9 +366,1026 @@ impl<R: Read, W: Write> SftpClient<R, W> {
     }
 
     /// Queries metadata for `path` without following symbolic links (`SSH_FXP_LSTAT`).
-    #[cfg(test)]
     pub fn lstat(&mut self, path: &str) -> Result<SftpAttrs, SftpError> {
         self.stat_impl(SSH_FXP_LSTAT, path)
+    }
+
+    /// Creates a remote directory (`SSH_FXP_MKDIR`) with optional POSIX permission bits.
+    pub fn mkdir(&mut self, path: &str, permissions: Option<u32>) -> Result<(), SftpError> {
+        let req_id = self.alloc_id();
+        let attrs = SftpAttrs {
+            size: None,
+            permissions: permissions.map(|mode| mode & 0o7777),
+            mtime: None,
+        };
+        let mut payload = Vec::with_capacity(16 + path.len());
+        push_u32(&mut payload, req_id);
+        push_str(&mut payload, path);
+        encode_attrs(&mut payload, &attrs);
+        write_packet(&mut self.writer, SSH_FXP_MKDIR, &payload)?;
+        self.expect_ok_status(req_id, "MKDIR")
+    }
+
+    /// Removes a remote file or symbolic link without dereferencing (`SSH_FXP_REMOVE`).
+    pub fn remove(&mut self, path: &str) -> Result<(), SftpError> {
+        let req_id = self.alloc_id();
+        let mut payload = Vec::with_capacity(8 + path.len());
+        push_u32(&mut payload, req_id);
+        push_str(&mut payload, path);
+        write_packet(&mut self.writer, SSH_FXP_REMOVE, &payload)?;
+        self.expect_ok_status(req_id, "REMOVE")
+    }
+
+    /// Removes an empty remote directory (`SSH_FXP_RMDIR`).
+    pub fn rmdir(&mut self, path: &str) -> Result<(), SftpError> {
+        let req_id = self.alloc_id();
+        let mut payload = Vec::with_capacity(8 + path.len());
+        push_u32(&mut payload, req_id);
+        push_str(&mut payload, path);
+        write_packet(&mut self.writer, SSH_FXP_RMDIR, &payload)?;
+        self.expect_ok_status(req_id, "RMDIR")
+    }
+
+    /// Renames `oldpath` to `newpath` via standard SFTP v3 `SSH_FXP_RENAME`.
+    pub fn rename(&mut self, oldpath: &str, newpath: &str) -> Result<(), SftpError> {
+        let req_id = self.alloc_id();
+        let mut payload = Vec::with_capacity(12 + oldpath.len() + newpath.len());
+        push_u32(&mut payload, req_id);
+        push_str(&mut payload, oldpath);
+        push_str(&mut payload, newpath);
+        write_packet(&mut self.writer, SSH_FXP_RENAME, &payload)?;
+        self.expect_ok_status(req_id, "RENAME")
+    }
+
+    /// Renames `oldpath` to `newpath` using OpenSSH's atomic overwrite `posix-rename@openssh.com`
+    /// extension (`SSH_FXP_EXTENDED`).
+    pub fn posix_rename(&mut self, oldpath: &str, newpath: &str) -> Result<(), SftpError> {
+        let req_id = self.alloc_id();
+        let mut payload =
+            Vec::with_capacity(16 + EXT_POSIX_RENAME.len() + oldpath.len() + newpath.len());
+        push_u32(&mut payload, req_id);
+        push_str(&mut payload, EXT_POSIX_RENAME);
+        push_str(&mut payload, oldpath);
+        push_str(&mut payload, newpath);
+        write_packet(&mut self.writer, SSH_FXP_EXTENDED, &payload)?;
+        self.expect_ok_status(req_id, "POSIX_RENAME")
+    }
+
+    /// Sets attributes (`permissions` and/or `mtime`) on `path` via `SSH_FXP_SETSTAT`.
+    pub fn setstat(&mut self, path: &str, attrs: SftpAttrs) -> Result<(), SftpError> {
+        let req_id = self.alloc_id();
+        let mut payload = Vec::with_capacity(24 + path.len());
+        push_u32(&mut payload, req_id);
+        push_str(&mut payload, path);
+        encode_attrs(&mut payload, &attrs);
+        write_packet(&mut self.writer, SSH_FXP_SETSTAT, &payload)?;
+        self.expect_ok_status(req_id, "SETSTAT")
+    }
+
+    /// Reads the target path of a remote symbolic link (`SSH_FXP_READLINK`).
+    pub fn readlink(&mut self, path: &str) -> Result<String, SftpError> {
+        let req_id = self.alloc_id();
+        let mut payload = Vec::with_capacity(8 + path.len());
+        push_u32(&mut payload, req_id);
+        push_str(&mut payload, path);
+        write_packet(&mut self.writer, SSH_FXP_READLINK, &payload)?;
+
+        let (pkt_type, body) = read_packet(&mut self.reader)?;
+        let mut dec = PacketDecoder::new(&body);
+        let resp_id = dec.read_u32()?;
+        ensure_matching_id(req_id, resp_id)?;
+
+        match pkt_type {
+            SSH_FXP_NAME => {
+                let entries = decode_name_entries(&mut dec)?;
+                entries
+                    .into_iter()
+                    .next()
+                    .map(|entry| entry.filename)
+                    .ok_or_else(|| SftpError::Protocol("empty READLINK response".to_owned()))
+            }
+            SSH_FXP_STATUS => Err(decode_status(&mut dec)?),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected response {other} to READLINK"
+            ))),
+        }
+    }
+
+    /// Creates a remote symbolic link at `linkpath` pointing to `targetpath` (`SSH_FXP_SYMLINK`).
+    ///
+    /// Uses OpenSSH's de-facto standard `(targetpath, linkpath)` argument order, matching OpenSSH
+    /// `sftp-server` and modern Unix SFTP servers.
+    pub fn symlink(&mut self, targetpath: &str, linkpath: &str) -> Result<(), SftpError> {
+        let req_id = self.alloc_id();
+        let mut payload = Vec::with_capacity(12 + targetpath.len() + linkpath.len());
+        push_u32(&mut payload, req_id);
+        push_str(&mut payload, targetpath);
+        push_str(&mut payload, linkpath);
+        write_packet(&mut self.writer, SSH_FXP_SYMLINK, &payload)?;
+        self.expect_ok_status(req_id, "SYMLINK")
+    }
+
+    /// Opens a remote file handle (`SSH_FXP_OPEN`).
+    pub fn open(
+        &mut self,
+        path: &str,
+        pflags: u32,
+        attrs: SftpAttrs,
+    ) -> Result<Vec<u8>, SftpError> {
+        let req_id = self.alloc_id();
+        let mut payload = Vec::with_capacity(28 + path.len());
+        push_u32(&mut payload, req_id);
+        push_str(&mut payload, path);
+        push_u32(&mut payload, pflags);
+        encode_attrs(&mut payload, &attrs);
+        write_packet(&mut self.writer, SSH_FXP_OPEN, &payload)?;
+
+        let (pkt_type, body) = read_packet(&mut self.reader)?;
+        let mut dec = PacketDecoder::new(&body);
+        let resp_id = dec.read_u32()?;
+        ensure_matching_id(req_id, resp_id)?;
+
+        match pkt_type {
+            SSH_FXP_HANDLE => dec.read_bytes(),
+            SSH_FXP_STATUS => Err(decode_status(&mut dec)?),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected response {other} to OPEN"
+            ))),
+        }
+    }
+
+    /// Closes an open file or directory handle (`SSH_FXP_CLOSE`).
+    pub fn close(&mut self, handle: &[u8]) -> Result<(), SftpError> {
+        self.close_handle(handle)
+    }
+
+    /// Sends a single OpenSSH `copy-data` extended request between two open handles on the same
+    /// SFTP server.
+    pub fn copy_data_chunk(
+        &mut self,
+        read_handle: &[u8],
+        read_offset: u64,
+        length: u64,
+        write_handle: &[u8],
+        write_offset: u64,
+    ) -> Result<(), SftpError> {
+        let req_id = self.alloc_id();
+        let mut payload =
+            Vec::with_capacity(40 + EXT_COPY_DATA.len() + read_handle.len() + write_handle.len());
+        push_u32(&mut payload, req_id);
+        push_str(&mut payload, EXT_COPY_DATA);
+        push_bytes(&mut payload, read_handle);
+        push_u64(&mut payload, read_offset);
+        push_u64(&mut payload, length);
+        push_bytes(&mut payload, write_handle);
+        push_u64(&mut payload, write_offset);
+        write_packet(&mut self.writer, SSH_FXP_EXTENDED, &payload)?;
+        self.expect_ok_status(req_id, "COPY_DATA")
+    }
+
+    /// Attempts a server-side `copy-data` copy from `src_path` to `dst_path` in bounded
+    /// [`SFTP_COPY_DATA_CHUNK_BYTES`] slices so cancellation and progress remain responsive.
+    ///
+    /// Returns:
+    /// - `Ok(true)` when the file was completely copied server-side.
+    /// - `Ok(false)` when the server does not advertise `copy-data` or rejects the first chunk
+    ///   with `SSH_FX_OP_UNSUPPORTED`, leaving all handles cleanly closed for transparent stream
+    ///   fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_data_file(
+        &mut self,
+        src_path: &str,
+        dst_path: &str,
+        total_bytes: u64,
+        dst_pflags: u32,
+        dst_attrs: SftpAttrs,
+        is_cancelled: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<bool, SftpError> {
+        if !self.supports_copy_data() {
+            return Ok(false);
+        }
+        if is_cancelled() {
+            return Err(SftpError::Cancelled);
+        }
+
+        let read_handle = self.open(src_path, SSH_FXF_READ, SftpAttrs::default())?;
+        let write_handle = match self.open(dst_path, dst_pflags, dst_attrs) {
+            Ok(h) => h,
+            Err(err) => {
+                if !err.is_transport_error() {
+                    let _ = self.close(&read_handle);
+                }
+                return Err(err);
+            }
+        };
+
+        let mut offset = 0u64;
+        let mut result: Result<bool, SftpError> = Ok(true);
+        while offset < total_bytes {
+            if is_cancelled() {
+                result = Err(SftpError::Cancelled);
+                break;
+            }
+            let chunk = (total_bytes - offset).min(SFTP_COPY_DATA_CHUNK_BYTES);
+            match self.copy_data_chunk(&read_handle, offset, chunk, &write_handle, offset) {
+                Ok(()) => {
+                    offset += chunk;
+                    on_progress(chunk);
+                }
+                Err(SftpError::Status {
+                    code: SSH_FX_OP_UNSUPPORTED,
+                    ..
+                }) if offset == 0 => {
+                    result = Ok(false);
+                    break;
+                }
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            }
+        }
+
+        let transport_broken = result
+            .as_ref()
+            .err()
+            .is_some_and(SftpError::is_transport_error);
+        if !transport_broken {
+            if let Err(close_err) = self.close(&write_handle)
+                && result.is_ok()
+            {
+                result = Err(close_err);
+            }
+            let still_broken = result
+                .as_ref()
+                .err()
+                .is_some_and(SftpError::is_transport_error);
+            if !still_broken
+                && let Err(close_err) = self.close(&read_handle)
+                && result.is_ok()
+                && close_err.is_transport_error()
+            {
+                result = Err(close_err);
+            }
+        }
+
+        result
+    }
+
+    /// Copies a remote file on the same SFTP session by streaming bounded pipelined batches
+    /// (up to 8 × 32 KiB = 256 KiB per round) from `src_path` to `dst_path`.
+    ///
+    /// Used as the transparent fallback when the server does not advertise or rejects `copy-data`.
+    pub fn copy_file_via_stream(
+        &mut self,
+        src_path: &str,
+        dst_path: &str,
+        dst_pflags: u32,
+        dst_attrs: SftpAttrs,
+        is_cancelled: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, SftpError> {
+        if is_cancelled() {
+            return Err(SftpError::Cancelled);
+        }
+
+        let read_handle = self.open(src_path, SSH_FXF_READ, SftpAttrs::default())?;
+        let write_handle = match self.open(dst_path, dst_pflags, dst_attrs) {
+            Ok(h) => h,
+            Err(err) => {
+                if !err.is_transport_error() {
+                    let _ = self.close(&read_handle);
+                }
+                return Err(err);
+            }
+        };
+
+        const BATCH_REQUESTS: usize = 8;
+        let mut read_offset = 0u64;
+        let mut write_offset = 0u64;
+        let mut chunk_size = SFTP_PIPELINE_CHUNK_SIZE;
+        let mut eof = false;
+        let mut result: Result<u64, SftpError> = Ok(0);
+        let mut batch_buf: Vec<u8> = Vec::with_capacity(BATCH_REQUESTS * SFTP_PIPELINE_CHUNK_SIZE);
+
+        while !eof {
+            if is_cancelled() {
+                result = Err(SftpError::Cancelled);
+                break;
+            }
+            batch_buf.clear();
+
+            // 1. Issue up to `BATCH_REQUESTS` pipelined READs from `read_handle`.
+            let mut in_flight: VecDeque<(u32, u64, usize)> =
+                VecDeque::with_capacity(BATCH_REQUESTS);
+            let mut next_off = read_offset;
+            let mut read_err: Option<SftpError> = None;
+            for _ in 0..BATCH_REQUESTS {
+                let req_id = self.alloc_id();
+                if let Err(err) =
+                    self.send_read_buffered(req_id, &read_handle, next_off, chunk_size as u32)
+                {
+                    read_err = Some(err);
+                    break;
+                }
+                in_flight.push_back((req_id, next_off, chunk_size));
+                next_off += chunk_size as u64;
+            }
+            if read_err.is_none()
+                && let Err(err) = self.writer.flush()
+            {
+                read_err = Some(SftpError::Io(err));
+            }
+            if let Some(err) = read_err {
+                result = Err(err);
+                break;
+            }
+
+            let mut short_read_hit = false;
+            while let Some((expected_id, req_off, req_len)) = in_flight.pop_front() {
+                let (pkt_type, body) = match read_packet(&mut self.reader) {
+                    Ok(pkt) => pkt,
+                    Err(err) => {
+                        read_err = Some(err);
+                        break;
+                    }
+                };
+                let mut dec = PacketDecoder::new(&body);
+                let resp_id = match dec.read_u32() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        read_err = Some(err);
+                        break;
+                    }
+                };
+                if let Err(err) = ensure_matching_id(expected_id, resp_id) {
+                    read_err = Some(err);
+                    break;
+                }
+                match pkt_type {
+                    SSH_FXP_DATA => match dec.read_bytes() {
+                        Ok(data) if data.is_empty() => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(data) => {
+                            batch_buf.extend_from_slice(&data);
+                            read_offset = req_off + data.len() as u64;
+                            if data.len() < req_len {
+                                short_read_hit = true;
+                                if data.len() < chunk_size {
+                                    chunk_size = data.len().clamp(1024, SFTP_PIPELINE_CHUNK_SIZE);
+                                }
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            read_err = Some(err);
+                            break;
+                        }
+                    },
+                    SSH_FXP_STATUS => match decode_status(&mut dec) {
+                        Ok(SftpError::Status {
+                            code: SSH_FX_EOF, ..
+                        }) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(status_err) => {
+                            read_err = Some(status_err);
+                            break;
+                        }
+                        Err(err) => {
+                            read_err = Some(err);
+                            break;
+                        }
+                    },
+                    other => {
+                        read_err = Some(SftpError::Protocol(format!(
+                            "unexpected response {other} to READ"
+                        )));
+                        break;
+                    }
+                }
+            }
+
+            if !read_err.as_ref().is_some_and(SftpError::is_transport_error)
+                && !in_flight.is_empty()
+                && let Err(drain_err) = self.drain_read_responses(&mut in_flight)
+                && (read_err.is_none() || drain_err.is_transport_error())
+            {
+                read_err = Some(drain_err);
+            }
+            if let Some(err) = read_err {
+                result = Err(err);
+                break;
+            }
+            if batch_buf.is_empty() {
+                if short_read_hit {
+                    continue;
+                }
+                break;
+            }
+
+            // 2. Write the collected batch to `write_handle` using pipelined WRITE packets.
+            let mut write_in_flight: VecDeque<(u32, u64)> = VecDeque::with_capacity(BATCH_REQUESTS);
+            let mut write_err: Option<SftpError> = None;
+            for slice in batch_buf.chunks(SFTP_PIPELINE_CHUNK_SIZE) {
+                if is_cancelled() {
+                    write_err = Some(SftpError::Cancelled);
+                    break;
+                }
+                let req_id = self.alloc_id();
+                if let Err(err) =
+                    self.send_write_buffered(req_id, &write_handle, write_offset, slice)
+                {
+                    write_err = Some(err);
+                    break;
+                }
+                let len = slice.len() as u64;
+                write_in_flight.push_back((req_id, len));
+                write_offset += len;
+            }
+            if !write_err
+                .as_ref()
+                .is_some_and(SftpError::is_transport_error)
+                && !write_in_flight.is_empty()
+            {
+                if let Err(err) = self.writer.flush() {
+                    write_err = Some(SftpError::Io(err));
+                } else {
+                    while let Some((expected_id, chunk_len)) = write_in_flight.pop_front() {
+                        match self.expect_ok_status(expected_id, "WRITE") {
+                            Ok(()) => {
+                                if write_err.is_none() {
+                                    on_progress(chunk_len);
+                                }
+                            }
+                            Err(err) => {
+                                let broken = err.is_transport_error();
+                                if write_err.is_none() || broken {
+                                    write_err = Some(err);
+                                }
+                                if broken {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = write_err {
+                result = Err(err);
+                break;
+            }
+        }
+
+        if result.is_ok() {
+            result = Ok(write_offset);
+        }
+
+        let transport_broken = result
+            .as_ref()
+            .err()
+            .is_some_and(SftpError::is_transport_error);
+        if !transport_broken {
+            if let Err(close_err) = self.close(&write_handle)
+                && result.is_ok()
+            {
+                result = Err(close_err);
+            }
+            let still_broken = result
+                .as_ref()
+                .err()
+                .is_some_and(SftpError::is_transport_error);
+            if !still_broken
+                && let Err(close_err) = self.close(&read_handle)
+                && result.is_ok()
+                && close_err.is_transport_error()
+            {
+                result = Err(close_err);
+            }
+        }
+
+        result
+    }
+
+    /// Reads an open remote file handle from offset 0 to EOF using bounded in-flight pipelining
+    /// ([`SFTP_PIPELINE_CHUNK_SIZE`] × [`SFTP_PIPELINE_WINDOW`]).
+    ///
+    /// Handles mid-file short reads cleanly by draining ahead-of-offset responses, probing the
+    /// remaining tail, and adapting chunk size if the server enforces a smaller maximum read size.
+    /// Always drains remaining in-flight responses before returning on EOF, error, or cooperative
+    /// cancel so the SFTP stream stays synchronized for `SSH_FXP_CLOSE`.
+    pub fn read_file_pipelined(
+        &mut self,
+        handle: &[u8],
+        known_size: Option<u64>,
+        is_cancelled: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), SftpError>,
+    ) -> Result<u64, SftpError> {
+        let mut chunk_size = SFTP_PIPELINE_CHUNK_SIZE;
+        let mut next_read_offset = 0u64;
+        let mut total_read = 0u64;
+        let mut in_flight: VecDeque<(u32, u64, usize)> =
+            VecDeque::with_capacity(SFTP_PIPELINE_WINDOW);
+        let mut eof_reached = false;
+        let mut transport_broken = false;
+        let mut first_err: Option<SftpError> = None;
+
+        'outer: loop {
+            if !eof_reached {
+                let target_window = match known_size {
+                    Some(size) if size > next_read_offset => {
+                        let remaining = size - next_read_offset;
+                        let needed = remaining.div_ceil(chunk_size as u64);
+                        usize::try_from(needed)
+                            .unwrap_or(SFTP_PIPELINE_WINDOW)
+                            .clamp(1, SFTP_PIPELINE_WINDOW)
+                    }
+                    Some(_) => 1,
+                    None => SFTP_PIPELINE_WINDOW,
+                };
+                let mut sent_any = false;
+                while in_flight.len() < target_window {
+                    if is_cancelled() {
+                        first_err = Some(SftpError::Cancelled);
+                        break;
+                    }
+                    let req_id = self.alloc_id();
+                    if let Err(err) =
+                        self.send_read_buffered(req_id, handle, next_read_offset, chunk_size as u32)
+                    {
+                        transport_broken = true;
+                        first_err = Some(err);
+                        break;
+                    }
+                    in_flight.push_back((req_id, next_read_offset, chunk_size));
+                    next_read_offset += chunk_size as u64;
+                    sent_any = true;
+                }
+                if sent_any
+                    && !transport_broken
+                    && let Err(err) = self.writer.flush()
+                {
+                    transport_broken = true;
+                    first_err = Some(SftpError::Io(err));
+                }
+                if first_err.is_some() {
+                    break 'outer;
+                }
+            }
+
+            let Some((expected_id, req_offset, req_len)) = in_flight.pop_front() else {
+                break;
+            };
+
+            let (pkt_type, body) = match read_packet(&mut self.reader) {
+                Ok(pkt) => pkt,
+                Err(err) => {
+                    transport_broken = true;
+                    first_err = Some(err);
+                    break;
+                }
+            };
+            let mut dec = PacketDecoder::new(&body);
+            let resp_id = match dec.read_u32() {
+                Ok(id) => id,
+                Err(err) => {
+                    transport_broken = true;
+                    first_err = Some(err);
+                    break;
+                }
+            };
+            if let Err(err) = ensure_matching_id(expected_id, resp_id) {
+                transport_broken = true;
+                first_err = Some(err);
+                break;
+            }
+
+            match pkt_type {
+                SSH_FXP_DATA => {
+                    let data = match dec.read_bytes() {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            transport_broken = true;
+                            first_err = Some(err);
+                            break;
+                        }
+                    };
+                    if data.is_empty() {
+                        eof_reached = true;
+                        continue;
+                    }
+                    if let Err(err) = on_chunk(&data) {
+                        first_err = Some(err);
+                        break;
+                    }
+                    total_read += data.len() as u64;
+
+                    if data.len() < req_len {
+                        // Short read: drain any ahead-of-offset in-flight packets so the wire
+                        // stays ordered, then issue one synchronous probe at the exact tail.
+                        if let Err(err) = self.drain_read_responses(&mut in_flight) {
+                            transport_broken = err.is_transport_error();
+                            first_err = Some(err);
+                            break;
+                        }
+                        if is_cancelled() {
+                            first_err = Some(SftpError::Cancelled);
+                            break;
+                        }
+                        let tail_offset = req_offset + data.len() as u64;
+                        match self.read_single_chunk(handle, tail_offset, chunk_size as u32) {
+                            Ok(Some(tail)) if !tail.is_empty() => {
+                                if let Err(err) = on_chunk(&tail) {
+                                    first_err = Some(err);
+                                    break;
+                                }
+                                total_read += tail.len() as u64;
+                                next_read_offset = tail_offset + tail.len() as u64;
+                                // If the probe was also capped below `chunk_size`, adapt our
+                                // pipeline chunk size to the server's read limit.
+                                if tail.len() < chunk_size {
+                                    chunk_size = tail.len().clamp(1024, SFTP_PIPELINE_CHUNK_SIZE);
+                                }
+                            }
+                            Ok(_) => {
+                                eof_reached = true;
+                            }
+                            Err(err) => {
+                                transport_broken = err.is_transport_error();
+                                first_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                }
+                SSH_FXP_STATUS => match decode_status(&mut dec) {
+                    Ok(SftpError::Status {
+                        code: SSH_FX_EOF, ..
+                    }) => {
+                        eof_reached = true;
+                    }
+                    Ok(status_err) => {
+                        first_err = Some(status_err);
+                        break;
+                    }
+                    Err(proto_err) => {
+                        transport_broken = true;
+                        first_err = Some(proto_err);
+                        break;
+                    }
+                },
+                other => {
+                    transport_broken = true;
+                    first_err = Some(SftpError::Protocol(format!(
+                        "unexpected response {other} to READ"
+                    )));
+                    break;
+                }
+            }
+        }
+
+        if !transport_broken
+            && !in_flight.is_empty()
+            && let Err(drain_err) = self.drain_read_responses(&mut in_flight)
+            && (first_err.is_none() || drain_err.is_transport_error())
+        {
+            first_err = Some(drain_err);
+        }
+
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(total_read)
+        }
+    }
+
+    /// Streams all bytes from `source` into an open remote file handle using bounded in-flight
+    /// pipelined `SSH_FXP_WRITE` requests, draining all in-flight responses cleanly on EOF, error,
+    /// or cancel so the stream stays synchronized for `SSH_FXP_CLOSE`.
+    pub fn write_stream_pipelined<S: Read>(
+        &mut self,
+        handle: &[u8],
+        source: &mut S,
+        is_cancelled: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, SftpError> {
+        let mut session = SftpWriteState::new(handle.to_vec());
+        let mut buf = vec![0u8; SFTP_PIPELINE_CHUNK_SIZE];
+
+        loop {
+            if is_cancelled() {
+                self.write_state_abort(&mut session)?;
+                return Err(SftpError::Cancelled);
+            }
+            let n = match source.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => {
+                    self.write_state_abort(&mut session)?;
+                    return Err(SftpError::Status {
+                        code: SSH_FX_FAILURE,
+                        message: format!("Failed to read local source: {err}"),
+                    });
+                }
+            };
+            if let Err(err) =
+                self.write_state_chunk(&mut session, &buf[..n], is_cancelled, on_progress)
+            {
+                let drain_res = self.write_state_abort(&mut session);
+                if let Err(transport_err) = drain_res
+                    && transport_err.is_transport_error()
+                {
+                    return Err(transport_err);
+                }
+                return Err(err);
+            }
+        }
+
+        self.write_state_finish(&mut session, on_progress)
+    }
+
+    /// Enqueues `data` into an owned [`SftpWriteState`] pipelined write session.
+    pub fn write_state_chunk(
+        &mut self,
+        state: &mut SftpWriteState,
+        data: &[u8],
+        is_cancelled: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<(), SftpError> {
+        for slice in data.chunks(SFTP_PIPELINE_CHUNK_SIZE) {
+            if is_cancelled() {
+                return Err(SftpError::Cancelled);
+            }
+            if state.in_flight.len() >= SFTP_PIPELINE_WINDOW {
+                if let Err(err) = self.writer.flush() {
+                    state.transport_broken = true;
+                    return Err(SftpError::Io(err));
+                }
+                self.write_state_drain_one(state, on_progress)?;
+            }
+            let req_id = self.alloc_id();
+            if let Err(err) = self.send_write_buffered(req_id, &state.handle, state.offset, slice) {
+                state.transport_broken = true;
+                return Err(err);
+            }
+            let len = slice.len() as u64;
+            state.in_flight.push_back((req_id, len));
+            state.offset += len;
+        }
+        Ok(())
+    }
+
+    /// Flushes and drains all remaining in-flight `WRITE` responses for `state`.
+    pub fn write_state_finish(
+        &mut self,
+        state: &mut SftpWriteState,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, SftpError> {
+        if state.transport_broken {
+            return Err(SftpError::Protocol(
+                "cannot finish SFTP write on broken transport".to_owned(),
+            ));
+        }
+        if !state.in_flight.is_empty()
+            && let Err(err) = self.writer.flush()
+        {
+            state.transport_broken = true;
+            return Err(SftpError::Io(err));
+        }
+
+        let mut first_err: Option<SftpError> = None;
+        while !state.in_flight.is_empty() {
+            match self.write_state_drain_one(state, on_progress) {
+                Ok(()) => {}
+                Err(err) => {
+                    let broken = err.is_transport_error();
+                    if first_err.is_none() || broken {
+                        first_err = Some(err);
+                    }
+                    if broken {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(state.written_bytes)
+        }
+    }
+
+    /// Drains any outstanding in-flight `WRITE` responses for `state` after an error or cancel.
+    pub fn write_state_abort(&mut self, state: &mut SftpWriteState) -> Result<(), SftpError> {
+        if state.transport_broken || state.in_flight.is_empty() {
+            state.in_flight.clear();
+            return Ok(());
+        }
+        if let Err(err) = self.writer.flush() {
+            state.transport_broken = true;
+            state.in_flight.clear();
+            return Err(SftpError::Io(err));
+        }
+        while let Some((expected_id, _)) = state.in_flight.pop_front() {
+            let (pkt_type, body) = match read_packet(&mut self.reader) {
+                Ok(pkt) => pkt,
+                Err(err) => {
+                    state.transport_broken = true;
+                    state.in_flight.clear();
+                    return Err(err);
+                }
+            };
+            let mut dec = PacketDecoder::new(&body);
+            let resp_id = match dec.read_u32() {
+                Ok(id) => id,
+                Err(err) => {
+                    state.transport_broken = true;
+                    state.in_flight.clear();
+                    return Err(err);
+                }
+            };
+            if let Err(err) = ensure_matching_id(expected_id, resp_id) {
+                state.transport_broken = true;
+                state.in_flight.clear();
+                return Err(err);
+            }
+            if pkt_type != SSH_FXP_STATUS {
+                state.transport_broken = true;
+                state.in_flight.clear();
+                return Err(SftpError::Protocol(format!(
+                    "unexpected response {pkt_type} while draining WRITE"
+                )));
+            }
+            if let Err(err) = decode_status(&mut dec) {
+                state.transport_broken = true;
+                state.in_flight.clear();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_state_drain_one(
+        &mut self,
+        state: &mut SftpWriteState,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<(), SftpError> {
+        let Some((expected_id, chunk_len)) = state.in_flight.pop_front() else {
+            return Ok(());
+        };
+        let (pkt_type, body) = match read_packet(&mut self.reader) {
+            Ok(pkt) => pkt,
+            Err(err) => {
+                state.transport_broken = true;
+                return Err(err);
+            }
+        };
+        let mut dec = PacketDecoder::new(&body);
+        let resp_id = match dec.read_u32() {
+            Ok(id) => id,
+            Err(err) => {
+                state.transport_broken = true;
+                return Err(err);
+            }
+        };
+        if let Err(err) = ensure_matching_id(expected_id, resp_id) {
+            state.transport_broken = true;
+            return Err(err);
+        }
+        match pkt_type {
+            SSH_FXP_STATUS => match decode_status(&mut dec) {
+                Ok(SftpError::Status {
+                    code: SSH_FX_OK, ..
+                }) => {
+                    state.written_bytes += chunk_len;
+                    on_progress(chunk_len);
+                    Ok(())
+                }
+                Ok(status_err) => Err(status_err),
+                Err(proto_err) => {
+                    state.transport_broken = true;
+                    Err(proto_err)
+                }
+            },
+            other => {
+                state.transport_broken = true;
+                Err(SftpError::Protocol(format!(
+                    "unexpected response {other} to WRITE"
+                )))
+            }
+        }
+    }
+
+    fn send_read_buffered(
+        &mut self,
+        req_id: u32,
+        handle: &[u8],
+        offset: u64,
+        len: u32,
+    ) -> Result<(), SftpError> {
+        let mut payload = Vec::with_capacity(20 + handle.len());
+        push_u32(&mut payload, req_id);
+        push_bytes(&mut payload, handle);
+        push_u64(&mut payload, offset);
+        push_u32(&mut payload, len);
+        write_packet_buffered(&mut self.writer, SSH_FXP_READ, &payload)
+    }
+
+    fn send_write_buffered(
+        &mut self,
+        req_id: u32,
+        handle: &[u8],
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), SftpError> {
+        let mut payload = Vec::with_capacity(20 + handle.len() + data.len());
+        push_u32(&mut payload, req_id);
+        push_bytes(&mut payload, handle);
+        push_u64(&mut payload, offset);
+        push_bytes(&mut payload, data);
+        write_packet_buffered(&mut self.writer, SSH_FXP_WRITE, &payload)
+    }
+
+    fn read_single_chunk(
+        &mut self,
+        handle: &[u8],
+        offset: u64,
+        len: u32,
+    ) -> Result<Option<Vec<u8>>, SftpError> {
+        let req_id = self.alloc_id();
+        self.send_read_buffered(req_id, handle, offset, len)?;
+        self.writer.flush()?;
+
+        let (pkt_type, body) = read_packet(&mut self.reader)?;
+        let mut dec = PacketDecoder::new(&body);
+        let resp_id = dec.read_u32()?;
+        ensure_matching_id(req_id, resp_id)?;
+
+        match pkt_type {
+            SSH_FXP_DATA => Ok(Some(dec.read_bytes()?)),
+            SSH_FXP_STATUS => match decode_status(&mut dec)? {
+                SftpError::Status {
+                    code: SSH_FX_EOF, ..
+                } => Ok(None),
+                other => Err(other),
+            },
+            other => Err(SftpError::Protocol(format!(
+                "unexpected response {other} to READ"
+            ))),
+        }
+    }
+
+    fn drain_read_responses(
+        &mut self,
+        in_flight: &mut VecDeque<(u32, u64, usize)>,
+    ) -> Result<(), SftpError> {
+        if in_flight.is_empty() {
+            return Ok(());
+        }
+        self.writer.flush()?;
+        while let Some((expected_id, _, _)) = in_flight.pop_front() {
+            let (pkt_type, body) = read_packet(&mut self.reader)?;
+            let mut dec = PacketDecoder::new(&body);
+            let resp_id = dec.read_u32()?;
+            ensure_matching_id(expected_id, resp_id)?;
+            match pkt_type {
+                SSH_FXP_DATA => {
+                    let _ = dec.read_bytes()?;
+                }
+                SSH_FXP_STATUS => {
+                    let _ = decode_status(&mut dec)?;
+                }
+                other => {
+                    return Err(SftpError::Protocol(format!(
+                        "unexpected response {other} while draining READ"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn expect_ok_status(&mut self, req_id: u32, op_name: &str) -> Result<(), SftpError> {
+        let (pkt_type, body) = read_packet(&mut self.reader)?;
+        let mut dec = PacketDecoder::new(&body);
+        let resp_id = dec.read_u32()?;
+        ensure_matching_id(req_id, resp_id)?;
+
+        match pkt_type {
+            SSH_FXP_STATUS => match decode_status(&mut dec)? {
+                SftpError::Status {
+                    code: SSH_FX_OK, ..
+                } => Ok(()),
+                other => Err(other),
+            },
+            other => Err(SftpError::Protocol(format!(
+                "unexpected response {other} to {op_name}"
+            ))),
+        }
     }
 
     fn stat_impl(&mut self, packet_type: u8, path: &str) -> Result<SftpAttrs, SftpError> {
@@ -449,6 +1554,39 @@ impl<R: Read, W: Write> SftpClient<R, W> {
     }
 }
 
+/// Owned pipelined write session state for an open remote SFTP file handle.
+///
+/// Tracks the file handle, current write offset, and bounded in-flight `SSH_FXP_WRITE` queue
+/// without borrowing the [`SftpClient`], enabling clean cross-host pipelined streaming across
+/// two distinct SSH sessions.
+pub struct SftpWriteState {
+    pub handle: Vec<u8>,
+    offset: u64,
+    written_bytes: u64,
+    in_flight: VecDeque<(u32, u64)>,
+    transport_broken: bool,
+}
+
+impl SftpWriteState {
+    /// Creates a new pipelined write state starting at offset 0 for `handle`.
+    #[must_use]
+    pub fn new(handle: Vec<u8>) -> Self {
+        Self {
+            handle,
+            offset: 0,
+            written_bytes: 0,
+            in_flight: VecDeque::with_capacity(SFTP_PIPELINE_WINDOW),
+            transport_broken: false,
+        }
+    }
+
+    /// Returns `true` if a transport/protocol error broke the underlying SFTP stream.
+    #[must_use]
+    pub const fn is_transport_broken(&self) -> bool {
+        self.transport_broken
+    }
+}
+
 /// Converts raw SFTP `READDIR` entries into a sorted zeropane [`DirListing`] with zero extra
 /// `STAT` round trips.
 ///
@@ -502,8 +1640,8 @@ pub fn build_remote_dir_listing(
     }
 }
 
-/// Encodes and flushes a single SFTP binary packet (`[u32 len][u8 type][payload]`).
-pub fn write_packet<W: Write>(
+/// Encodes a single SFTP binary packet without flushing `writer` (used for pipelined batches).
+fn write_packet_buffered<W: Write>(
     writer: &mut W,
     packet_type: u8,
     payload: &[u8],
@@ -523,6 +1661,16 @@ pub fn write_packet<W: Write>(
     header[4] = packet_type;
     writer.write_all(&header)?;
     writer.write_all(payload)?;
+    Ok(())
+}
+
+/// Encodes and flushes a single SFTP binary packet (`[u32 len][u8 type][payload]`).
+pub fn write_packet<W: Write>(
+    writer: &mut W,
+    packet_type: u8,
+    payload: &[u8],
+) -> Result<(), SftpError> {
+    write_packet_buffered(writer, packet_type, payload)?;
     writer.flush()?;
     Ok(())
 }
@@ -562,9 +1710,33 @@ pub fn push_u32(buf: &mut Vec<u8>, value: u32) {
     buf.extend_from_slice(&value.to_be_bytes());
 }
 
-#[cfg(test)]
 pub fn push_u64(buf: &mut Vec<u8>, value: u64) {
     buf.extend_from_slice(&value.to_be_bytes());
+}
+
+/// Encodes SFTP v3 `ATTRS` fields (`size`, `permissions`, `mtime`).
+pub fn encode_attrs(buf: &mut Vec<u8>, attrs: &SftpAttrs) {
+    let mut flags = 0u32;
+    if attrs.size.is_some() {
+        flags |= SSH_FILEXFER_ATTR_SIZE;
+    }
+    if attrs.permissions.is_some() {
+        flags |= SSH_FILEXFER_ATTR_PERMISSIONS;
+    }
+    if attrs.mtime.is_some() {
+        flags |= SSH_FILEXFER_ATTR_ACMODTIME;
+    }
+    push_u32(buf, flags);
+    if let Some(size) = attrs.size {
+        push_u64(buf, size);
+    }
+    if let Some(mode) = attrs.permissions {
+        push_u32(buf, mode);
+    }
+    if let Some(mtime) = attrs.mtime {
+        push_u32(buf, mtime);
+        push_u32(buf, mtime);
+    }
 }
 
 pub fn push_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
@@ -694,11 +1866,32 @@ fn decode_name_entries(dec: &mut PacketDecoder<'_>) -> Result<Vec<SftpRawEntry>,
 mod tests {
     use super::*;
     use crate::location::SshTarget;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
 
     type MockStatOutcome = Result<SftpAttrs, (u32, String)>;
+
+    /// Recorded operation observed by the mock SFTP server for exact wire-format assertions.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum RecordedOp {
+        Mkdir(String, SftpAttrs),
+        Remove(String),
+        Rmdir(String),
+        Rename(String, String),
+        PosixRename(String, String),
+        Setstat(String, SftpAttrs),
+        Readlink(String),
+        Symlink {
+            first_arg: String,
+            second_arg: String,
+        },
+        CopyData {
+            read_offset: u64,
+            length: u64,
+            write_offset: u64,
+        },
+    }
 
     /// Synchronous in-memory mock SFTP v3 server stream for deterministic protocol round-trip tests.
     struct MockSftpServer {
@@ -708,6 +1901,15 @@ mod tests {
         batch_cursor: usize,
         closed_handles: Arc<Mutex<Vec<Vec<u8>>>>,
         stat_responses: Vec<(String, MockStatOutcome)>,
+        version_extensions: Vec<(String, Vec<u8>)>,
+        recorded_ops: Arc<Mutex<Vec<RecordedOp>>>,
+        files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        open_handles: HashMap<Vec<u8>, String>,
+        next_handle_id: u32,
+        readlink_responses: HashMap<String, String>,
+        max_read_chunk: Option<usize>,
+        reject_copy_data_unsupported: bool,
+        fail_write_after_offset: Option<u64>,
     }
 
     impl MockSftpServer {
@@ -726,6 +1928,15 @@ mod tests {
                 batch_cursor: 0,
                 closed_handles: Arc::clone(&closed_handles),
                 stat_responses: Vec::new(),
+                version_extensions: Vec::new(),
+                recorded_ops: Arc::new(Mutex::new(Vec::new())),
+                files: Arc::new(Mutex::new(HashMap::new())),
+                open_handles: HashMap::new(),
+                next_handle_id: 1,
+                readlink_responses: HashMap::new(),
+                max_read_chunk: None,
+                reject_copy_data_unsupported: false,
+                fail_write_after_offset: None,
             };
             (server, reader, closed_handles)
         }
@@ -734,6 +1945,23 @@ mod tests {
             let mut framed = Vec::new();
             write_packet(&mut framed, pkt_type, payload).expect("frame mock packet");
             self.out_queue.lock().expect("lock queue").extend(framed);
+        }
+
+        fn enqueue_status(&self, id: u32, code: u32, msg: &str) {
+            let mut resp = Vec::new();
+            push_u32(&mut resp, id);
+            push_u32(&mut resp, code);
+            push_str(&mut resp, msg);
+            push_str(&mut resp, "");
+            self.enqueue_packet(SSH_FXP_STATUS, &resp);
+        }
+
+        fn alloc_handle(&mut self, path: String) -> Vec<u8> {
+            let id = self.next_handle_id;
+            self.next_handle_id += 1;
+            let handle = format!("h{id}").into_bytes();
+            self.open_handles.insert(handle.clone(), path);
+            handle
         }
 
         fn process_available(&mut self) {
@@ -761,6 +1989,10 @@ mod tests {
                     let _ver = dec.read_u32().expect("client ver");
                     let mut resp = Vec::new();
                     push_u32(&mut resp, 3);
+                    for (name, data) in &self.version_extensions {
+                        push_str(&mut resp, name);
+                        push_bytes(&mut resp, data);
+                    }
                     self.enqueue_packet(SSH_FXP_VERSION, &resp);
                 }
                 SSH_FXP_REALPATH => {
@@ -774,16 +2006,88 @@ mod tests {
                     push_u32(&mut resp, 0);
                     self.enqueue_packet(SSH_FXP_NAME, &resp);
                 }
+                SSH_FXP_OPEN => {
+                    let id = dec.read_u32().expect("id");
+                    let path = dec.read_string_lossy().expect("path");
+                    let pflags = dec.read_u32().expect("pflags");
+                    let _attrs = decode_attrs(&mut dec).expect("attrs");
+                    {
+                        let mut files = self.files.lock().expect("lock files");
+                        if pflags & SSH_FXF_CREAT != 0 {
+                            if pflags & SSH_FXF_EXCL != 0 && files.contains_key(&path) {
+                                self.enqueue_status(id, SSH_FX_FAILURE, "File exists");
+                                return;
+                            }
+                            if pflags & SSH_FXF_TRUNC != 0 || !files.contains_key(&path) {
+                                files.insert(path.clone(), Vec::new());
+                            }
+                        } else if !files.contains_key(&path) {
+                            self.enqueue_status(id, SSH_FX_NO_SUCH_FILE, "No such file");
+                            return;
+                        }
+                    }
+                    let handle = self.alloc_handle(path);
+                    let mut resp = Vec::new();
+                    push_u32(&mut resp, id);
+                    push_bytes(&mut resp, &handle);
+                    self.enqueue_packet(SSH_FXP_HANDLE, &resp);
+                }
+                SSH_FXP_READ => {
+                    let id = dec.read_u32().expect("id");
+                    let handle = dec.read_bytes().expect("handle");
+                    let offset = dec.read_u64().expect("offset") as usize;
+                    let req_len = dec.read_u32().expect("len") as usize;
+                    let Some(path) = self.open_handles.get(&handle) else {
+                        self.enqueue_status(id, SSH_FX_FAILURE, "Bad handle");
+                        return;
+                    };
+                    let files = self.files.lock().expect("lock files");
+                    let Some(content) = files.get(path) else {
+                        self.enqueue_status(id, SSH_FX_NO_SUCH_FILE, "Missing");
+                        return;
+                    };
+                    if offset >= content.len() {
+                        self.enqueue_status(id, SSH_FX_EOF, "EOF");
+                        return;
+                    }
+                    let cap = self.max_read_chunk.unwrap_or(req_len).min(req_len);
+                    let end = (offset + cap).min(content.len());
+                    let mut resp = Vec::new();
+                    push_u32(&mut resp, id);
+                    push_bytes(&mut resp, &content[offset..end]);
+                    self.enqueue_packet(SSH_FXP_DATA, &resp);
+                }
+                SSH_FXP_WRITE => {
+                    let id = dec.read_u32().expect("id");
+                    let handle = dec.read_bytes().expect("handle");
+                    let offset = dec.read_u64().expect("offset");
+                    let data = dec.read_bytes().expect("data");
+                    if self
+                        .fail_write_after_offset
+                        .is_some_and(|limit| offset >= limit)
+                    {
+                        self.enqueue_status(id, SSH_FX_FAILURE, "No space left on device");
+                        return;
+                    }
+                    let Some(path) = self.open_handles.get(&handle).cloned() else {
+                        self.enqueue_status(id, SSH_FX_FAILURE, "Bad handle");
+                        return;
+                    };
+                    let mut files = self.files.lock().expect("lock files");
+                    let entry = files.entry(path).or_default();
+                    let start = offset as usize;
+                    let end = start + data.len();
+                    if entry.len() < end {
+                        entry.resize(end, 0);
+                    }
+                    entry[start..end].copy_from_slice(&data);
+                    self.enqueue_status(id, SSH_FX_OK, "OK");
+                }
                 SSH_FXP_OPENDIR => {
                     let id = dec.read_u32().expect("id");
                     let path = dec.read_string_lossy().expect("path");
                     if path == "/root/secret" {
-                        let mut resp = Vec::new();
-                        push_u32(&mut resp, id);
-                        push_u32(&mut resp, SSH_FX_PERMISSION_DENIED);
-                        push_str(&mut resp, "Permission denied");
-                        push_str(&mut resp, "");
-                        self.enqueue_packet(SSH_FXP_STATUS, &resp);
+                        self.enqueue_status(id, SSH_FX_PERMISSION_DENIED, "Permission denied");
                         return;
                     }
                     self.batch_cursor = 0;
@@ -808,27 +2112,165 @@ mod tests {
                         }
                         self.enqueue_packet(SSH_FXP_NAME, &resp);
                     } else {
-                        let mut resp = Vec::new();
-                        push_u32(&mut resp, id);
-                        push_u32(&mut resp, SSH_FX_EOF);
-                        push_str(&mut resp, "EOF");
-                        push_str(&mut resp, "");
-                        self.enqueue_packet(SSH_FXP_STATUS, &resp);
+                        self.enqueue_status(id, SSH_FX_EOF, "EOF");
                     }
                 }
                 SSH_FXP_CLOSE => {
                     let id = dec.read_u32().expect("id");
                     let handle = dec.read_bytes().expect("handle");
+                    self.open_handles.remove(&handle);
                     self.closed_handles
                         .lock()
                         .expect("lock closed")
                         .push(handle);
-                    let mut resp = Vec::new();
-                    push_u32(&mut resp, id);
-                    push_u32(&mut resp, SSH_FX_OK);
-                    push_str(&mut resp, "OK");
-                    push_str(&mut resp, "");
-                    self.enqueue_packet(SSH_FXP_STATUS, &resp);
+                    self.enqueue_status(id, SSH_FX_OK, "OK");
+                }
+                SSH_FXP_MKDIR => {
+                    let id = dec.read_u32().expect("id");
+                    let path = dec.read_string_lossy().expect("path");
+                    let attrs = decode_attrs(&mut dec).expect("attrs");
+                    self.recorded_ops
+                        .lock()
+                        .expect("ops")
+                        .push(RecordedOp::Mkdir(path, attrs));
+                    self.enqueue_status(id, SSH_FX_OK, "OK");
+                }
+                SSH_FXP_REMOVE => {
+                    let id = dec.read_u32().expect("id");
+                    let path = dec.read_string_lossy().expect("path");
+                    self.recorded_ops
+                        .lock()
+                        .expect("ops")
+                        .push(RecordedOp::Remove(path));
+                    self.enqueue_status(id, SSH_FX_OK, "OK");
+                }
+                SSH_FXP_RMDIR => {
+                    let id = dec.read_u32().expect("id");
+                    let path = dec.read_string_lossy().expect("path");
+                    self.recorded_ops
+                        .lock()
+                        .expect("ops")
+                        .push(RecordedOp::Rmdir(path));
+                    self.enqueue_status(id, SSH_FX_OK, "OK");
+                }
+                SSH_FXP_RENAME => {
+                    let id = dec.read_u32().expect("id");
+                    let old = dec.read_string_lossy().expect("old");
+                    let new = dec.read_string_lossy().expect("new");
+                    self.recorded_ops
+                        .lock()
+                        .expect("ops")
+                        .push(RecordedOp::Rename(old, new));
+                    self.enqueue_status(id, SSH_FX_OK, "OK");
+                }
+                SSH_FXP_SETSTAT => {
+                    let id = dec.read_u32().expect("id");
+                    let path = dec.read_string_lossy().expect("path");
+                    let attrs = decode_attrs(&mut dec).expect("attrs");
+                    self.recorded_ops
+                        .lock()
+                        .expect("ops")
+                        .push(RecordedOp::Setstat(path, attrs));
+                    self.enqueue_status(id, SSH_FX_OK, "OK");
+                }
+                SSH_FXP_READLINK => {
+                    let id = dec.read_u32().expect("id");
+                    let path = dec.read_string_lossy().expect("path");
+                    self.recorded_ops
+                        .lock()
+                        .expect("ops")
+                        .push(RecordedOp::Readlink(path.clone()));
+                    if let Some(target) = self.readlink_responses.get(&path) {
+                        let mut resp = Vec::new();
+                        push_u32(&mut resp, id);
+                        push_u32(&mut resp, 1);
+                        push_str(&mut resp, target);
+                        push_str(&mut resp, "");
+                        push_u32(&mut resp, 0);
+                        self.enqueue_packet(SSH_FXP_NAME, &resp);
+                    } else {
+                        self.enqueue_status(id, SSH_FX_NO_SUCH_FILE, "No such symlink");
+                    }
+                }
+                SSH_FXP_SYMLINK => {
+                    let id = dec.read_u32().expect("id");
+                    let first_arg = dec.read_string_lossy().expect("first");
+                    let second_arg = dec.read_string_lossy().expect("second");
+                    self.recorded_ops
+                        .lock()
+                        .expect("ops")
+                        .push(RecordedOp::Symlink {
+                            first_arg,
+                            second_arg,
+                        });
+                    self.enqueue_status(id, SSH_FX_OK, "OK");
+                }
+                SSH_FXP_EXTENDED => {
+                    let id = dec.read_u32().expect("id");
+                    let ext = dec.read_string_lossy().expect("ext");
+                    match ext.as_str() {
+                        EXT_POSIX_RENAME => {
+                            let old = dec.read_string_lossy().expect("old");
+                            let new = dec.read_string_lossy().expect("new");
+                            self.recorded_ops
+                                .lock()
+                                .expect("ops")
+                                .push(RecordedOp::PosixRename(old, new));
+                            self.enqueue_status(id, SSH_FX_OK, "OK");
+                        }
+                        EXT_COPY_DATA => {
+                            let read_handle = dec.read_bytes().expect("read_handle");
+                            let read_offset = dec.read_u64().expect("read_offset");
+                            let length = dec.read_u64().expect("length");
+                            let write_handle = dec.read_bytes().expect("write_handle");
+                            let write_offset = dec.read_u64().expect("write_offset");
+                            self.recorded_ops
+                                .lock()
+                                .expect("ops")
+                                .push(RecordedOp::CopyData {
+                                    read_offset,
+                                    length,
+                                    write_offset,
+                                });
+                            if self.reject_copy_data_unsupported {
+                                self.enqueue_status(id, SSH_FX_OP_UNSUPPORTED, "Unsupported");
+                                return;
+                            }
+                            let Some(src_path) = self.open_handles.get(&read_handle).cloned()
+                            else {
+                                self.enqueue_status(id, SSH_FX_FAILURE, "Bad read handle");
+                                return;
+                            };
+                            let Some(dst_path) = self.open_handles.get(&write_handle).cloned()
+                            else {
+                                self.enqueue_status(id, SSH_FX_FAILURE, "Bad write handle");
+                                return;
+                            };
+                            let mut files = self.files.lock().expect("lock files");
+                            let Some(src_bytes) = files.get(&src_path).cloned() else {
+                                self.enqueue_status(id, SSH_FX_NO_SUCH_FILE, "Missing src");
+                                return;
+                            };
+                            let r_start = read_offset as usize;
+                            let r_end = (r_start + length as usize).min(src_bytes.len());
+                            let slice = &src_bytes[r_start..r_end];
+                            let dst = files.entry(dst_path).or_default();
+                            let w_start = write_offset as usize;
+                            let w_end = w_start + slice.len();
+                            if dst.len() < w_end {
+                                dst.resize(w_end, 0);
+                            }
+                            dst[w_start..w_end].copy_from_slice(slice);
+                            self.enqueue_status(id, SSH_FX_OK, "OK");
+                        }
+                        other => {
+                            self.enqueue_status(
+                                id,
+                                SSH_FX_OP_UNSUPPORTED,
+                                &format!("Unknown extension {other}"),
+                            );
+                        }
+                    }
                 }
                 SSH_FXP_STAT | SSH_FXP_LSTAT => {
                     let id = dec.read_u32().expect("id");
@@ -843,21 +2285,11 @@ mod tests {
                                 self.enqueue_packet(SSH_FXP_ATTRS, &resp);
                             }
                             Err((code, msg)) => {
-                                let mut resp = Vec::new();
-                                push_u32(&mut resp, id);
-                                push_u32(&mut resp, *code);
-                                push_str(&mut resp, msg);
-                                push_str(&mut resp, "");
-                                self.enqueue_packet(SSH_FXP_STATUS, &resp);
+                                self.enqueue_status(id, *code, msg);
                             }
                         }
                     } else {
-                        let mut resp = Vec::new();
-                        push_u32(&mut resp, id);
-                        push_u32(&mut resp, SSH_FX_NO_SUCH_FILE);
-                        push_str(&mut resp, "No such file");
-                        push_str(&mut resp, "");
-                        self.enqueue_packet(SSH_FXP_STATUS, &resp);
+                        self.enqueue_status(id, SSH_FX_NO_SUCH_FILE, "No such file");
                     }
                 }
                 other => panic!("unexpected mock packet type {other}"),
@@ -890,30 +2322,6 @@ mod tests {
                 *slot = q.pop_front().expect("byte available");
             }
             Ok(n)
-        }
-    }
-
-    fn encode_attrs(buf: &mut Vec<u8>, attrs: &SftpAttrs) {
-        let mut flags = 0u32;
-        if attrs.size.is_some() {
-            flags |= SSH_FILEXFER_ATTR_SIZE;
-        }
-        if attrs.permissions.is_some() {
-            flags |= SSH_FILEXFER_ATTR_PERMISSIONS;
-        }
-        if attrs.mtime.is_some() {
-            flags |= SSH_FILEXFER_ATTR_ACMODTIME;
-        }
-        push_u32(buf, flags);
-        if let Some(size) = attrs.size {
-            push_u64(buf, size);
-        }
-        if let Some(mode) = attrs.permissions {
-            push_u32(buf, mode);
-        }
-        if let Some(mtime) = attrs.mtime {
-            push_u32(buf, mtime);
-            push_u32(buf, mtime);
         }
     }
 
@@ -1027,5 +2435,311 @@ mod tests {
         let mut cursor = Cursor::new(huge);
         let err = read_packet(&mut cursor).expect_err("oversized len rejected");
         assert!(err.is_transport_error());
+    }
+
+    #[test]
+    fn version_handshake_parses_advertised_extensions_and_plain_v3() {
+        // Plain v3 without extension pairs.
+        let (plain_server, plain_reader, _) = MockSftpServer::new(vec![]);
+        let plain = SftpClient::connect(plain_reader, plain_server).expect("plain handshake");
+        assert!(!plain.supports_posix_rename());
+        assert!(!plain.supports_copy_data());
+        assert_eq!(plain.extensions(), SftpExtensions::default());
+
+        // OpenSSH server advertising posix-rename, copy-data, and extra extensions.
+        let (mut ext_server, ext_reader, _) = MockSftpServer::new(vec![]);
+        ext_server.version_extensions = vec![
+            (EXT_POSIX_RENAME.to_owned(), b"1".to_vec()),
+            ("statvfs@openssh.com".to_owned(), b"2".to_vec()),
+            (EXT_COPY_DATA.to_owned(), b"1".to_vec()),
+        ];
+        let ext = SftpClient::connect(ext_reader, ext_server).expect("ext handshake");
+        assert!(ext.supports_posix_rename());
+        assert!(ext.supports_copy_data());
+
+        // Unsupported extension versions are ignored.
+        let (mut v2_server, v2_reader, _) = MockSftpServer::new(vec![]);
+        v2_server.version_extensions = vec![
+            (EXT_POSIX_RENAME.to_owned(), b"2".to_vec()),
+            (EXT_COPY_DATA.to_owned(), b"9".to_vec()),
+        ];
+        let v2 = SftpClient::connect(v2_reader, v2_server).expect("v2 handshake");
+        assert!(!v2.supports_posix_rename());
+        assert!(!v2.supports_copy_data());
+    }
+
+    #[test]
+    fn namespace_and_metadata_packets_encode_and_decode_cleanly() {
+        let (mut server, reader, _) = MockSftpServer::new(vec![]);
+        server.readlink_responses.insert(
+            "/var/www/current".to_owned(),
+            "/var/www/releases/42".to_owned(),
+        );
+        let recorded = Arc::clone(&server.recorded_ops);
+
+        let mut client = SftpClient::connect(reader, server).expect("handshake");
+        client.mkdir("/tmp/newdir", Some(0o755)).expect("mkdir");
+        client.remove("/tmp/old.txt").expect("remove");
+        client.rmdir("/tmp/empty").expect("rmdir");
+        client.rename("/tmp/a", "/tmp/b").expect("rename");
+        client
+            .posix_rename("/tmp/stage", "/tmp/target")
+            .expect("posix_rename");
+        client
+            .setstat(
+                "/tmp/target",
+                SftpAttrs {
+                    size: None,
+                    permissions: Some(0o640),
+                    mtime: Some(1_700_000_123),
+                },
+            )
+            .expect("setstat");
+        assert_eq!(
+            client.readlink("/var/www/current").expect("readlink"),
+            "/var/www/releases/42"
+        );
+        // OpenSSH SSH_FXP_SYMLINK expects (targetpath, linkpath) order on the wire.
+        client
+            .symlink("/var/www/releases/42", "/var/www/next")
+            .expect("symlink");
+
+        let ops = recorded.lock().expect("ops");
+        assert_eq!(
+            ops.as_slice(),
+            &[
+                RecordedOp::Mkdir(
+                    "/tmp/newdir".to_owned(),
+                    SftpAttrs {
+                        size: None,
+                        permissions: Some(0o755),
+                        mtime: None,
+                    },
+                ),
+                RecordedOp::Remove("/tmp/old.txt".to_owned()),
+                RecordedOp::Rmdir("/tmp/empty".to_owned()),
+                RecordedOp::Rename("/tmp/a".to_owned(), "/tmp/b".to_owned()),
+                RecordedOp::PosixRename("/tmp/stage".to_owned(), "/tmp/target".to_owned()),
+                RecordedOp::Setstat(
+                    "/tmp/target".to_owned(),
+                    SftpAttrs {
+                        size: None,
+                        permissions: Some(0o640),
+                        mtime: Some(1_700_000_123),
+                    },
+                ),
+                RecordedOp::Readlink("/var/www/current".to_owned()),
+                RecordedOp::Symlink {
+                    first_arg: "/var/www/releases/42".to_owned(),
+                    second_arg: "/var/www/next".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_data_succeeds_when_supported_and_signals_fallback_when_unsupported() {
+        let payload: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        let (mut server, reader, closed) = MockSftpServer::new(vec![]);
+        server.version_extensions = vec![(EXT_COPY_DATA.to_owned(), b"1".to_vec())];
+        let files = Arc::clone(&server.files);
+        files
+            .lock()
+            .expect("files")
+            .insert("/src.bin".to_owned(), payload.clone());
+
+        let mut client = SftpClient::connect(reader, server).expect("handshake");
+        let mut reported = 0u64;
+        let copied = client
+            .copy_data_file(
+                "/src.bin",
+                "/dst.bin",
+                payload.len() as u64,
+                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+                SftpAttrs::default(),
+                &|| false,
+                &mut |delta| reported += delta,
+            )
+            .expect("copy_data");
+        assert!(copied);
+        assert_eq!(reported, payload.len() as u64);
+        assert_eq!(files.lock().expect("files").get("/dst.bin"), Some(&payload));
+        assert_eq!(closed.lock().expect("closed").len(), 2);
+
+        // Server advertising copy-data but rejecting it with SSH_FX_OP_UNSUPPORTED closes handles
+        // cleanly and returns Ok(false) so caller can fall back to pipelined streaming.
+        let (mut fb_server, fb_reader, fb_closed) = MockSftpServer::new(vec![]);
+        fb_server.version_extensions = vec![(EXT_COPY_DATA.to_owned(), b"1".to_vec())];
+        fb_server.reject_copy_data_unsupported = true;
+        fb_server
+            .files
+            .lock()
+            .expect("files")
+            .insert("/src.bin".to_owned(), vec![1, 2, 3, 4]);
+        let mut fb_client = SftpClient::connect(fb_reader, fb_server).expect("handshake");
+        let fallback = fb_client
+            .copy_data_file(
+                "/src.bin",
+                "/dst.bin",
+                4,
+                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+                SftpAttrs::default(),
+                &|| false,
+                &mut |_| {},
+            )
+            .expect("fallback signal");
+        assert!(!fallback);
+        assert_eq!(fb_closed.lock().expect("closed").len(), 2);
+        assert_eq!(
+            fb_client.realpath(".").expect("session reusable"),
+            "/home/deploy"
+        );
+    }
+
+    #[test]
+    fn pipelined_read_handles_multi_window_short_reads_and_mid_stream_cancel() {
+        // 450 KiB (> 12 * 32 KiB pipeline window) with non-chunk-aligned tail.
+        let expected: Vec<u8> = (0..450_123).map(|i| ((i * 31) % 256) as u8).collect();
+        let (mut server, reader, closed) = MockSftpServer::new(vec![]);
+        server
+            .files
+            .lock()
+            .expect("files")
+            .insert("/big.bin".to_owned(), expected.clone());
+        // Simulate a server enforcing a 10_000-byte maximum read response (mid-file short reads).
+        server.max_read_chunk = Some(10_000);
+
+        let mut client = SftpClient::connect(reader, server).expect("handshake");
+        let handle = client
+            .open("/big.bin", SSH_FXF_READ, SftpAttrs::default())
+            .expect("open");
+        let mut received = Vec::with_capacity(expected.len());
+        let total = client
+            .read_file_pipelined(
+                &handle,
+                Some(expected.len() as u64),
+                &|| false,
+                &mut |chunk| {
+                    received.extend_from_slice(chunk);
+                    Ok(())
+                },
+            )
+            .expect("pipelined read");
+        client.close(&handle).expect("close");
+        assert_eq!(total, expected.len() as u64);
+        assert_eq!(received, expected);
+
+        // Cancel partway through a pipelined read; remaining in-flight packets must drain cleanly
+        // so close() and subsequent realpath() stay completely synchronized.
+        let handle2 = client
+            .open("/big.bin", SSH_FXF_READ, SftpAttrs::default())
+            .expect("open2");
+        let chunks_seen = std::sync::atomic::AtomicUsize::new(0);
+        let cancel_err = client
+            .read_file_pipelined(
+                &handle2,
+                None,
+                &|| chunks_seen.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+                &mut |_| {
+                    chunks_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .expect_err("cancelled read");
+        assert!(matches!(cancel_err, SftpError::Cancelled));
+        client.close(&handle2).expect("close after cancel");
+        assert_eq!(closed.lock().expect("closed").len(), 2);
+        assert_eq!(
+            client
+                .realpath(".")
+                .expect("stream synchronized after cancel"),
+            "/home/deploy"
+        );
+    }
+
+    #[test]
+    fn pipelined_write_handles_multi_window_cancel_and_status_error_without_desync() {
+        let payload: Vec<u8> = (0..460_000).map(|i| ((i * 17) % 256) as u8).collect();
+        let (server, reader, closed) = MockSftpServer::new(vec![]);
+        let files = Arc::clone(&server.files);
+
+        let mut client = SftpClient::connect(reader, server).expect("handshake");
+        let handle = client
+            .open(
+                "/uploaded.bin",
+                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+                SftpAttrs::default(),
+            )
+            .expect("open write");
+        let mut progress = 0u64;
+        let written = client
+            .write_stream_pipelined(
+                &handle,
+                &mut Cursor::new(&payload),
+                &|| false,
+                &mut |delta| progress += delta,
+            )
+            .expect("pipelined write");
+        client.close(&handle).expect("close write");
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(progress, payload.len() as u64);
+        assert_eq!(
+            files.lock().expect("files").get("/uploaded.bin"),
+            Some(&payload)
+        );
+
+        // Cancel mid-write: in-flight responses must drain cleanly so close + realpath succeed.
+        let handle2 = client
+            .open(
+                "/cancelled.bin",
+                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+                SftpAttrs::default(),
+            )
+            .expect("open cancel write");
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let cancel_err = client
+            .write_stream_pipelined(
+                &handle2,
+                &mut Cursor::new(&payload),
+                &|| checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 8,
+                &mut |_| {},
+            )
+            .expect_err("cancelled write");
+        assert!(matches!(cancel_err, SftpError::Cancelled));
+        client.close(&handle2).expect("close after write cancel");
+        assert_eq!(closed.lock().expect("closed").len(), 2);
+        assert_eq!(
+            client
+                .realpath(".")
+                .expect("stream synchronized after write cancel"),
+            "/home/deploy"
+        );
+
+        // Mid-pipeline server write failure (e.g., ENOSPC) drains remaining in-flight responses
+        // cleanly and leaves the session healthy for close + subsequent commands.
+        let (mut fail_server, fail_reader, _) = MockSftpServer::new(vec![]);
+        fail_server.fail_write_after_offset = Some((SFTP_PIPELINE_CHUNK_SIZE * 4) as u64);
+        let mut fail_client = SftpClient::connect(fail_reader, fail_server).expect("handshake");
+        let h_fail = fail_client
+            .open(
+                "/full.bin",
+                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+                SftpAttrs::default(),
+            )
+            .expect("open fail");
+        let err = fail_client
+            .write_stream_pipelined(&h_fail, &mut Cursor::new(&payload), &|| false, &mut |_| {})
+            .expect_err("write failure");
+        assert!(!err.is_transport_error());
+        assert_eq!(err.display_message(), "No space left on device");
+        fail_client
+            .close(&h_fail)
+            .expect("close after write failure");
+        assert_eq!(
+            fail_client
+                .realpath(".")
+                .expect("stream synchronized after write error"),
+            "/home/deploy"
+        );
     }
 }

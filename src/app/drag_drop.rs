@@ -9,6 +9,7 @@ use rune::{
 };
 
 use crate::fs::{self, EntryKind};
+use crate::location::{Location, SshTarget};
 use crate::ops::{TransferItem, TransferKind};
 use crate::pane::{PaneLoadState, PaneSide};
 
@@ -17,7 +18,7 @@ use super::{AppState, QueuedTransfer, path_is_same_or_descendant};
 /// Lightweight metadata for a single dragged filesystem entry inside an in-app drag payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DragSourceItem {
-    pub path: PathBuf,
+    pub path: Location,
     pub name: String,
     pub kind: EntryKind,
 }
@@ -30,6 +31,20 @@ pub struct FileDragPayload {
     pub items: Vec<DragSourceItem>,
 }
 
+impl FileDragPayload {
+    /// Returns `true` when this drag originated from a remote SSH pane.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.items.first().is_some_and(|item| item.path.is_remote())
+    }
+
+    /// Returns the SSH target when dragging from a remote pane, or `None` for local drags.
+    #[must_use]
+    pub fn source_ssh_target(&self) -> Option<&SshTarget> {
+        self.items.first().and_then(|item| item.path.ssh_target())
+    }
+}
+
 /// Identifies the specific UI drop target currently hovered by an active drag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropTarget {
@@ -37,11 +52,11 @@ pub enum DropTarget {
     DirectoryRow {
         side: PaneSide,
         index: usize,
-        path: PathBuf,
+        path: Location,
     },
     ParentRow {
         side: PaneSide,
-        path: PathBuf,
+        path: Location,
     },
 }
 
@@ -61,7 +76,7 @@ impl DropTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoveredDropTarget {
     pub target: DropTarget,
-    pub dst_dir: PathBuf,
+    pub dst_dir: Location,
     pub dst_dev_id: Option<u64>,
 }
 
@@ -70,7 +85,7 @@ pub struct HoveredDropTarget {
 pub struct ActiveDragState {
     pub payload: FileDragPayload,
     /// O(1) lookup set for dimming dragged source rows in the source pane.
-    pub source_paths: HashSet<PathBuf>,
+    pub source_paths: HashSet<Location>,
     pub hovered_target: Option<HoveredDropTarget>,
 }
 
@@ -101,6 +116,7 @@ pub struct ExternalDragOutState {
 ///
 /// Rejects empty source slices, same-directory drops (for both Move and Copy), self-drops,
 /// and drops into any descendant of a dragged directory without performing UI-thread disk I/O.
+#[cfg(test)]
 #[must_use]
 pub fn is_valid_drop_destination(sources: &[PathBuf], dst_dir: &Path) -> bool {
     if sources.is_empty() {
@@ -271,13 +287,38 @@ pub fn resolve_external_drop_execution_kind(
     }
 }
 
-fn is_valid_drop_items(items: &[DragSourceItem], dst_dir: &Path) -> bool {
+fn is_valid_drop_items(items: &[DragSourceItem], dst_dir: &Location) -> bool {
     if items.is_empty() {
         return false;
     }
     items
         .iter()
-        .all(|item| is_valid_drop_source_path(&item.path, dst_dir))
+        .all(|item| is_valid_drop_source_location(&item.path, dst_dir))
+}
+
+/// Pure lexical guard validating whether local or remote `sources` may be dropped into `dst_dir`.
+///
+/// Rejects empty source slices, same-parent drops, self-drops, and drops into any descendant of a
+/// dragged directory on the same local filesystem or SSH target (respecting POSIX segment
+/// boundaries so `/var/log2` is not treated as a descendant of `/var/log`).
+#[must_use]
+pub fn is_valid_drop_location_destination(sources: &[Location], dst_dir: &Location) -> bool {
+    if sources.is_empty() {
+        return false;
+    }
+    sources
+        .iter()
+        .all(|src| is_valid_drop_source_location(src, dst_dir))
+}
+
+fn is_valid_drop_source_location(src: &Location, dst_dir: &Location) -> bool {
+    if src.parent().as_ref() == Some(dst_dir) {
+        return false;
+    }
+    if dst_dir.is_same_or_descendant_of(src) {
+        return false;
+    }
+    true
 }
 
 fn is_valid_drop_source_path(src: &Path, dst_dir: &Path) -> bool {
@@ -290,7 +331,8 @@ fn is_valid_drop_source_path(src: &Path, dst_dir: &Path) -> bool {
     true
 }
 
-/// Resolves whether a drag-and-drop transfer performs a Move or Copy under macOS Finder rules:
+/// Resolves whether a local-to-local drag-and-drop transfer performs a Move or Copy under macOS
+/// Finder rules:
 /// - `⌥ Option` held → Copy (takes precedence over `⌘ Command` for safety).
 /// - `⌘ Command` held → Move.
 /// - Cross-volume (`source_dev_id != dst_dev_id` when both are known) → Copy.
@@ -313,12 +355,40 @@ pub const fn resolve_drag_transfer_kind(
     }
 }
 
+/// Resolves whether an in-app drag-and-drop transfer across local and/or remote SSH locations
+/// performs a Move or Copy following macOS Finder volume and modifier rules:
+/// - `⌥ Option` held (including `⌥+⌘`) → Copy.
+/// - `⌘ Command` held alone → Move.
+/// - `(Local, Local)` → same-volume Move, cross-volume Copy.
+/// - `(Ssh(a), Ssh(b))` with `a == b` → Move (same remote host).
+/// - `(Local, Ssh)` | `(Ssh, Local)` | `(Ssh(a), Ssh(b))` with `a != b` → Copy.
+#[must_use]
+pub fn resolve_location_drag_transfer_kind(
+    source_ssh: Option<&SshTarget>,
+    source_dev_id: Option<u64>,
+    dst_ssh: Option<&SshTarget>,
+    dst_dev_id: Option<u64>,
+    mods: Mods,
+) -> TransferKind {
+    if mods.alt {
+        return TransferKind::Copy;
+    }
+    if mods.cmd {
+        return TransferKind::Move;
+    }
+    match (source_ssh, dst_ssh) {
+        (None, None) => resolve_drag_transfer_kind(source_dev_id, dst_dev_id, mods),
+        (Some(src_host), Some(dst_host)) if src_host == dst_host => TransferKind::Move,
+        _ => TransferKind::Copy,
+    }
+}
+
 impl AppState {
-    /// Returns `true` when no transfer, conflict banner, popover, or inline editor blocks starting a drag.
+    /// Returns `true` when no transfer, modal banner, popover, or inline editor blocks starting a drag.
     #[must_use]
     pub fn can_start_file_drag(&self) -> bool {
         self.active_op.is_none()
-            && self.pending_conflict.is_none()
+            && !self.has_modal_banner()
             && self.rename.is_none()
             && self.new_folder.is_none()
             && self.path_jump.is_none()
@@ -327,7 +397,8 @@ impl AppState {
             && self.connect_server.is_none()
     }
 
-    /// Builds an in-app [`FileDragPayload`] for row `index` in `side` following macOS Finder rules.
+    /// Builds an in-app [`FileDragPayload`] for row `index` in `side` following macOS Finder rules
+    /// for both local and remote SSH panes.
     ///
     /// Returns `None` for the synthetic `..` parent row, unready panes, or while another mutating
     /// workflow/editor/popover is active.
@@ -338,9 +409,6 @@ impl AppState {
         }
         let pane = self.pane(side);
         if pane.load_state != PaneLoadState::Ready {
-            return None;
-        }
-        if pane.is_remote() {
             return None;
         }
         let entry = pane.entries.get(index)?;
@@ -358,20 +426,17 @@ impl AppState {
                 let dev_id = targets.first().and_then(|e| e.dev_id).or(pane.dev_id);
                 let items = targets
                     .into_iter()
-                    .filter_map(|e| {
-                        let path = e.as_local_path()?.to_path_buf();
-                        Some(DragSourceItem {
-                            path,
-                            name: e.name,
-                            kind: e.kind,
-                        })
+                    .map(|e| DragSourceItem {
+                        path: e.path,
+                        name: e.name,
+                        kind: e.kind,
                     })
                     .collect();
                 (items, dev_id)
             }
             None => (
                 vec![DragSourceItem {
-                    path: entry.as_local_path()?.to_path_buf(),
+                    path: entry.path.clone(),
                     name: entry.name.clone(),
                     kind: entry.kind,
                 }],
@@ -422,7 +487,7 @@ impl AppState {
     /// Returns `true` if `target` can accept `payload` without self/descendant/same-dir violations.
     #[must_use]
     pub fn accepts_file_drop_target(&self, payload: &FileDragPayload, target: &DropTarget) -> bool {
-        if self.active_op.is_some() || self.pending_conflict.is_some() {
+        if self.active_op.is_some() || self.has_modal_banner() {
             return false;
         }
         let target_side = target.side();
@@ -430,15 +495,12 @@ impl AppState {
             return false;
         }
         let pane = self.pane(target_side);
-        if pane.load_state != PaneLoadState::Ready || pane.is_remote() {
+        if pane.load_state != PaneLoadState::Ready {
             return false;
         }
         match target {
             DropTarget::Pane(side) => {
-                let Some(cwd) = pane.local_cwd() else {
-                    return false;
-                };
-                *side != payload.source_side && is_valid_drop_items(&payload.items, cwd)
+                *side != payload.source_side && is_valid_drop_items(&payload.items, &pane.cwd)
             }
             DropTarget::DirectoryRow { path, .. } | DropTarget::ParentRow { path, .. } => {
                 is_valid_drop_items(&payload.items, path)
@@ -450,7 +512,7 @@ impl AppState {
     pub fn update_drag_hover(
         &mut self,
         target: DropTarget,
-        dst_dir: PathBuf,
+        dst_dir: Location,
         dst_dev_id: Option<u64>,
         phase: PayloadHoverPhase,
         tx: &mut Tx,
@@ -513,13 +575,21 @@ impl AppState {
         let mut item = DragItem::new();
         let mut count = 0usize;
         if let Some(drag) = &self.active_drag {
+            if drag.payload.is_remote() {
+                return None;
+            }
             for entry in &drag.payload.items {
-                item = item.file(entry.path.clone());
+                let local = entry.path.as_local_path()?;
+                item = item.file(local.to_path_buf());
                 count += 1;
             }
         } else if let Some(payload) = self.build_row_drag_payload(side, index) {
+            if payload.is_remote() {
+                return None;
+            }
             for entry in payload.items {
-                item = item.file(entry.path);
+                let local = entry.path.as_local_path()?;
+                item = item.file(local.to_path_buf());
                 count += 1;
             }
         }
@@ -530,17 +600,22 @@ impl AppState {
     }
 
     /// Clears active in-app drag dimming and hover highlights cleanly on drop, Escape, or cancel,
-    /// or promotes source dimming into `external_drag_out` on window-exit handoff.
+    /// or promotes source dimming into `external_drag_out` on window-exit handoff (local only).
     pub fn end_file_drag(&mut self, outcome: PayloadDragOutcome) {
         let Some(drag) = self.active_drag.take() else {
             return;
         };
         let source_side = drag.payload.source_side;
-        if outcome == PayloadDragOutcome::HandedOff {
+        if outcome == PayloadDragOutcome::HandedOff && !drag.payload.is_remote() {
             let item_names = drag.payload.items.into_iter().map(|i| i.name).collect();
+            let local_paths: HashSet<PathBuf> = drag
+                .source_paths
+                .into_iter()
+                .filter_map(|loc| loc.as_local_path().map(Path::to_path_buf))
+                .collect();
             self.external_drag_out = Some(ExternalDragOutState {
                 source_side,
-                source_paths: drag.source_paths,
+                source_paths: local_paths,
                 item_names,
             });
             if let Some(hovered) = drag.hovered_target {
@@ -560,7 +635,8 @@ impl AppState {
     /// Marks source rows dimmed when a native OS drag-out session starts (`El::on_drag_start`).
     ///
     /// When the session started via `PayloadDragOutcome::HandedOff`, `external_drag_out` is
-    /// already populated and preserved without resetting.
+    /// already populated and preserved without resetting. Remote panes never hand off to external
+    /// OS drag-out.
     pub fn begin_external_drag_out(&mut self, side: PaneSide, index: usize, _tx: &mut Tx) {
         if self.external_drag_out.is_some() {
             return;
@@ -568,7 +644,14 @@ impl AppState {
         let Some(payload) = self.build_row_drag_payload(side, index) else {
             return;
         };
-        let source_paths = payload.items.iter().map(|i| i.path.clone()).collect();
+        if payload.is_remote() {
+            return;
+        }
+        let source_paths: HashSet<PathBuf> = payload
+            .items
+            .iter()
+            .filter_map(|i| i.path.as_local_path().map(Path::to_path_buf))
+            .collect();
         let item_names = payload.items.into_iter().map(|i| i.name).collect();
         self.external_drag_out = Some(ExternalDragOutState {
             source_side: side,
@@ -609,7 +692,11 @@ impl AppState {
                 }) {
                     self.close_preview(tx);
                 }
-                self.refresh_panes_after_batch_removal(&source_paths, tx);
+                let removed_locs: Vec<crate::location::Location> = source_paths
+                    .into_iter()
+                    .map(crate::location::Location::Local)
+                    .collect();
+                self.refresh_panes_after_batch_removal(&removed_locs, tx);
                 self.status_notice = Some(format!("Moved {item_desc}"));
             }
             DragOutcome::Copied => {
@@ -638,34 +725,56 @@ impl AppState {
     pub fn resolved_active_drag_kind(&self) -> Option<TransferKind> {
         let drag = self.active_drag.as_ref()?;
         let dst_dev_id = drag.hovered_target.as_ref().and_then(|h| h.dst_dev_id);
-        Some(resolve_drag_transfer_kind(
+        let dst_ssh = drag
+            .hovered_target
+            .as_ref()
+            .and_then(|h| h.dst_dir.ssh_target());
+        let src_ssh = drag.payload.source_ssh_target();
+        if drag.hovered_target.is_none() {
+            return Some(resolve_drag_transfer_kind(
+                drag.payload.source_dev_id,
+                None,
+                self.active_mods,
+            ));
+        }
+        Some(resolve_location_drag_transfer_kind(
+            src_ssh,
             drag.payload.source_dev_id,
+            dst_ssh,
             dst_dev_id,
             self.active_mods,
         ))
     }
 
-    /// Returns `true` if `path` in `side` is currently dimmed as part of an active in-app drag
+    /// Returns `true` if `location` in `side` is currently dimmed as part of an active in-app drag
     /// or handed-off native macOS drag-out session.
     #[must_use]
-    pub fn is_path_dragged(&self, side: PaneSide, path: &Path) -> bool {
+    pub fn is_location_dragged(&self, side: PaneSide, location: &Location) -> bool {
         let in_app = self.active_drag.as_ref().is_some_and(|drag| {
-            drag.payload.source_side == side && drag.source_paths.contains(path)
+            drag.payload.source_side == side && drag.source_paths.contains(location)
         });
-        let external_out = self
-            .external_drag_out
-            .as_ref()
-            .is_some_and(|drag| drag.source_side == side && drag.source_paths.contains(path));
+        let external_out = location.as_local_path().is_some_and(|path| {
+            self.external_drag_out
+                .as_ref()
+                .is_some_and(|drag| drag.source_side == side && drag.source_paths.contains(path))
+        });
         in_app || external_out
     }
 
-    /// Handles an accepted in-app file drop, resolving Finder Move/Copy semantics and enqueuing
-    /// the transfer onto the off-thread queue.
+    /// Returns `true` if local `path` in `side` is currently dimmed as part of an active drag.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_path_dragged(&self, side: PaneSide, path: &Path) -> bool {
+        self.is_location_dragged(side, &Location::Local(path.to_path_buf()))
+    }
+
+    /// Handles an accepted in-app file drop across local or remote locations, resolving Finder
+    /// Move/Copy semantics and enqueuing the transfer onto the off-thread queue.
     pub fn handle_file_drop(
         &mut self,
         payload: &FileDragPayload,
         target: &DropTarget,
-        dst_dir: &Path,
+        dst_dir: &Location,
         dst_dev_id: Option<u64>,
         tx: &mut Tx,
     ) {
@@ -675,8 +784,14 @@ impl AppState {
             self.end_file_drag(PayloadDragOutcome::Cancelled);
             return;
         }
-        let kind = resolve_drag_transfer_kind(payload.source_dev_id, dst_dev_id, mods);
-        let sources: Vec<PathBuf> = payload.items.iter().map(|i| i.path.clone()).collect();
+        let kind = resolve_location_drag_transfer_kind(
+            payload.source_ssh_target(),
+            payload.source_dev_id,
+            dst_dir.ssh_target(),
+            dst_dev_id,
+            mods,
+        );
+        let sources: Vec<Location> = payload.items.iter().map(|i| i.path.clone()).collect();
         let source_side = payload.source_side;
         self.end_file_drag(PayloadDragOutcome::Dropped);
         self.enqueue_dropped_transfer(sources, dst_dir, kind, Some(source_side), tx);
@@ -727,7 +842,10 @@ impl AppState {
                 None => return false,
             },
             DropTarget::DirectoryRow { path, .. } | DropTarget::ParentRow { path, .. } => {
-                path.as_path()
+                match path.as_local_path() {
+                    Some(local) => local,
+                    None => return false,
+                }
             }
         };
         is_valid_external_drop_destination(paths, dst_dir, TransferKind::Copy)
@@ -805,11 +923,9 @@ impl AppState {
                 drag.resolved_kind = kind;
                 let invalid_now = drag.hovered_target.as_ref().is_some_and(|hovered| {
                     !drag.source_paths.is_empty()
-                        && !is_valid_external_drop_destination(
-                            &drag.source_paths,
-                            &hovered.dst_dir,
-                            kind,
-                        )
+                        && hovered.dst_dir.as_local_path().is_none_or(|local_dst| {
+                            !is_valid_external_drop_destination(&drag.source_paths, local_dst, kind)
+                        })
                 });
                 if invalid_now {
                     drag.hovered_target = None;
@@ -956,7 +1072,7 @@ impl AppState {
         }
         let next_hover = valid_kind.map(|_| HoveredDropTarget {
             target,
-            dst_dir,
+            dst_dir: Location::Local(dst_dir),
             dst_dev_id,
         });
         if drag.hovered_target == next_hover {
@@ -1100,8 +1216,8 @@ impl AppState {
 
     fn enqueue_validated_transfers(
         &mut self,
-        sources: Vec<PathBuf>,
-        dst_dir: &Path,
+        sources: Vec<Location>,
+        dst_dir: &Location,
         kind: TransferKind,
         source_pane: Option<PaneSide>,
         tx: &mut Tx,
@@ -1112,7 +1228,7 @@ impl AppState {
                 kind,
                 item: TransferItem {
                     src,
-                    dst_dir: dst_dir.to_path_buf(),
+                    dst_dir: dst_dir.clone(),
                 },
             })
             .collect();
@@ -1131,20 +1247,27 @@ impl AppState {
         if !self.ensure_not_busy() || !is_valid_external_drop_destination(&sources, dst_dir, kind) {
             return false;
         }
-        self.enqueue_validated_transfers(sources, dst_dir, kind, None, tx);
+        let loc_sources = sources.into_iter().map(Location::Local).collect();
+        self.enqueue_validated_transfers(
+            loc_sources,
+            &Location::Local(dst_dir.to_path_buf()),
+            kind,
+            None,
+            tx,
+        );
         true
     }
 
-    /// Shared drop-transfer entrypoint for validated in-app file drops.
+    /// Shared drop-transfer entrypoint for validated in-app file drops across local or remote panes.
     pub fn enqueue_dropped_transfer(
         &mut self,
-        sources: Vec<PathBuf>,
-        dst_dir: &Path,
+        sources: Vec<Location>,
+        dst_dir: &Location,
         kind: TransferKind,
         source_pane: Option<PaneSide>,
         tx: &mut Tx,
     ) -> bool {
-        if !self.ensure_not_busy() || !is_valid_drop_destination(&sources, dst_dir) {
+        if !self.ensure_not_busy() || !is_valid_drop_location_destination(&sources, dst_dir) {
             return false;
         }
         self.enqueue_validated_transfers(sources, dst_dir, kind, source_pane, tx);

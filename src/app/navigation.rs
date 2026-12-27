@@ -220,7 +220,7 @@ impl AppState {
 
     /// Navigates `side` back one entry in its directory history (`⌘[`), restoring cursor proximity.
     pub fn go_back(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
-        if self.window_closed || self.pending_conflict.is_some() {
+        if self.window_closed || self.has_modal_banner() {
             return false;
         }
         self.dismiss_transient_ui(tx);
@@ -235,7 +235,7 @@ impl AppState {
 
     /// Navigates `side` forward one entry in its directory history (`⌘]`), restoring cursor proximity.
     pub fn go_forward(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
-        if self.window_closed || self.pending_conflict.is_some() {
+        if self.window_closed || self.has_modal_banner() {
             return false;
         }
         self.dismiss_transient_ui(tx);
@@ -544,7 +544,7 @@ impl AppState {
     /// Activates `side` (when inactive) and opens the inline direct path editor inside `side`'s
     /// pane header, prefilled and selected with that pane's current directory path.
     pub fn open_path_jump_for(&mut self, side: PaneSide, tx: &mut Tx) {
-        if self.window_closed || self.pending_conflict.is_some() {
+        if self.window_closed || self.has_modal_banner() {
             return;
         }
         self.set_active_pane(side);
@@ -710,17 +710,11 @@ impl AppState {
         edit.anchor = 0;
         edit.focus = selection_end;
 
-        let Some(src_path) = entry.as_local_path().map(Path::to_path_buf) else {
-            self.status_notice = Some(
-                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
-            );
-            return false;
-        };
         self.rename_edit = edit;
         self.rename = Some(RenameMeta {
             side,
             index,
-            src_path,
+            src_path: entry.path,
             original_name: entry.name,
             error: None,
         });
@@ -758,6 +752,7 @@ impl AppState {
         let Some(meta) = self.rename.as_ref() else {
             return false;
         };
+        let meta_side = meta.side;
         let src_path = meta.src_path.clone();
         let original_name = meta.original_name.clone();
 
@@ -778,7 +773,14 @@ impl AppState {
             return true;
         }
 
-        if ops::rename_would_collide(&src_path, &trimmed) {
+        let collides = match &src_path {
+            Location::Local(local_path) => ops::rename_would_collide(local_path, &trimmed),
+            Location::Ssh(_) => crate::remote_ops::remote_name_exists_in_listing(
+                &self.pane(meta_side).entries,
+                &trimmed,
+            ),
+        };
+        if collides {
             let msg = format!("\"{trimmed}\" already exists");
             if let Some(meta_mut) = self.rename.as_mut() {
                 meta_mut.error = Some(msg.clone());
@@ -800,19 +802,58 @@ impl AppState {
         self.active_op = Some(ActiveOp::single());
         self.sync_standard_undo_menu();
 
-        let Some(handle) = self.app_handle.clone() else {
-            let outcome = ops::execute_rename(&src_path, &trimmed);
-            self.finish_op_outcome(outcome, tx);
-            return true;
-        };
-
-        let _ = rune::task::spawn("zeropane rename", move || {
-            let outcome = ops::execute_rename(&src_path, &trimmed);
-            handle.update_if(move |state, tx| {
-                state.finish_op_outcome(outcome, tx);
-                true
-            });
-        });
+        match src_path {
+            Location::Local(local_src) => {
+                let Some(handle) = self.app_handle.clone() else {
+                    let outcome = ops::execute_rename(&local_src, &trimmed);
+                    self.finish_op_outcome(outcome, tx);
+                    return true;
+                };
+                let _ = rune::task::spawn("zeropane rename", move || {
+                    let outcome = ops::execute_rename(&local_src, &trimmed);
+                    handle.update_if(move |state, tx| {
+                        state.finish_op_outcome(outcome, tx);
+                        true
+                    });
+                });
+            }
+            Location::Ssh(remote_src) => {
+                let backend = Arc::clone(&self.ssh_backend);
+                let run_sync = self.app_handle.is_none() || {
+                    #[cfg(test)]
+                    {
+                        self.sync_remote_backend
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+                if run_sync {
+                    let outcome = crate::remote_ops::execute_remote_rename(
+                        backend.as_ref(),
+                        &remote_src,
+                        &trimmed,
+                    );
+                    self.finish_op_outcome(outcome, tx);
+                    return true;
+                }
+                let Some(handle) = self.app_handle.clone() else {
+                    return true;
+                };
+                let _ = rune::task::spawn("zeropane remote rename", move || {
+                    let outcome = crate::remote_ops::execute_remote_rename(
+                        backend.as_ref(),
+                        &remote_src,
+                        &trimmed,
+                    );
+                    handle.update_if(move |state, tx| {
+                        state.finish_op_outcome(outcome, tx);
+                        true
+                    });
+                });
+            }
+        }
         true
     }
 
@@ -833,13 +874,13 @@ impl AppState {
         self.close_empty_filter_bar(self.active);
 
         let side = self.active;
-        let Some(parent_dir) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
-            self.status_notice = Some(
-                "Remote file operations are not yet supported in read-only SSH mode".to_owned(),
-            );
-            return false;
+        let parent_dir = self.pane(side).cwd.clone();
+        let initial = match &parent_dir {
+            Location::Local(local_dir) => ops::default_new_folder_name(local_dir),
+            Location::Ssh(_) => {
+                crate::remote_ops::default_new_remote_folder_name(&self.pane(side).entries)
+            }
         };
-        let initial = ops::default_new_folder_name(&parent_dir);
         let mut edit = TextEdit::new(initial);
         edit.anchor = 0;
         edit.focus = edit.text.len();
@@ -857,7 +898,7 @@ impl AppState {
 
     /// Opens and focuses the inline quick-filter bar (`⌘F`) for the active pane with zero disk I/O.
     pub fn open_quick_filter(&mut self, tx: &mut Tx) -> bool {
-        if self.window_closed || self.pending_conflict.is_some() {
+        if self.window_closed || self.has_modal_banner() {
             return false;
         }
         self.dismiss_transient_ui(tx);
@@ -1040,6 +1081,7 @@ impl AppState {
         let Some(meta) = self.new_folder.as_ref() else {
             return false;
         };
+        let meta_side = meta.side;
         let parent_dir = meta.parent_dir.clone();
 
         let trimmed = match ops::validate_entry_name(&self.new_folder_edit.text) {
@@ -1054,7 +1096,14 @@ impl AppState {
             }
         };
 
-        if ops::folder_name_exists(&parent_dir, &trimmed) {
+        let exists = match &parent_dir {
+            Location::Local(local_dir) => ops::folder_name_exists(local_dir, &trimmed),
+            Location::Ssh(_) => crate::remote_ops::remote_name_exists_in_listing(
+                &self.pane(meta_side).entries,
+                &trimmed,
+            ),
+        };
+        if exists {
             let msg = format!("\"{trimmed}\" already exists");
             if let Some(meta_mut) = self.new_folder.as_mut() {
                 meta_mut.error = Some(msg.clone());
@@ -1076,19 +1125,58 @@ impl AppState {
         self.active_op = Some(ActiveOp::single());
         self.sync_standard_undo_menu();
 
-        let Some(handle) = self.app_handle.clone() else {
-            let outcome = ops::execute_create_folder(&parent_dir, &trimmed);
-            self.finish_op_outcome(outcome, tx);
-            return true;
-        };
-
-        let _ = rune::task::spawn("zeropane create folder", move || {
-            let outcome = ops::execute_create_folder(&parent_dir, &trimmed);
-            handle.update_if(move |state, tx| {
-                state.finish_op_outcome(outcome, tx);
-                true
-            });
-        });
+        match parent_dir {
+            Location::Local(local_parent) => {
+                let Some(handle) = self.app_handle.clone() else {
+                    let outcome = ops::execute_create_folder(&local_parent, &trimmed);
+                    self.finish_op_outcome(outcome, tx);
+                    return true;
+                };
+                let _ = rune::task::spawn("zeropane create folder", move || {
+                    let outcome = ops::execute_create_folder(&local_parent, &trimmed);
+                    handle.update_if(move |state, tx| {
+                        state.finish_op_outcome(outcome, tx);
+                        true
+                    });
+                });
+            }
+            Location::Ssh(remote_parent) => {
+                let backend = Arc::clone(&self.ssh_backend);
+                let run_sync = self.app_handle.is_none() || {
+                    #[cfg(test)]
+                    {
+                        self.sync_remote_backend
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+                if run_sync {
+                    let outcome = crate::remote_ops::execute_remote_create_folder(
+                        backend.as_ref(),
+                        &remote_parent,
+                        &trimmed,
+                    );
+                    self.finish_op_outcome(outcome, tx);
+                    return true;
+                }
+                let Some(handle) = self.app_handle.clone() else {
+                    return true;
+                };
+                let _ = rune::task::spawn("zeropane remote create folder", move || {
+                    let outcome = crate::remote_ops::execute_remote_create_folder(
+                        backend.as_ref(),
+                        &remote_parent,
+                        &trimmed,
+                    );
+                    handle.update_if(move |state, tx| {
+                        state.finish_op_outcome(outcome, tx);
+                        true
+                    });
+                });
+            }
+        }
         true
     }
 

@@ -8,6 +8,7 @@ use crate::app::{
     RENAME_INPUT_KEY, TerminalPickerState,
 };
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortSpec};
+use crate::location::Location;
 use crate::ops::{ConflictResolution, TransferKind};
 use crate::pane::PaneSide;
 use crate::preview::{
@@ -581,8 +582,8 @@ fn conflict_banner_renders_actions_hides_self_overwrite_and_handles_cancel_click
     let mut state = sample_state();
     state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: PathBuf::from("/Users/demo/Projects/zeropane/main.rs"),
-        dst_dir: PathBuf::from("/Users/demo/Documents"),
+        src: Location::local("/Users/demo/Projects/zeropane/main.rs"),
+        dst_dir: Location::local("/Users/demo/Documents"),
         target_name: "main.rs".to_owned(),
         allow_overwrite: true,
     }));
@@ -606,8 +607,8 @@ fn conflict_banner_renders_actions_hides_self_overwrite_and_handles_cancel_click
     let mut same_state = sample_state();
     same_state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: PathBuf::from("/Users/demo/Projects/zeropane/main.rs"),
-        dst_dir: PathBuf::from("/Users/demo/Projects/zeropane"),
+        src: Location::local("/Users/demo/Projects/zeropane/main.rs"),
+        dst_dir: Location::local("/Users/demo/Projects/zeropane"),
         target_name: "main.rs".to_owned(),
         allow_overwrite: false,
     }));
@@ -1139,16 +1140,16 @@ fn multi_selection_modifier_clicks_status_summary_and_batch_conflict_banner() {
         s.pending_conflict = Some(ConflictPrompt {
             info: ConflictInfo {
                 kind: TransferKind::Copy,
-                src: PathBuf::from("/Users/demo/Projects/zeropane/Cargo.toml"),
-                dst_dir: PathBuf::from("/Users/demo/Documents"),
+                src: Location::local("/Users/demo/Projects/zeropane/Cargo.toml"),
+                dst_dir: Location::local("/Users/demo/Documents"),
                 target_name: "Cargo.toml".to_owned(),
                 allow_overwrite: true,
             },
             remaining: VecDeque::from([QueuedTransfer {
                 kind: TransferKind::Copy,
                 item: TransferItem {
-                    src: PathBuf::from("/Users/demo/Projects/zeropane/README.md"),
-                    dst_dir: PathBuf::from("/Users/demo/Documents"),
+                    src: Location::local("/Users/demo/Projects/zeropane/README.md"),
+                    dst_dir: Location::local("/Users/demo/Documents"),
                 },
             }]),
             progress: BatchProgress::batch(TransferKind::Copy, 2, Some(PaneSide::Left)),
@@ -2947,8 +2948,8 @@ fn status_bar_progress_indicator_handles_delay_determinate_indeterminate_cancel_
         std::collections::VecDeque::new(),
         batch,
         crate::ops::TransferItem {
-            src: PathBuf::from("/Users/demo/Projects/zeropane/archive.iso"),
-            dst_dir: PathBuf::from("/Users/demo/Applications"),
+            src: Location::local("/Users/demo/Projects/zeropane/archive.iso"),
+            dst_dir: Location::local("/Users/demo/Applications"),
         },
         control.clone(),
         crate::app::LiveOpProgress {
@@ -3045,8 +3046,8 @@ fn status_bar_progress_indicator_handles_delay_determinate_indeterminate_cancel_
         std::collections::VecDeque::new(),
         esc_batch,
         crate::ops::TransferItem {
-            src: PathBuf::from("/Users/demo/Projects/zeropane/movie.mov"),
-            dst_dir: PathBuf::from("/Users/demo/Applications"),
+            src: Location::local("/Users/demo/Projects/zeropane/movie.mov"),
+            dst_dir: Location::local("/Users/demo/Applications"),
         },
         esc_control.clone(),
         crate::app::LiveOpProgress {
@@ -3641,4 +3642,98 @@ fn connect_server_popover_remote_badge_and_metadata_quick_look_render_and_intera
     rt.frame(0.0);
     assert!(rt.state.connect_server.is_none());
     assert!(rt.find("connect-server-popover").is_none());
+}
+
+#[test]
+fn remote_delete_banner_status_hints_and_delete_progress_render_and_interact() {
+    use crate::app::{ActiveOp, LiveOpProgress, OpProgressKind, RemoteDeletePrompt};
+    use crate::location::{RemotePath, SshTarget};
+    use crate::ops::TransferControl;
+
+    let host = SshTarget::new("prod-web");
+    let remote_dir = RemotePath::new(host.clone(), "/var/log");
+    let left_entries = vec![
+        DirEntry::parent_row(RemotePath::new(host, "/var")),
+        DirEntry::from_parts(
+            "syslog".to_owned(),
+            remote_dir.join("syslog"),
+            EntryKind::File,
+            Some(2_048),
+            "just now".to_owned(),
+        ),
+    ];
+    let left = PaneState::with_entries(Location::Ssh(remote_dir.clone()), left_entries, 1);
+    let state = AppState::with_panes(
+        left,
+        sample_right_pane(),
+        PaneSide::Left,
+        Some(PathBuf::from("/Users/demo")),
+    );
+    let mut rt = runtime(state);
+
+    // 1. Remote active pane switches bottom status bar shortcut hint to `[F8 / ⌘⌫] Delete`.
+    assert_eq!(
+        status_shortcut_hints(&rt.state),
+        REMOTE_STATUS_SHORTCUT_HINTS
+    );
+    assert!(REMOTE_STATUS_SHORTCUT_HINTS.contains("[F8 / ⌘⌫] Delete"));
+
+    // Switching to local right pane restores `[F8 / ⌘⌫] Trash`.
+    rt.update(|s, tx| s.switch_active_pane(tx));
+    rt.frame(0.0);
+    assert_eq!(status_shortcut_hints(&rt.state), STATUS_SHORTCUT_HINTS);
+    rt.update(|s, tx| s.switch_active_pane(tx));
+    rt.frame(0.0);
+
+    // 2. Remote permanent-delete confirmation banner renders above status bar and handles Cancel.
+    rt.update(|s, _| {
+        s.pending_remote_delete = Some(RemoteDeletePrompt {
+            source_pane: PaneSide::Left,
+            targets: vec![remote_dir.join("syslog")],
+            display_names: vec!["syslog".to_owned()],
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("remote-delete-banner").is_some());
+    assert!(rt.find("remote-delete-confirm").is_some());
+    assert!(rt.find("remote-delete-cancel").is_some());
+    let banner_rect = rect_of(&rt, "remote-delete-banner");
+    let bar_rect = rect_of(&rt, "status-bar");
+    assert!(banner_rect[1] + banner_rect[3] <= bar_rect[1] + 1.0);
+
+    rt.click("remote-delete-cancel");
+    rt.frame(0.0);
+    assert!(rt.state.pending_remote_delete.is_none());
+    assert!(rt.find("remote-delete-banner").is_none());
+
+    // 3. Indeterminate recursive remote delete progress renders item count and Cancel button.
+    let del_control = TransferControl::new();
+    let del_control_clone = del_control.clone();
+    rt.update(|s, _| {
+        s.active_op = Some(ActiveOp::for_remote_delete(
+            5,
+            PaneSide::Left,
+            del_control_clone,
+            LiveOpProgress {
+                kind: OpProgressKind::Delete,
+                entry_name: "build".to_owned(),
+                current_item: 1,
+                total_items: 1,
+                bytes_done: 0,
+                bytes_total: None,
+                files_done: 142,
+            },
+            true,
+        ));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("op-progress-track").is_some());
+    assert!(rt.find("op-cancel-btn").is_some());
+    assert_eq!(
+        format_status_summary(&rt.state),
+        "Deleting \"build\" — 142 items"
+    );
+    rt.click("op-cancel-btn");
+    rt.frame(0.0);
+    assert!(del_control.is_cancelled());
 }

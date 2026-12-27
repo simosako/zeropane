@@ -52,7 +52,7 @@ impl AppState {
         if self.window_closed {
             self.reopen_window(tx);
         }
-        if self.pending_conflict.is_some() {
+        if self.has_modal_banner() {
             return false;
         }
         self.clear_type_ahead();

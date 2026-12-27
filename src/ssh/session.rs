@@ -6,8 +6,11 @@
 //! disconnected.
 
 use std::collections::HashMap;
-use std::io::{BufReader, BufWriter, Read};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::SystemTime;
@@ -15,8 +18,37 @@ use std::time::SystemTime;
 use crate::fs::DirListing;
 use crate::location::{ParsedSshLocation, RemotePath, SshTarget, normalize_posix_path};
 use crate::ssh::sftp::{
-    MAX_REMOTE_DIR_ENTRIES, SftpAttrs, SftpClient, SftpError, build_remote_dir_listing,
+    MAX_REMOTE_DIR_ENTRIES, SSH_FX_NO_SUCH_FILE, SSH_FXF_CREAT, SSH_FXF_EXCL, SSH_FXF_READ,
+    SSH_FXF_TRUNC, SSH_FXF_WRITE, SftpAttrs, SftpClient, SftpError, SftpRawEntry, SftpWriteState,
+    build_remote_dir_listing,
 };
+
+/// Monotonic counter for unique hidden backup names during non-POSIX overwrite renames.
+static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Error returned by cancellable remote filesystem operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteFsError {
+    Cancelled,
+    Message(String),
+}
+
+impl RemoteFsError {
+    /// Extracts a concise error message.
+    #[must_use]
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => "Cancelled".to_owned(),
+            Self::Message(msg) => msg,
+        }
+    }
+}
+
+impl From<String> for RemoteFsError {
+    fn from(msg: String) -> Self {
+        Self::Message(msg)
+    }
+}
 
 /// Absolute path to macOS system OpenSSH binary (invoked directly without a shell).
 const SYSTEM_SSH_BIN: &str = "/usr/bin/ssh";
@@ -76,6 +108,88 @@ pub trait RemoteFsBackend: Send + Sync {
 
     /// Resolves a remote symbolic link on demand via SFTP `STAT` (following symlinks).
     fn stat_follow(&self, remote: &RemotePath) -> Result<RemoteStatKind, String>;
+
+    /// Queries metadata for `remote` without following symbolic links (`SSH_FXP_LSTAT`).
+    /// Returns `Ok(None)` when the path does not exist (`SSH_FX_NO_SUCH_FILE`).
+    fn lstat(&self, remote: &RemotePath) -> Result<Option<SftpAttrs>, String>;
+
+    /// Reads raw entries of `remote` without entry truncation (used for recursive copies/deletes).
+    fn read_dir_raw(
+        &self,
+        remote: &RemotePath,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Vec<SftpRawEntry>, RemoteFsError>;
+
+    /// Creates a remote directory (`SSH_FXP_MKDIR`) with optional POSIX mode bits.
+    fn mkdir(&self, remote: &RemotePath, permissions: Option<u32>) -> Result<(), String>;
+
+    /// Removes a remote file or symbolic link without dereferencing (`SSH_FXP_REMOVE`).
+    fn remove_file(&self, remote: &RemotePath) -> Result<(), String>;
+
+    /// Removes an empty remote directory (`SSH_FXP_RMDIR`).
+    fn rmdir(&self, remote: &RemotePath) -> Result<(), String>;
+
+    /// Renames `old` to `new` on the same SSH host. When `overwrite` is `true`, uses
+    /// `posix-rename@openssh.com` if advertised or falls back to a safe backup-swap sequence.
+    fn rename(&self, old: &RemotePath, new: &RemotePath, overwrite: bool) -> Result<(), String>;
+
+    /// Best-effort metadata application (`SSH_FXP_SETSTAT`) ignoring non-fatal server rejections
+    /// while still propagating transport errors.
+    fn setstat_best_effort(&self, remote: &RemotePath, attrs: SftpAttrs) -> Result<(), String>;
+
+    /// Reads a remote symbolic link target path without dereferencing (`SSH_FXP_READLINK`).
+    fn readlink(&self, remote: &RemotePath) -> Result<String, String>;
+
+    /// Creates a remote symbolic link at `link` pointing to `target_path` (`SSH_FXP_SYMLINK`).
+    fn symlink(&self, target_path: &str, link: &RemotePath) -> Result<(), String>;
+
+    /// Streams a local file to `remote_dst` using bounded in-flight pipelined writes.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_file(
+        &self,
+        local_src: &Path,
+        remote_dst: &RemotePath,
+        attrs: SftpAttrs,
+        exclusive: bool,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError>;
+
+    /// Streams `remote_src` to a local file using bounded in-flight pipelined reads.
+    fn download_file(
+        &self,
+        remote_src: &RemotePath,
+        local_dst: &Path,
+        known_size: Option<u64>,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError>;
+
+    /// Copies a regular file between two paths on the same SSH host, using OpenSSH `copy-data`
+    /// when supported and falling back transparently to pipelined streaming.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_remote_file_same_host(
+        &self,
+        src: &RemotePath,
+        dst: &RemotePath,
+        total_bytes: u64,
+        dst_attrs: SftpAttrs,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError>;
+
+    /// Streams a regular file directly between two distinct SSH hosts in bounded memory with
+    /// deterministic lock ordering and zero local disk staging.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_remote_file_cross_host(
+        &self,
+        src: &RemotePath,
+        dst: &RemotePath,
+        known_size: Option<u64>,
+        dst_attrs: SftpAttrs,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError>;
 
     /// Returns currently cached/connected SSH targets in deterministic sorted order.
     fn active_targets(&self) -> Vec<SshTarget>;
@@ -188,16 +302,66 @@ pub fn extract_concise_ssh_error(raw: &str) -> Option<String> {
 }
 
 /// Abstract single-target SFTP session trait used internally so `SshSessionManager` caching,
-/// reuse, eviction, and cleanup can be unit-tested without spawning `/usr/bin/ssh`.
+/// reuse, eviction, dual-host locking, and cleanup can be unit-tested without spawning `/usr/bin/ssh`.
 trait ManagedSession: Send {
     fn remote_home(&self) -> &str;
+    fn supports_posix_rename(&self) -> bool;
     fn read_dir(
         &mut self,
         path: &str,
         max_entries: usize,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<(Vec<crate::ssh::sftp::SftpRawEntry>, bool), SftpError>;
+    ) -> Result<(Vec<SftpRawEntry>, bool), SftpError>;
     fn stat(&mut self, path: &str) -> Result<SftpAttrs, SftpError>;
+    fn lstat(&mut self, path: &str) -> Result<SftpAttrs, SftpError>;
+    fn mkdir(&mut self, path: &str, permissions: Option<u32>) -> Result<(), SftpError>;
+    fn remove(&mut self, path: &str) -> Result<(), SftpError>;
+    fn rmdir(&mut self, path: &str) -> Result<(), SftpError>;
+    fn rename(&mut self, oldpath: &str, newpath: &str) -> Result<(), SftpError>;
+    fn posix_rename(&mut self, oldpath: &str, newpath: &str) -> Result<(), SftpError>;
+    fn setstat(&mut self, path: &str, attrs: SftpAttrs) -> Result<(), SftpError>;
+    fn readlink(&mut self, path: &str) -> Result<String, SftpError>;
+    fn symlink(&mut self, targetpath: &str, linkpath: &str) -> Result<(), SftpError>;
+    fn open(&mut self, path: &str, pflags: u32, attrs: SftpAttrs) -> Result<Vec<u8>, SftpError>;
+    fn close(&mut self, handle: &[u8]) -> Result<(), SftpError>;
+    fn read_file_pipelined(
+        &mut self,
+        handle: &[u8],
+        known_size: Option<u64>,
+        is_cancelled: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), SftpError>,
+    ) -> Result<u64, SftpError>;
+    fn write_file_from_reader(
+        &mut self,
+        handle: &[u8],
+        source: &mut dyn Read,
+        is_cancelled: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, SftpError>;
+    fn write_state_chunk(
+        &mut self,
+        state: &mut SftpWriteState,
+        data: &[u8],
+        is_cancelled: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<(), SftpError>;
+    fn write_state_finish(
+        &mut self,
+        state: &mut SftpWriteState,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, SftpError>;
+    fn write_state_abort(&mut self, state: &mut SftpWriteState) -> Result<(), SftpError>;
+    #[allow(clippy::too_many_arguments)]
+    fn copy_file_same_session(
+        &mut self,
+        src_path: &str,
+        dst_path: &str,
+        total_bytes: u64,
+        dst_pflags: u32,
+        dst_attrs: SftpAttrs,
+        is_cancelled: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, SftpError>;
     fn stderr_hint(&self) -> Option<String>;
     fn terminate(&mut self);
 }
@@ -279,17 +443,142 @@ impl ManagedSession for LiveSshSession {
         &self.remote_home
     }
 
+    fn supports_posix_rename(&self) -> bool {
+        self.client.supports_posix_rename()
+    }
+
     fn read_dir(
         &mut self,
         path: &str,
         max_entries: usize,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<(Vec<crate::ssh::sftp::SftpRawEntry>, bool), SftpError> {
+    ) -> Result<(Vec<SftpRawEntry>, bool), SftpError> {
         self.client.read_dir(path, max_entries, is_cancelled)
     }
 
     fn stat(&mut self, path: &str) -> Result<SftpAttrs, SftpError> {
         self.client.stat(path)
+    }
+
+    fn lstat(&mut self, path: &str) -> Result<SftpAttrs, SftpError> {
+        self.client.lstat(path)
+    }
+
+    fn mkdir(&mut self, path: &str, permissions: Option<u32>) -> Result<(), SftpError> {
+        self.client.mkdir(path, permissions)
+    }
+
+    fn remove(&mut self, path: &str) -> Result<(), SftpError> {
+        self.client.remove(path)
+    }
+
+    fn rmdir(&mut self, path: &str) -> Result<(), SftpError> {
+        self.client.rmdir(path)
+    }
+
+    fn rename(&mut self, oldpath: &str, newpath: &str) -> Result<(), SftpError> {
+        self.client.rename(oldpath, newpath)
+    }
+
+    fn posix_rename(&mut self, oldpath: &str, newpath: &str) -> Result<(), SftpError> {
+        self.client.posix_rename(oldpath, newpath)
+    }
+
+    fn setstat(&mut self, path: &str, attrs: SftpAttrs) -> Result<(), SftpError> {
+        self.client.setstat(path, attrs)
+    }
+
+    fn readlink(&mut self, path: &str) -> Result<String, SftpError> {
+        self.client.readlink(path)
+    }
+
+    fn symlink(&mut self, targetpath: &str, linkpath: &str) -> Result<(), SftpError> {
+        self.client.symlink(targetpath, linkpath)
+    }
+
+    fn open(&mut self, path: &str, pflags: u32, attrs: SftpAttrs) -> Result<Vec<u8>, SftpError> {
+        self.client.open(path, pflags, attrs)
+    }
+
+    fn close(&mut self, handle: &[u8]) -> Result<(), SftpError> {
+        self.client.close(handle)
+    }
+
+    fn read_file_pipelined(
+        &mut self,
+        handle: &[u8],
+        known_size: Option<u64>,
+        is_cancelled: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), SftpError>,
+    ) -> Result<u64, SftpError> {
+        self.client
+            .read_file_pipelined(handle, known_size, is_cancelled, on_chunk)
+    }
+
+    fn write_file_from_reader(
+        &mut self,
+        handle: &[u8],
+        source: &mut dyn Read,
+        is_cancelled: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, SftpError> {
+        let mut reader = source;
+        self.client
+            .write_stream_pipelined(handle, &mut reader, is_cancelled, on_progress)
+    }
+
+    fn write_state_chunk(
+        &mut self,
+        state: &mut SftpWriteState,
+        data: &[u8],
+        is_cancelled: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<(), SftpError> {
+        self.client
+            .write_state_chunk(state, data, is_cancelled, on_progress)
+    }
+
+    fn write_state_finish(
+        &mut self,
+        state: &mut SftpWriteState,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, SftpError> {
+        self.client.write_state_finish(state, on_progress)
+    }
+
+    fn write_state_abort(&mut self, state: &mut SftpWriteState) -> Result<(), SftpError> {
+        self.client.write_state_abort(state)
+    }
+
+    fn copy_file_same_session(
+        &mut self,
+        src_path: &str,
+        dst_path: &str,
+        total_bytes: u64,
+        dst_pflags: u32,
+        dst_attrs: SftpAttrs,
+        is_cancelled: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, SftpError> {
+        if self.client.copy_data_file(
+            src_path,
+            dst_path,
+            total_bytes,
+            dst_pflags,
+            dst_attrs,
+            is_cancelled,
+            on_progress,
+        )? {
+            return Ok(total_bytes);
+        }
+        self.client.copy_file_via_stream(
+            src_path,
+            dst_path,
+            dst_pflags,
+            dst_attrs,
+            is_cancelled,
+            on_progress,
+        )
     }
 
     fn stderr_hint(&self) -> Option<String> {
@@ -405,6 +694,60 @@ fn format_session_error(
     }
 }
 
+fn map_sftp_to_remote_err(
+    target: &SshTarget,
+    err: SftpError,
+    stderr_hint: Option<String>,
+) -> (bool, RemoteFsError) {
+    match err {
+        SftpError::Cancelled => (false, RemoteFsError::Cancelled),
+        other => (
+            other.is_transport_error(),
+            RemoteFsError::Message(format_session_error(target, &other, stderr_hint)),
+        ),
+    }
+}
+
+fn make_backup_sibling(target: &RemotePath) -> RemotePath {
+    let parent = target
+        .parent()
+        .unwrap_or_else(|| RemotePath::new(target.target.clone(), "/"));
+    let seq = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base = target.display_name().replace('/', "_");
+    parent.join(&format!(".zeropane-backup-{pid}-{seq}-{base}"))
+}
+
+impl SshSessionManager {
+    fn with_session<T>(
+        &self,
+        target: &SshTarget,
+        f: impl FnOnce(&mut dyn ManagedSession) -> Result<T, SftpError>,
+    ) -> Result<T, RemoteFsError> {
+        let handle = self
+            .get_or_connect(target)
+            .map_err(RemoteFsError::Message)?;
+        let result = {
+            let mut session = handle
+                .lock()
+                .map_err(|_| RemoteFsError::Message("SSH session lock poisoned".to_owned()))?;
+            match f(session.as_mut()) {
+                Ok(val) => Ok(val),
+                Err(err) => Err(map_sftp_to_remote_err(target, err, session.stderr_hint())),
+            }
+        };
+        match result {
+            Ok(val) => Ok(val),
+            Err((evict, err)) => {
+                if evict {
+                    self.evict_if_same(target, &handle);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
 impl RemoteFsBackend for SshSessionManager {
     fn list_parsed(
         &self,
@@ -472,28 +815,365 @@ impl RemoteFsBackend for SshSessionManager {
     }
 
     fn stat_follow(&self, remote: &RemotePath) -> Result<RemoteStatKind, String> {
-        let handle = self.get_or_connect(&remote.target)?;
-        let result = {
-            let mut session = handle
-                .lock()
-                .map_err(|_| "SSH session lock poisoned".to_owned())?;
-            match session.stat(&remote.path) {
-                Ok(attrs) => Ok(RemoteStatKind::from_attrs(attrs)),
-                Err(err) => Err((
-                    err.is_transport_error(),
-                    format_session_error(&remote.target, &err, session.stderr_hint()),
-                )),
+        self.with_session(&remote.target, |session| {
+            session.stat(&remote.path).map(RemoteStatKind::from_attrs)
+        })
+        .map_err(RemoteFsError::into_message)
+    }
+
+    fn lstat(&self, remote: &RemotePath) -> Result<Option<SftpAttrs>, String> {
+        self.with_session(&remote.target, |session| {
+            match session.lstat(&remote.path) {
+                Ok(attrs) => Ok(Some(attrs)),
+                Err(SftpError::Status {
+                    code: SSH_FX_NO_SUCH_FILE,
+                    ..
+                }) => Ok(None),
+                Err(err) => Err(err),
             }
-        };
-        match result {
-            Ok(kind) => Ok(kind),
-            Err((evict, msg)) => {
-                if evict {
-                    self.evict_if_same(&remote.target, &handle);
-                }
-                Err(msg)
-            }
+        })
+        .map_err(RemoteFsError::into_message)
+    }
+
+    fn read_dir_raw(
+        &self,
+        remote: &RemotePath,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Vec<SftpRawEntry>, RemoteFsError> {
+        self.with_session(&remote.target, |session| {
+            session
+                .read_dir(&remote.path, usize::MAX, is_cancelled)
+                .map(|(entries, _)| entries)
+        })
+    }
+
+    fn mkdir(&self, remote: &RemotePath, permissions: Option<u32>) -> Result<(), String> {
+        self.with_session(&remote.target, |session| {
+            session.mkdir(&remote.path, permissions)
+        })
+        .map_err(RemoteFsError::into_message)
+    }
+
+    fn remove_file(&self, remote: &RemotePath) -> Result<(), String> {
+        self.with_session(&remote.target, |session| session.remove(&remote.path))
+            .map_err(RemoteFsError::into_message)
+    }
+
+    fn rmdir(&self, remote: &RemotePath) -> Result<(), String> {
+        self.with_session(&remote.target, |session| session.rmdir(&remote.path))
+            .map_err(RemoteFsError::into_message)
+    }
+
+    fn rename(&self, old: &RemotePath, new: &RemotePath, overwrite: bool) -> Result<(), String> {
+        if old.target != new.target {
+            return Err("Cannot rename across different SSH hosts".to_owned());
         }
+        self.with_session(&old.target, |session| {
+            if !overwrite {
+                return session.rename(&old.path, &new.path);
+            }
+            if session.supports_posix_rename() {
+                return session.posix_rename(&old.path, &new.path);
+            }
+            // Fallback for plain SFTP v3 servers without `posix-rename@openssh.com`:
+            // move existing destination to a temporary backup sibling, rename, then delete backup.
+            match session.lstat(&new.path) {
+                Ok(existing_attrs) => {
+                    let backup = make_backup_sibling(new);
+                    session.rename(&new.path, &backup.path)?;
+                    if let Err(err) = session.rename(&old.path, &new.path) {
+                        if !err.is_transport_error() {
+                            let _ = session.rename(&backup.path, &new.path);
+                        }
+                        return Err(err);
+                    }
+                    let cleanup = if existing_attrs.is_dir() && !existing_attrs.is_symlink() {
+                        session.rmdir(&backup.path)
+                    } else {
+                        session.remove(&backup.path)
+                    };
+                    if let Err(err) = cleanup
+                        && err.is_transport_error()
+                    {
+                        return Err(err);
+                    }
+                    Ok(())
+                }
+                Err(SftpError::Status {
+                    code: SSH_FX_NO_SUCH_FILE,
+                    ..
+                }) => session.rename(&old.path, &new.path),
+                Err(err) => Err(err),
+            }
+        })
+        .map_err(RemoteFsError::into_message)
+    }
+
+    fn setstat_best_effort(&self, remote: &RemotePath, attrs: SftpAttrs) -> Result<(), String> {
+        if attrs.permissions.is_none() && attrs.mtime.is_none() {
+            return Ok(());
+        }
+        self.with_session(&remote.target, |session| {
+            match session.setstat(&remote.path, attrs) {
+                Ok(()) => Ok(()),
+                Err(err) if err.is_transport_error() => Err(err),
+                Err(_) => Ok(()),
+            }
+        })
+        .map_err(RemoteFsError::into_message)
+    }
+
+    fn readlink(&self, remote: &RemotePath) -> Result<String, String> {
+        self.with_session(&remote.target, |session| session.readlink(&remote.path))
+            .map_err(RemoteFsError::into_message)
+    }
+
+    fn symlink(&self, target_path: &str, link: &RemotePath) -> Result<(), String> {
+        self.with_session(&link.target, |session| {
+            session.symlink(target_path, &link.path)
+        })
+        .map_err(RemoteFsError::into_message)
+    }
+
+    fn upload_file(
+        &self,
+        local_src: &Path,
+        remote_dst: &RemotePath,
+        attrs: SftpAttrs,
+        exclusive: bool,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError> {
+        if is_cancelled() {
+            return Err(RemoteFsError::Cancelled);
+        }
+        let mut local_file = File::open(local_src).map_err(|err| {
+            RemoteFsError::Message(format!("Failed to open '{}': {err}", local_src.display()))
+        })?;
+        let pflags = if exclusive {
+            SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL
+        } else {
+            SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC
+        };
+        let open_attrs = SftpAttrs {
+            size: None,
+            permissions: attrs.permissions.map(|m| m & 0o7777),
+            mtime: None,
+        };
+        let bytes = self.with_session(&remote_dst.target, |session| {
+            let handle = session.open(&remote_dst.path, pflags, open_attrs)?;
+            let write_res =
+                session.write_file_from_reader(&handle, &mut local_file, is_cancelled, on_progress);
+            let transport_broken = write_res
+                .as_ref()
+                .err()
+                .is_some_and(SftpError::is_transport_error);
+            if !transport_broken
+                && let Err(close_err) = session.close(&handle)
+                && (write_res.is_ok() || close_err.is_transport_error())
+            {
+                return Err(close_err);
+            }
+            let written = write_res?;
+            // Best-effort permission + mtime preservation after close.
+            let meta_attrs = SftpAttrs {
+                size: None,
+                permissions: attrs.permissions.map(|m| m & 0o7777),
+                mtime: attrs.mtime,
+            };
+            if (meta_attrs.permissions.is_some() || meta_attrs.mtime.is_some())
+                && let Err(err) = session.setstat(&remote_dst.path, meta_attrs)
+                && err.is_transport_error()
+            {
+                return Err(err);
+            }
+            Ok(written)
+        })?;
+        Ok(bytes)
+    }
+
+    fn download_file(
+        &self,
+        remote_src: &RemotePath,
+        local_dst: &Path,
+        known_size: Option<u64>,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError> {
+        if is_cancelled() {
+            return Err(RemoteFsError::Cancelled);
+        }
+        let mut local_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(local_dst)
+            .map_err(|err| {
+                RemoteFsError::Message(format!("Failed to create '{}': {err}", local_dst.display()))
+            })?;
+
+        let bytes = self.with_session(&remote_src.target, |session| {
+            let handle = session.open(&remote_src.path, SSH_FXF_READ, SftpAttrs::default())?;
+            let read_res =
+                session.read_file_pipelined(&handle, known_size, is_cancelled, &mut |chunk| {
+                    local_file
+                        .write_all(chunk)
+                        .map_err(|err| SftpError::Status {
+                            code: crate::ssh::sftp::SSH_FX_FAILURE,
+                            message: format!("Failed to write '{}': {err}", local_dst.display()),
+                        })?;
+                    on_progress(chunk.len() as u64);
+                    Ok(())
+                });
+            let transport_broken = read_res
+                .as_ref()
+                .err()
+                .is_some_and(SftpError::is_transport_error);
+            if !transport_broken
+                && let Err(close_err) = session.close(&handle)
+                && (read_res.is_ok() || close_err.is_transport_error())
+            {
+                return Err(close_err);
+            }
+            read_res
+        })?;
+
+        local_file.flush().map_err(|err| {
+            RemoteFsError::Message(format!("Failed to flush '{}': {err}", local_dst.display()))
+        })?;
+        Ok(bytes)
+    }
+
+    fn copy_remote_file_same_host(
+        &self,
+        src: &RemotePath,
+        dst: &RemotePath,
+        total_bytes: u64,
+        dst_attrs: SftpAttrs,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError> {
+        if src.target != dst.target {
+            return self.copy_remote_file_cross_host(
+                src,
+                dst,
+                Some(total_bytes),
+                dst_attrs,
+                is_cancelled,
+                on_progress,
+            );
+        }
+        let open_attrs = SftpAttrs {
+            size: None,
+            permissions: dst_attrs.permissions.map(|m| m & 0o7777),
+            mtime: None,
+        };
+        let pflags = SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC;
+        self.with_session(&src.target, |session| {
+            let copied = session.copy_file_same_session(
+                &src.path,
+                &dst.path,
+                total_bytes,
+                pflags,
+                open_attrs,
+                is_cancelled,
+                on_progress,
+            )?;
+            let meta_attrs = SftpAttrs {
+                size: None,
+                permissions: dst_attrs.permissions.map(|m| m & 0o7777),
+                mtime: dst_attrs.mtime,
+            };
+            if (meta_attrs.permissions.is_some() || meta_attrs.mtime.is_some())
+                && let Err(err) = session.setstat(&dst.path, meta_attrs)
+                && err.is_transport_error()
+            {
+                return Err(err);
+            }
+            Ok(copied)
+        })
+    }
+
+    fn copy_remote_file_cross_host(
+        &self,
+        src: &RemotePath,
+        dst: &RemotePath,
+        known_size: Option<u64>,
+        dst_attrs: SftpAttrs,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError> {
+        if src.target == dst.target {
+            return self.copy_remote_file_same_host(
+                src,
+                dst,
+                known_size.unwrap_or(0),
+                dst_attrs,
+                is_cancelled,
+                on_progress,
+            );
+        }
+        if is_cancelled() {
+            return Err(RemoteFsError::Cancelled);
+        }
+
+        let src_handle = self
+            .get_or_connect(&src.target)
+            .map_err(RemoteFsError::Message)?;
+        let dst_handle = self
+            .get_or_connect(&dst.target)
+            .map_err(RemoteFsError::Message)?;
+
+        // Acquire both host session locks in strict lexicographical authority order to prevent
+        // lock-ordering deadlocks when concurrent transfers run in opposite directions.
+        let src_first = src.target.authority() <= dst.target.authority();
+        let (outcome, evict_src, evict_dst) = {
+            let (mut first_guard, mut second_guard) = if src_first {
+                let g1 = src_handle.lock().map_err(|_| {
+                    RemoteFsError::Message("SSH source session lock poisoned".to_owned())
+                })?;
+                let g2 = dst_handle.lock().map_err(|_| {
+                    RemoteFsError::Message("SSH destination session lock poisoned".to_owned())
+                })?;
+                (g1, g2)
+            } else {
+                let g1 = dst_handle.lock().map_err(|_| {
+                    RemoteFsError::Message("SSH destination session lock poisoned".to_owned())
+                })?;
+                let g2 = src_handle.lock().map_err(|_| {
+                    RemoteFsError::Message("SSH source session lock poisoned".to_owned())
+                })?;
+                (g1, g2)
+            };
+
+            let (src_sess, dst_sess): (&mut dyn ManagedSession, &mut dyn ManagedSession) =
+                if src_first {
+                    (first_guard.as_mut(), second_guard.as_mut())
+                } else {
+                    (second_guard.as_mut(), first_guard.as_mut())
+                };
+
+            stream_between_sessions(
+                &src.target,
+                src_sess,
+                &src.path,
+                &dst.target,
+                dst_sess,
+                &dst.path,
+                known_size,
+                dst_attrs,
+                is_cancelled,
+                on_progress,
+            )
+        };
+
+        if evict_src {
+            self.evict_if_same(&src.target, &src_handle);
+        }
+        if evict_dst {
+            self.evict_if_same(&dst.target, &dst_handle);
+        }
+        outcome
     }
 
     fn active_targets(&self) -> Vec<SshTarget> {
@@ -543,6 +1223,149 @@ impl Drop for SshSessionManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stream_between_sessions(
+    src_target: &SshTarget,
+    src_sess: &mut dyn ManagedSession,
+    src_path: &str,
+    dst_target: &SshTarget,
+    dst_sess: &mut dyn ManagedSession,
+    dst_path: &str,
+    known_size: Option<u64>,
+    dst_attrs: SftpAttrs,
+    is_cancelled: &dyn Fn() -> bool,
+    on_progress: &mut dyn FnMut(u64),
+) -> (Result<u64, RemoteFsError>, bool, bool) {
+    let read_handle = match src_sess.open(src_path, SSH_FXF_READ, SftpAttrs::default()) {
+        Ok(h) => h,
+        Err(err) => {
+            let (evict, mapped) = map_sftp_to_remote_err(src_target, err, src_sess.stderr_hint());
+            return (Err(mapped), evict, false);
+        }
+    };
+
+    let open_attrs = SftpAttrs {
+        size: None,
+        permissions: dst_attrs.permissions.map(|m| m & 0o7777),
+        mtime: None,
+    };
+    let write_handle = match dst_sess.open(
+        dst_path,
+        SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+        open_attrs,
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = src_sess.close(&read_handle);
+            let (evict, mapped) = map_sftp_to_remote_err(dst_target, err, dst_sess.stderr_hint());
+            return (Err(mapped), false, evict);
+        }
+    };
+
+    let mut write_state = SftpWriteState::new(write_handle);
+    let mut dst_err: Option<SftpError> = None;
+
+    let read_res =
+        src_sess.read_file_pipelined(&read_handle, known_size, is_cancelled, &mut |chunk| {
+            if let Err(err) =
+                dst_sess.write_state_chunk(&mut write_state, chunk, is_cancelled, on_progress)
+            {
+                let cancelled = matches!(err, SftpError::Cancelled);
+                dst_err = Some(err);
+                return Err(if cancelled {
+                    SftpError::Cancelled
+                } else {
+                    SftpError::Status {
+                        code: crate::ssh::sftp::SSH_FX_FAILURE,
+                        message: "destination write failed".to_owned(),
+                    }
+                });
+            }
+            Ok(())
+        });
+
+    let mut evict_src = read_res
+        .as_ref()
+        .err()
+        .is_some_and(SftpError::is_transport_error)
+        && dst_err.is_none();
+    let mut evict_dst = write_state.is_transport_broken();
+
+    // Finish or drain destination pipeline, then close destination handle when healthy.
+    let finish_dst_res = if read_res.is_ok() && dst_err.is_none() {
+        dst_sess.write_state_finish(&mut write_state, on_progress)
+    } else {
+        if let Err(abort_err) = dst_sess.write_state_abort(&mut write_state)
+            && abort_err.is_transport_error()
+        {
+            evict_dst = true;
+            if dst_err.is_none() {
+                dst_err = Some(abort_err);
+            }
+        }
+        Ok(0)
+    };
+    if let Err(err) = &finish_dst_res {
+        if err.is_transport_error() {
+            evict_dst = true;
+        }
+        if dst_err.is_none() {
+            dst_err = Some(match err {
+                SftpError::Cancelled => SftpError::Cancelled,
+                SftpError::Protocol(m) => SftpError::Protocol(m.clone()),
+                SftpError::Status { code, message } => SftpError::Status {
+                    code: *code,
+                    message: message.clone(),
+                },
+                SftpError::Io(io_err) => {
+                    SftpError::Io(std::io::Error::new(io_err.kind(), io_err.to_string()))
+                }
+            });
+        }
+    }
+
+    if !evict_dst && let Err(close_err) = dst_sess.close(&write_state.handle) {
+        if close_err.is_transport_error() {
+            evict_dst = true;
+        }
+        if dst_err.is_none() && read_res.is_ok() {
+            dst_err = Some(close_err);
+        }
+    }
+    if !evict_src
+        && let Err(close_err) = src_sess.close(&read_handle)
+        && close_err.is_transport_error()
+    {
+        evict_src = true;
+    }
+
+    if let Some(err) = dst_err {
+        let (evict, mapped) = map_sftp_to_remote_err(dst_target, err, dst_sess.stderr_hint());
+        return (Err(mapped), evict_src, evict_dst || evict);
+    }
+    if let Err(err) = read_res {
+        let (evict, mapped) = map_sftp_to_remote_err(src_target, err, src_sess.stderr_hint());
+        return (Err(mapped), evict_src || evict, evict_dst);
+    }
+
+    // Best-effort metadata preservation on destination after close.
+    let meta_attrs = SftpAttrs {
+        size: None,
+        permissions: dst_attrs.permissions.map(|m| m & 0o7777),
+        mtime: dst_attrs.mtime,
+    };
+    if !evict_dst
+        && (meta_attrs.permissions.is_some() || meta_attrs.mtime.is_some())
+        && let Err(err) = dst_sess.setstat(dst_path, meta_attrs)
+        && err.is_transport_error()
+    {
+        let (_, mapped) = map_sftp_to_remote_err(dst_target, err, dst_sess.stderr_hint());
+        return (Err(mapped), evict_src, true);
+    }
+
+    (Ok(finish_dst_res.unwrap_or(0)), evict_src, evict_dst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,11 +1378,37 @@ mod tests {
         home: String,
         fail_transport: Arc<AtomicBool>,
         terminated: Arc<AtomicUsize>,
+        files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        supports_posix: bool,
+        posix_rename_calls: Arc<AtomicUsize>,
+        plain_rename_calls: Arc<AtomicUsize>,
+        open_handles: HashMap<Vec<u8>, String>,
+        next_handle: u32,
+    }
+
+    impl FakeManagedSession {
+        fn new(home: &str, fail_transport: Arc<AtomicBool>, terminated: Arc<AtomicUsize>) -> Self {
+            Self {
+                home: home.to_owned(),
+                fail_transport,
+                terminated,
+                files: Arc::new(Mutex::new(HashMap::new())),
+                supports_posix: true,
+                posix_rename_calls: Arc::new(AtomicUsize::new(0)),
+                plain_rename_calls: Arc::new(AtomicUsize::new(0)),
+                open_handles: HashMap::new(),
+                next_handle: 1,
+            }
+        }
     }
 
     impl ManagedSession for FakeManagedSession {
         fn remote_home(&self) -> &str {
             &self.home
+        }
+
+        fn supports_posix_rename(&self) -> bool {
+            self.supports_posix
         }
 
         fn read_dir(
@@ -594,6 +1443,242 @@ mod tests {
                 permissions: Some(0o040_755),
                 mtime: None,
             })
+        }
+
+        fn lstat(&mut self, path: &str) -> Result<SftpAttrs, SftpError> {
+            let files = self.files.lock().expect("files");
+            if let Some(data) = files.get(path) {
+                Ok(SftpAttrs {
+                    size: Some(data.len() as u64),
+                    permissions: Some(0o100_644),
+                    mtime: None,
+                })
+            } else {
+                Err(SftpError::Status {
+                    code: SSH_FX_NO_SUCH_FILE,
+                    message: "No such file".to_owned(),
+                })
+            }
+        }
+
+        fn mkdir(&mut self, _path: &str, _permissions: Option<u32>) -> Result<(), SftpError> {
+            Ok(())
+        }
+
+        fn remove(&mut self, path: &str) -> Result<(), SftpError> {
+            self.files.lock().expect("files").remove(path);
+            Ok(())
+        }
+
+        fn rmdir(&mut self, _path: &str) -> Result<(), SftpError> {
+            Ok(())
+        }
+
+        fn rename(&mut self, oldpath: &str, newpath: &str) -> Result<(), SftpError> {
+            self.plain_rename_calls.fetch_add(1, Ordering::SeqCst);
+            let mut files = self.files.lock().expect("files");
+            let data = files.remove(oldpath).ok_or_else(|| SftpError::Status {
+                code: SSH_FX_NO_SUCH_FILE,
+                message: "No such file".to_owned(),
+            })?;
+            files.insert(newpath.to_owned(), data);
+            Ok(())
+        }
+
+        fn posix_rename(&mut self, oldpath: &str, newpath: &str) -> Result<(), SftpError> {
+            self.posix_rename_calls.fetch_add(1, Ordering::SeqCst);
+            let mut files = self.files.lock().expect("files");
+            let data = files.remove(oldpath).ok_or_else(|| SftpError::Status {
+                code: SSH_FX_NO_SUCH_FILE,
+                message: "No such file".to_owned(),
+            })?;
+            files.insert(newpath.to_owned(), data);
+            Ok(())
+        }
+
+        fn setstat(&mut self, _path: &str, _attrs: SftpAttrs) -> Result<(), SftpError> {
+            Ok(())
+        }
+
+        fn readlink(&mut self, _path: &str) -> Result<String, SftpError> {
+            Ok("/target".to_owned())
+        }
+
+        fn symlink(&mut self, _targetpath: &str, _linkpath: &str) -> Result<(), SftpError> {
+            Ok(())
+        }
+
+        fn open(
+            &mut self,
+            path: &str,
+            pflags: u32,
+            _attrs: SftpAttrs,
+        ) -> Result<Vec<u8>, SftpError> {
+            if self.fail_transport.load(Ordering::SeqCst) {
+                return Err(SftpError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                )));
+            }
+            if pflags & SSH_FXF_CREAT != 0 {
+                let mut files = self.files.lock().expect("files");
+                if pflags & SSH_FXF_TRUNC != 0 || !files.contains_key(path) {
+                    files.insert(path.to_owned(), Vec::new());
+                }
+            } else if !self.files.lock().expect("files").contains_key(path) {
+                return Err(SftpError::Status {
+                    code: SSH_FX_NO_SUCH_FILE,
+                    message: "No such file".to_owned(),
+                });
+            }
+            let h = format!("fh{}", self.next_handle).into_bytes();
+            self.next_handle += 1;
+            self.open_handles.insert(h.clone(), path.to_owned());
+            Ok(h)
+        }
+
+        fn close(&mut self, handle: &[u8]) -> Result<(), SftpError> {
+            self.open_handles.remove(handle);
+            Ok(())
+        }
+
+        fn read_file_pipelined(
+            &mut self,
+            handle: &[u8],
+            _known_size: Option<u64>,
+            is_cancelled: &dyn Fn() -> bool,
+            on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), SftpError>,
+        ) -> Result<u64, SftpError> {
+            if is_cancelled() {
+                return Err(SftpError::Cancelled);
+            }
+            let path = self
+                .open_handles
+                .get(handle)
+                .cloned()
+                .ok_or_else(|| SftpError::Protocol("bad handle".to_owned()))?;
+            let data = self
+                .files
+                .lock()
+                .expect("files")
+                .get(&path)
+                .cloned()
+                .unwrap_or_default();
+            for chunk in data.chunks(4096) {
+                if is_cancelled() {
+                    return Err(SftpError::Cancelled);
+                }
+                on_chunk(chunk)?;
+            }
+            Ok(data.len() as u64)
+        }
+
+        fn write_file_from_reader(
+            &mut self,
+            handle: &[u8],
+            source: &mut dyn Read,
+            is_cancelled: &dyn Fn() -> bool,
+            on_progress: &mut dyn FnMut(u64),
+        ) -> Result<u64, SftpError> {
+            let path = self
+                .open_handles
+                .get(handle)
+                .cloned()
+                .ok_or_else(|| SftpError::Protocol("bad handle".to_owned()))?;
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                if is_cancelled() {
+                    return Err(SftpError::Cancelled);
+                }
+                let n = source.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+                on_progress(n as u64);
+            }
+            let total = out.len() as u64;
+            self.files.lock().expect("files").insert(path, out);
+            Ok(total)
+        }
+
+        fn write_state_chunk(
+            &mut self,
+            state: &mut SftpWriteState,
+            data: &[u8],
+            is_cancelled: &dyn Fn() -> bool,
+            on_progress: &mut dyn FnMut(u64),
+        ) -> Result<(), SftpError> {
+            if is_cancelled() {
+                return Err(SftpError::Cancelled);
+            }
+            if self.fail_transport.load(Ordering::SeqCst) {
+                return Err(SftpError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "dst broken pipe",
+                )));
+            }
+            let path = self
+                .open_handles
+                .get(&state.handle)
+                .cloned()
+                .ok_or_else(|| SftpError::Protocol("bad handle".to_owned()))?;
+            self.files
+                .lock()
+                .expect("files")
+                .entry(path)
+                .or_default()
+                .extend_from_slice(data);
+            on_progress(data.len() as u64);
+            Ok(())
+        }
+
+        fn write_state_finish(
+            &mut self,
+            state: &mut SftpWriteState,
+            _on_progress: &mut dyn FnMut(u64),
+        ) -> Result<u64, SftpError> {
+            let path = self
+                .open_handles
+                .get(&state.handle)
+                .cloned()
+                .ok_or_else(|| SftpError::Protocol("bad handle".to_owned()))?;
+            let len = self
+                .files
+                .lock()
+                .expect("files")
+                .get(&path)
+                .map_or(0, |v| v.len() as u64);
+            Ok(len)
+        }
+
+        fn write_state_abort(&mut self, _state: &mut SftpWriteState) -> Result<(), SftpError> {
+            Ok(())
+        }
+
+        fn copy_file_same_session(
+            &mut self,
+            src_path: &str,
+            dst_path: &str,
+            _total_bytes: u64,
+            _dst_pflags: u32,
+            _dst_attrs: SftpAttrs,
+            _is_cancelled: &dyn Fn() -> bool,
+            on_progress: &mut dyn FnMut(u64),
+        ) -> Result<u64, SftpError> {
+            let mut files = self.files.lock().expect("files");
+            let data = files
+                .get(src_path)
+                .cloned()
+                .ok_or_else(|| SftpError::Status {
+                    code: SSH_FX_NO_SUCH_FILE,
+                    message: "No such file".to_owned(),
+                })?;
+            let len = data.len() as u64;
+            files.insert(dst_path.to_owned(), data);
+            on_progress(len);
+            Ok(len)
         }
 
         fn stderr_hint(&self) -> Option<String> {
@@ -661,11 +1746,11 @@ mod tests {
         let fail_c = Arc::clone(&fail_transport);
         let manager = SshSessionManager::with_connector(Arc::new(move |_target| {
             spawns_c.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(FakeManagedSession {
-                home: "/home/deploy".to_owned(),
-                fail_transport: Arc::clone(&fail_c),
-                terminated: Arc::clone(&term_c),
-            }))
+            Ok(Box::new(FakeManagedSession::new(
+                "/home/deploy",
+                Arc::clone(&fail_c),
+                Arc::clone(&term_c),
+            )))
         }));
 
         let target = SshTarget::new("prod-web");
@@ -718,6 +1803,113 @@ mod tests {
         assert_eq!(
             extract_concise_ssh_error(stderr).as_deref(),
             Some("ssh: connect to host 10.0.1.5 port 22: Operation timed out")
+        );
+    }
+
+    #[test]
+    fn session_manager_dual_host_streaming_lock_order_and_overwrite_rename_fallback() {
+        let host_a = SshTarget::new("alpha");
+        let host_b = SshTarget::new("beta");
+        let files_a = Arc::new(Mutex::new(HashMap::from([(
+            "/from_a.bin".to_owned(),
+            b"payload-from-alpha".to_vec(),
+        )])));
+        let files_b = Arc::new(Mutex::new(HashMap::from([(
+            "/from_b.bin".to_owned(),
+            b"payload-from-beta".to_vec(),
+        )])));
+        let posix_calls = Arc::new(AtomicUsize::new(0));
+        let plain_calls = Arc::new(AtomicUsize::new(0));
+
+        let fa = Arc::clone(&files_a);
+        let fb = Arc::clone(&files_b);
+        let pc = Arc::clone(&posix_calls);
+        let rc = Arc::clone(&plain_calls);
+        let manager = Arc::new(SshSessionManager::with_connector(Arc::new(move |target| {
+            let mut sess = FakeManagedSession::new(
+                "/home/deploy",
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicUsize::new(0)),
+            );
+            if target.host == "alpha" {
+                sess.files = Arc::clone(&fa);
+                sess.supports_posix = true;
+            } else {
+                sess.files = Arc::clone(&fb);
+                sess.supports_posix = false;
+            }
+            sess.posix_rename_calls = Arc::clone(&pc);
+            sess.plain_rename_calls = Arc::clone(&rc);
+            Ok(Box::new(sess))
+        })));
+
+        // Concurrent opposing cross-host transfers (`alpha -> beta` and `beta -> alpha`) must
+        // both succeed without deadlocking thanks to deterministic authority lock ordering.
+        let m1 = Arc::clone(&manager);
+        let ha1 = host_a.clone();
+        let hb1 = host_b.clone();
+        let t1 = thread::spawn(move || {
+            let mut progress = 0u64;
+            m1.copy_remote_file_cross_host(
+                &RemotePath::new(ha1, "/from_a.bin"),
+                &RemotePath::new(hb1, "/arrived_from_a.bin"),
+                None,
+                SftpAttrs::default(),
+                &|| false,
+                &mut |d| progress += d,
+            )
+            .expect("alpha -> beta")
+        });
+
+        let m2 = Arc::clone(&manager);
+        let ha2 = host_a.clone();
+        let hb2 = host_b.clone();
+        let t2 = thread::spawn(move || {
+            let mut progress = 0u64;
+            m2.copy_remote_file_cross_host(
+                &RemotePath::new(hb2, "/from_b.bin"),
+                &RemotePath::new(ha2, "/arrived_from_b.bin"),
+                None,
+                SftpAttrs::default(),
+                &|| false,
+                &mut |d| progress += d,
+            )
+            .expect("beta -> alpha")
+        });
+
+        assert_eq!(t1.join().expect("join t1"), 18);
+        assert_eq!(t2.join().expect("join t2"), 17);
+        assert_eq!(
+            files_b.lock().expect("fb").get("/arrived_from_a.bin"),
+            Some(&b"payload-from-alpha".to_vec())
+        );
+        assert_eq!(
+            files_a.lock().expect("fa").get("/arrived_from_b.bin"),
+            Some(&b"payload-from-beta".to_vec())
+        );
+
+        // Overwrite rename on POSIX-capable host uses `posix_rename`.
+        manager
+            .rename(
+                &RemotePath::new(host_a.clone(), "/arrived_from_b.bin"),
+                &RemotePath::new(host_a.clone(), "/from_a.bin"),
+                true,
+            )
+            .expect("posix overwrite rename");
+        assert_eq!(posix_calls.load(Ordering::SeqCst), 1);
+
+        // Overwrite rename on non-POSIX host uses backup-swap fallback via plain `rename`.
+        manager
+            .rename(
+                &RemotePath::new(host_b.clone(), "/arrived_from_a.bin"),
+                &RemotePath::new(host_b.clone(), "/from_b.bin"),
+                true,
+            )
+            .expect("fallback overwrite rename");
+        assert!(plain_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(
+            files_b.lock().expect("fb").get("/from_b.bin"),
+            Some(&b"payload-from-alpha".to_vec())
         );
     }
 }

@@ -6,6 +6,7 @@ use rune_highlights::Lang;
 use rune_kit_core::diff::DiffMode;
 
 use crate::fs::{DirEntry, EntryKind};
+use crate::location::Location;
 use crate::ops::{ConflictInfo, TransferKind};
 use crate::pane::{PaneSide, PaneState};
 use crate::preview::{
@@ -348,8 +349,8 @@ fn preview_wrap_toggle_persists_bumps_revision_and_respects_inline_edit_and_conf
     // Pending conflict banner suppresses toggle cleanly.
     rt.state.pending_conflict = Some(ConflictPrompt::single(ConflictInfo {
         kind: TransferKind::Copy,
-        src: left.join("notes.md"),
-        dst_dir: right,
+        src: Location::Local(left.join("notes.md")),
+        dst_dir: Location::Local(right),
         target_name: "notes.md".to_owned(),
         allow_overwrite: true,
     }));

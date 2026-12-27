@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::fs::{self as zp_fs, EntryKind, entry_display_name};
+use crate::location::{Location, RemotePath};
 use crate::macos_clone::{self, CloneAttempt, RenameExclAttempt};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -135,19 +136,19 @@ pub enum ConflictResolution {
     Overwrite,
 }
 
-/// A single queued copy or move operation.
+/// A single queued copy or move operation over local or remote SSH locations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferItem {
-    pub src: PathBuf,
-    pub dst_dir: PathBuf,
+    pub src: Location,
+    pub dst_dir: Location,
 }
 
 /// Metadata describing a destination naming conflict presented in the inline confirmation banner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictInfo {
     pub kind: TransferKind,
-    pub src: PathBuf,
-    pub dst_dir: PathBuf,
+    pub src: Location,
+    pub dst_dir: Location,
     pub target_name: String,
     /// `false` when copying an item into its own parent directory (self-overwrite is forbidden).
     pub allow_overwrite: bool,
@@ -328,8 +329,8 @@ pub enum OpOutcome {
     /// Copy or move completed cleanly from `src` to `dst`.
     Transferred {
         kind: TransferKind,
-        src: PathBuf,
-        dst: PathBuf,
+        src: Location,
+        dst: Location,
         /// `true` when this transfer replaced a pre-existing destination via `Overwrite`.
         overwritten: bool,
     },
@@ -340,13 +341,20 @@ pub enum OpOutcome {
         trashed: Vec<PathBuf>,
         errors: Vec<String>,
     },
+    /// Single remote entry was permanently deleted over SFTP.
+    DeletedRemote { path: RemotePath },
+    /// Multiple remote entries were permanently deleted over SFTP in a single batch.
+    DeletedRemoteBatch {
+        deleted: Vec<RemotePath>,
+        errors: Vec<String>,
+    },
     /// Entry was renamed cleanly from `old_path` to `new_path`.
     Renamed {
-        old_path: PathBuf,
-        new_path: PathBuf,
+        old_path: Location,
+        new_path: Location,
     },
     /// New directory was created cleanly at `path`.
-    CreatedFolder { path: PathBuf },
+    CreatedFolder { path: Location },
     /// One or more entries were compressed into a `.zip` archive at `output_path`.
     Archived {
         output_path: PathBuf,
@@ -427,8 +435,8 @@ pub fn plan_transfer(kind: TransferKind, src: &Path, dst_dir: &Path) -> Transfer
             }
             TransferKind::Copy => TransferPlan::Conflict(ConflictInfo {
                 kind,
-                src: src.to_path_buf(),
-                dst_dir: dst_dir.to_path_buf(),
+                src: Location::Local(src.to_path_buf()),
+                dst_dir: Location::Local(dst_dir.to_path_buf()),
                 target_name,
                 allow_overwrite: false,
             }),
@@ -439,8 +447,8 @@ pub fn plan_transfer(kind: TransferKind, src: &Path, dst_dir: &Path) -> Transfer
     if fs::symlink_metadata(&target_path).is_ok() {
         return TransferPlan::Conflict(ConflictInfo {
             kind,
-            src: src.to_path_buf(),
-            dst_dir: dst_dir.to_path_buf(),
+            src: Location::Local(src.to_path_buf()),
+            dst_dir: Location::Local(dst_dir.to_path_buf()),
             target_name,
             allow_overwrite: true,
         });
@@ -542,7 +550,9 @@ pub fn execute_create_folder(parent_dir: &Path, raw_name: &str) -> OpOutcome {
 
     let target = parent_dir.join(trimmed);
     match fs::create_dir(&target) {
-        Ok(()) => OpOutcome::CreatedFolder { path: target },
+        Ok(()) => OpOutcome::CreatedFolder {
+            path: Location::Local(target),
+        },
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             OpOutcome::Error(format!("\"{trimmed}\" already exists"))
         }
@@ -646,8 +656,8 @@ pub fn execute_rename(src: &Path, new_name: &str) -> OpOutcome {
 
     match rename_in_place_safe(&src_meta, src, &dst) {
         Ok(()) => OpOutcome::Renamed {
-            old_path: src.to_path_buf(),
-            new_path: dst,
+            old_path: Location::Local(src.to_path_buf()),
+            new_path: Location::Local(dst),
         },
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             OpOutcome::Error(format!("\"{trimmed}\" already exists"))
@@ -1110,8 +1120,8 @@ fn perform_fresh_transfer_with(
     match result {
         Ok(()) => OpOutcome::Transferred {
             kind,
-            src: src.to_path_buf(),
-            dst: dst.to_path_buf(),
+            src: Location::Local(src.to_path_buf()),
+            dst: Location::Local(dst.to_path_buf()),
             overwritten: false,
         },
         Err(TransferError::Cancelled) => OpOutcome::Cancelled,
@@ -1182,8 +1192,8 @@ fn perform_overwrite_transfer_with(
     match result {
         Ok(()) => OpOutcome::Transferred {
             kind,
-            src: src.to_path_buf(),
-            dst: target.to_path_buf(),
+            src: Location::Local(src.to_path_buf()),
+            dst: Location::Local(target.to_path_buf()),
             overwritten: true,
         },
         Err(TransferError::Cancelled) => OpOutcome::Cancelled,
@@ -1250,7 +1260,7 @@ fn same_device(src: &Path, dst_dir: &Path) -> bool {
     src_meta.dev() == dst_meta.dev()
 }
 
-fn replace_with_backup(
+pub(crate) fn replace_with_backup(
     target: &Path,
     backup: &Path,
     install: impl FnOnce() -> io::Result<()>,
@@ -1333,7 +1343,7 @@ where
 
 /// Estimates total regular-file bytes to copy under `src` using a bounded, cancellable iterative
 /// walk, returning `Ok(None)` when the tree exceeds entry or duration caps.
-fn prescan_total_bytes(
+pub(crate) fn prescan_total_bytes(
     src: &Path,
     control: &TransferControl,
 ) -> Result<Option<u64>, TransferError> {
@@ -1801,8 +1811,8 @@ mod tests {
             copy_out,
             OpOutcome::Transferred {
                 kind: TransferKind::Copy,
-                src: src.clone(),
-                dst: right.join("script.sh"),
+                src: Location::Local(src.clone()),
+                dst: Location::Local(right.join("script.sh")),
                 overwritten: false,
             }
         );
@@ -1826,8 +1836,8 @@ mod tests {
             move_out,
             OpOutcome::Transferred {
                 kind: TransferKind::Move,
-                src: movable.clone(),
-                dst: right.join("notes.md"),
+                src: Location::Local(movable.clone()),
+                dst: Location::Local(right.join("notes.md")),
                 overwritten: false,
             }
         );
@@ -1880,8 +1890,8 @@ mod tests {
             dup_out,
             OpOutcome::Transferred {
                 kind: TransferKind::Copy,
-                src: bundle,
-                dst: right.join("Demo 2.app"),
+                src: Location::Local(bundle),
+                dst: Location::Local(right.join("Demo 2.app")),
                 overwritten: false,
             }
         );
@@ -1904,8 +1914,8 @@ mod tests {
             plan,
             TransferPlan::Conflict(ConflictInfo {
                 kind: TransferKind::Copy,
-                src: src.clone(),
-                dst_dir: right.clone(),
+                src: Location::Local(src.clone()),
+                dst_dir: Location::Local(right.clone()),
                 target_name: "README.md".to_owned(),
                 allow_overwrite: true,
             })
@@ -1922,8 +1932,8 @@ mod tests {
             keep_out,
             OpOutcome::Transferred {
                 kind: TransferKind::Copy,
-                src: src.clone(),
-                dst: right.join("README 2.md"),
+                src: Location::Local(src.clone()),
+                dst: Location::Local(right.join("README 2.md")),
                 overwritten: false,
             }
         );
@@ -1944,8 +1954,8 @@ mod tests {
             overwrite_out,
             OpOutcome::Transferred {
                 kind: TransferKind::Copy,
-                src: src.clone(),
-                dst: dst.clone(),
+                src: Location::Local(src.clone()),
+                dst: Location::Local(dst.clone()),
                 overwritten: true,
             }
         );
@@ -1957,8 +1967,8 @@ mod tests {
             same_copy,
             TransferPlan::Conflict(ConflictInfo {
                 kind: TransferKind::Copy,
-                src: src.clone(),
-                dst_dir: left.clone(),
+                src: Location::Local(src.clone()),
+                dst_dir: Location::Local(left.clone()),
                 target_name: "README.md".to_owned(),
                 allow_overwrite: false,
             })
@@ -2095,8 +2105,8 @@ mod tests {
         assert_eq!(
             execute_rename(&file_a, "README.md"),
             OpOutcome::Renamed {
-                old_path: file_a.clone(),
-                new_path: upper.clone(),
+                old_path: Location::Local(file_a.clone()),
+                new_path: Location::Local(upper.clone()),
             }
         );
         let entries: Vec<String> = fs::read_dir(&root)
@@ -2110,8 +2120,8 @@ mod tests {
         assert_eq!(
             execute_rename(&upper, "GUIDE.md"),
             OpOutcome::Renamed {
-                old_path: upper,
-                new_path: renamed.clone(),
+                old_path: Location::Local(upper),
+                new_path: Location::Local(renamed.clone()),
             }
         );
         assert_eq!(fs::read(&renamed).expect("read renamed"), b"alpha");
@@ -2148,7 +2158,7 @@ mod tests {
         assert_eq!(
             execute_create_folder(&root, "  assets  "),
             OpOutcome::CreatedFolder {
-                path: created.clone()
+                path: Location::Local(created.clone())
             }
         );
         assert!(created.is_dir());
@@ -2158,7 +2168,7 @@ mod tests {
         assert_eq!(
             execute_create_folder(&root, ".config"),
             OpOutcome::CreatedFolder {
-                path: dot_dir.clone()
+                path: Location::Local(dot_dir.clone())
             }
         );
         assert!(dot_dir.is_dir());
@@ -2384,8 +2394,8 @@ mod tests {
             moved_out,
             OpOutcome::Transferred {
                 kind: TransferKind::Move,
-                src: src.clone(),
-                dst: kept_dst.clone(),
+                src: Location::Local(src.clone()),
+                dst: Location::Local(kept_dst.clone()),
                 overwritten: false,
             }
         );

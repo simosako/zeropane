@@ -126,7 +126,7 @@ impl AppState {
     /// Triggers single-pass directory size calculation for `side`, populating both the status bar
     /// folder total and all immediate child directory / `.app` bundle `Size` cells on completion.
     pub fn calculate_pane_size(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
-        if self.window_closed || self.pending_conflict.is_some() {
+        if self.window_closed || self.has_modal_banner() {
             return false;
         }
         if matches!(self.pane(side).load_state, PaneLoadState::Error(_)) {
@@ -193,7 +193,7 @@ impl AppState {
     /// Triggers recursive size calculation for the selected directory / `.app` bundle target(s)
     /// in `side` (`Calculate Size` / `Calculate Sizes` context menus).
     pub fn calculate_selected_dir_sizes(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
-        if self.window_closed || self.pending_conflict.is_some() {
+        if self.window_closed || self.has_modal_banner() {
             return false;
         }
         if matches!(self.pane(side).load_state, PaneLoadState::Error(_)) {
