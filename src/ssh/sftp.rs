@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::fs::{self, DirEntry, DirListing, SortSpec};
-use crate::location::RemotePath;
+use crate::location::{RemotePath, is_safe_entry_name};
 
 /// Hard allocation ceiling on incoming SFTP packet lengths (16 MiB).
 pub const MAX_SFTP_PACKET_BYTES: u32 = 16 * 1024 * 1024;
@@ -95,6 +95,41 @@ const S_IFDIR: u32 = 0o040_000;
 const S_IFREG: u32 = 0o100_000;
 const S_IFLNK: u32 = 0o120_000;
 
+/// Maximum escaped characters preserved when formatting an invalid server entry name.
+const MAX_INVALID_ENTRY_NAME_CHARS: usize = 80;
+
+/// Escapes and truncates an untrusted server entry name so control characters cannot corrupt
+/// status-bar output.
+pub(crate) fn format_invalid_entry_name(name: &str) -> String {
+    let mut escaped = String::with_capacity(name.len().min(MAX_INVALID_ENTRY_NAME_CHARS) + 2);
+    escaped.push('"');
+    let mut written = 0usize;
+    let mut truncated = false;
+    let mut char_buf = String::with_capacity(12);
+    for ch in name.chars() {
+        char_buf.clear();
+        for esc in ch.escape_debug() {
+            // Match `str`'s Debug formatting by leaving single quotes unescaped.
+            if ch == '\'' && esc == '\\' {
+                continue;
+            }
+            char_buf.push(esc);
+        }
+        let char_len = char_buf.chars().count();
+        if written + char_len > MAX_INVALID_ENTRY_NAME_CHARS {
+            truncated = true;
+            break;
+        }
+        escaped.push_str(&char_buf);
+        written += char_len;
+    }
+    if truncated {
+        escaped.push_str("...");
+    }
+    escaped.push('"');
+    escaped
+}
+
 /// Errors returned by SFTP v3 operations.
 #[derive(Debug)]
 pub enum SftpError {
@@ -104,11 +139,20 @@ pub enum SftpError {
     Protocol(String),
     /// Server-reported SFTP status error (session remains healthy).
     Status { code: u32, message: String },
+    /// Server returned an unsafe directory entry name (escaped, truncated; session remains healthy).
+    InvalidEntryName(String),
     /// Operation was cancelled cooperatively between SFTP batches (session remains synchronized).
     Cancelled,
 }
 
 impl SftpError {
+    /// Builds an [`SftpError::InvalidEntryName`] containing an escaped, truncated representation
+    /// of `name`.
+    #[must_use]
+    pub fn invalid_entry_name(name: &str) -> Self {
+        Self::InvalidEntryName(format_invalid_entry_name(name))
+    }
+
     /// Returns `true` if the underlying SFTP transport is broken or desynchronized and the cached
     /// session must be evicted.
     #[must_use]
@@ -128,6 +172,9 @@ impl SftpError {
                 } else {
                     status_code_label(*code).to_owned()
                 }
+            }
+            Self::InvalidEntryName(name) => {
+                format!("Server returned an invalid entry name: {name}")
             }
             Self::Cancelled => "Cancelled".to_owned(),
         }
@@ -1730,13 +1777,17 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                         if item.filename == "." || item.filename == ".." {
                             continue;
                         }
+                        if !is_safe_entry_name(&item.filename) {
+                            read_err = Some(SftpError::invalid_entry_name(&item.filename));
+                            break;
+                        }
                         if entries.len() >= max_entries {
                             truncated = true;
                             break;
                         }
                         entries.push(item);
                     }
-                    if truncated {
+                    if read_err.is_some() || truncated {
                         break;
                     }
                 }
@@ -2188,7 +2239,9 @@ mod tests {
         in_buf: Vec<u8>,
         out_queue: Arc<Mutex<VecDeque<u8>>>,
         dir_batches: Vec<Vec<SftpRawEntry>>,
+        raw_name_batches: Vec<Vec<(Vec<u8>, SftpAttrs)>>,
         batch_cursor: usize,
+        readdir_count: Arc<Mutex<usize>>,
         closed_handles: Arc<Mutex<Vec<Vec<u8>>>>,
         stat_responses: Vec<(String, MockStatOutcome)>,
         version_extensions: Vec<(String, Vec<u8>)>,
@@ -2218,7 +2271,9 @@ mod tests {
                 in_buf: Vec::new(),
                 out_queue,
                 dir_batches,
+                raw_name_batches: Vec::new(),
                 batch_cursor: 0,
+                readdir_count: Arc::new(Mutex::new(0)),
                 closed_handles: Arc::clone(&closed_handles),
                 stat_responses: Vec::new(),
                 version_extensions: Vec::new(),
@@ -2400,7 +2455,24 @@ mod tests {
                 SSH_FXP_READDIR => {
                     let id = dec.read_u32().expect("id");
                     let _handle = dec.read_bytes().expect("handle");
-                    if self.batch_cursor < self.dir_batches.len() {
+                    *self.readdir_count.lock().expect("readdir count") += 1;
+                    if !self.raw_name_batches.is_empty() {
+                        if self.batch_cursor < self.raw_name_batches.len() {
+                            let batch = &self.raw_name_batches[self.batch_cursor];
+                            self.batch_cursor += 1;
+                            let mut resp = Vec::new();
+                            push_u32(&mut resp, id);
+                            push_u32(&mut resp, batch.len() as u32);
+                            for (name, attrs) in batch {
+                                push_bytes(&mut resp, name);
+                                push_str(&mut resp, "");
+                                encode_attrs(&mut resp, attrs);
+                            }
+                            self.enqueue_packet(SSH_FXP_NAME, &resp);
+                        } else {
+                            self.enqueue_status(id, SSH_FX_EOF, "EOF");
+                        }
+                    } else if self.batch_cursor < self.dir_batches.len() {
                         let batch = &self.dir_batches[self.batch_cursor];
                         self.batch_cursor += 1;
                         let mut resp = Vec::new();
@@ -3199,5 +3271,83 @@ mod tests {
             .read_file_prefix("/dropped.txt", 1024, false, &|| false)
             .expect_err("transport error");
         assert!(err.is_transport_error());
+    }
+
+    #[test]
+    fn sftp_readdir_rejects_invalid_entry_names_without_transport_error_and_closes_handle() {
+        let invalid_names: &[&[u8]] = &[b"/abs", b"a/../../x", b"sub/file", b"bad\0name", b""];
+        let file_attrs = SftpAttrs {
+            size: Some(12),
+            permissions: Some(S_IFREG | 0o644),
+            mtime: Some(1_700_000_000),
+        };
+
+        for bad_name in invalid_names {
+            let (mut server, reader, closed_handles) = MockSftpServer::new(vec![]);
+            let readdir_count = Arc::clone(&server.readdir_count);
+            server.raw_name_batches = vec![
+                vec![
+                    (b".".to_vec(), file_attrs),
+                    (b"..".to_vec(), file_attrs),
+                    (b"ok.txt".to_vec(), file_attrs),
+                    (bad_name.to_vec(), file_attrs),
+                ],
+                vec![(b"after.txt".to_vec(), file_attrs)],
+            ];
+
+            let mut client = SftpClient::connect(reader, server).expect("handshake");
+            let err = client
+                .read_dir("/untrusted", MAX_REMOTE_DIR_ENTRIES, &|| false)
+                .expect_err("invalid entry name must fail");
+            assert!(matches!(err, SftpError::InvalidEntryName(_)));
+            assert!(!err.is_transport_error());
+            assert!(
+                err.display_message()
+                    .starts_with("Server returned an invalid entry name: ")
+            );
+            assert!(!err.display_message().contains('\0'));
+            assert_eq!(closed_handles.lock().expect("closed").len(), 1);
+            assert_eq!(*readdir_count.lock().expect("readdir count"), 1);
+            assert_eq!(
+                client.realpath(".").expect("session remains synchronized"),
+                "/home/deploy"
+            );
+        }
+
+        // Long names are escaped and truncated so error output stays concise.
+        let long_name = format!("{}/tail", "x".repeat(200));
+        let formatted = format_invalid_entry_name(&long_name);
+        assert!(formatted.ends_with("...\""));
+        assert!(formatted.chars().count() <= MAX_INVALID_ENTRY_NAME_CHARS + 5);
+        assert_eq!(format_invalid_entry_name("a\0b"), "\"a\\0b\"");
+        assert_eq!(format_invalid_entry_name("it's/bad"), "\"it's/bad\"");
+    }
+
+    #[test]
+    fn sftp_readdir_accepts_unusual_legitimate_and_non_utf8_names() {
+        let file_attrs = SftpAttrs {
+            size: Some(4),
+            permissions: Some(S_IFREG | 0o644),
+            mtime: Some(1_700_000_000),
+        };
+        let (mut server, reader, closed_handles) = MockSftpServer::new(vec![]);
+        server.raw_name_batches = vec![vec![
+            (b".".to_vec(), file_attrs),
+            (b"..".to_vec(), file_attrs),
+            (b" a ".to_vec(), file_attrs),
+            (b"...".to_vec(), file_attrs),
+            (b".config".to_vec(), file_attrs),
+            (b"a\\b".to_vec(), file_attrs),
+            (b"\xff.txt".to_vec(), file_attrs),
+        ]];
+
+        let mut client = SftpClient::connect(reader, server).expect("handshake");
+        let (entries, truncated) = client
+            .read_dir("/unusual", MAX_REMOTE_DIR_ENTRIES, &|| false)
+            .expect("unusual legitimate names must list");
+        assert!(!truncated);
+        assert_eq!(closed_handles.lock().expect("closed").len(), 1);
+        let names: Vec<&str> = entries.iter().map(|e| e.filename.as_str()).collect();
+        assert_eq!(names, vec![" a ", "...", ".config", "a\\b", "\u{FFFD}.txt"]);
     }
 }

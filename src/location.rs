@@ -833,6 +833,15 @@ pub fn posix_file_name(path: &str) -> Option<&str> {
     }
 }
 
+/// Returns `true` when `name` is a single safe POSIX directory entry name.
+///
+/// Rejects empty strings, `.`, `..`, and any name containing `/` or `\0`.
+/// Does not trim whitespace and does not reject backslashes or UTF-8 replacement characters.
+#[must_use]
+pub fn is_safe_entry_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+}
+
 /// Returns `true` if `raw` begins with the `ssh://` scheme (case-insensitive).
 #[must_use]
 pub fn is_ssh_uri(raw: &str) -> bool {
@@ -1058,6 +1067,26 @@ mod tests {
         assert_eq!(posix_file_name("/var/log"), Some("log"));
         assert_eq!(posix_file_name("/var/log/"), Some("log"));
         assert_eq!(posix_file_name("README.md"), Some("README.md"));
+    }
+
+    #[test]
+    fn is_safe_entry_name_rejects_traversal_and_accepts_unusual_valid_names() {
+        assert!(!is_safe_entry_name(""));
+        assert!(!is_safe_entry_name("."));
+        assert!(!is_safe_entry_name(".."));
+        assert!(!is_safe_entry_name("/"));
+        assert!(!is_safe_entry_name("/abs"));
+        assert!(!is_safe_entry_name("a/b"));
+        assert!(!is_safe_entry_name("../x"));
+        assert!(!is_safe_entry_name("a/../../x"));
+        assert!(!is_safe_entry_name("a\0b"));
+        assert!(!is_safe_entry_name("\0"));
+
+        assert!(is_safe_entry_name(" a "));
+        assert!(is_safe_entry_name("..."));
+        assert!(is_safe_entry_name(".config"));
+        assert!(is_safe_entry_name("a\\b"));
+        assert!(is_safe_entry_name("\u{FFFD}.txt"));
     }
 
     #[test]

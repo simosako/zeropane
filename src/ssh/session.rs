@@ -184,6 +184,11 @@ pub trait RemoteFsBackend: Send + Sync {
     }
 
     /// Streams `remote_src` to a local file using bounded in-flight pipelined reads.
+    ///
+    /// `local_dst` must not already exist; implementations create it exclusively
+    /// (`O_CREAT | O_EXCL`) and fail instead of truncating or following an existing file or
+    /// symlink. Callers that replace an existing destination must write into a fresh temporary
+    /// staging path first.
     fn download_file(
         &self,
         remote_src: &RemotePath,
@@ -1060,9 +1065,8 @@ impl RemoteFsBackend for SshSessionManager {
             return Err(RemoteFsError::Cancelled);
         }
         let mut local_file = OpenOptions::new()
-            .create(true)
             .write(true)
-            .truncate(true)
+            .create_new(true)
             .open(local_dst)
             .map_err(|err| {
                 RemoteFsError::Message(format!("Failed to create '{}': {err}", local_dst.display()))
@@ -1139,7 +1143,7 @@ impl RemoteFsBackend for SshSessionManager {
             permissions: dst_attrs.permissions.map(|m| m & 0o7777),
             mtime: None,
         };
-        let pflags = SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC;
+        let pflags = SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL;
         self.with_session(&src.target, |session| {
             let copied = session.copy_file_same_session(
                 &src.path,
@@ -1322,7 +1326,7 @@ fn stream_between_sessions(
     };
     let write_handle = match dst_sess.open(
         dst_path,
-        SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+        SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL,
         open_attrs,
     ) {
         Ok(h) => h,
@@ -1388,6 +1392,7 @@ fn stream_between_sessions(
                     code: *code,
                     message: message.clone(),
                 },
+                SftpError::InvalidEntryName(name) => SftpError::InvalidEntryName(name.clone()),
                 SftpError::Io(io_err) => {
                     SftpError::Io(std::io::Error::new(io_err.kind(), io_err.to_string()))
                 }
@@ -1448,11 +1453,14 @@ mod tests {
     struct FakeManagedSession {
         home: String,
         fail_transport: Arc<AtomicBool>,
+        fail_invalid_entry_name: Arc<AtomicBool>,
         terminated: Arc<AtomicUsize>,
         files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         supports_posix: bool,
         posix_rename_calls: Arc<AtomicUsize>,
         plain_rename_calls: Arc<AtomicUsize>,
+        open_flags: Arc<Mutex<Vec<(String, u32)>>>,
+        same_host_copy_flags: Arc<Mutex<Vec<(String, u32)>>>,
         open_handles: HashMap<Vec<u8>, String>,
         next_handle: u32,
     }
@@ -1462,11 +1470,14 @@ mod tests {
             Self {
                 home: home.to_owned(),
                 fail_transport,
+                fail_invalid_entry_name: Arc::new(AtomicBool::new(false)),
                 terminated,
                 files: Arc::new(Mutex::new(HashMap::new())),
                 supports_posix: true,
                 posix_rename_calls: Arc::new(AtomicUsize::new(0)),
                 plain_rename_calls: Arc::new(AtomicUsize::new(0)),
+                open_flags: Arc::new(Mutex::new(Vec::new())),
+                same_host_copy_flags: Arc::new(Mutex::new(Vec::new())),
                 open_handles: HashMap::new(),
                 next_handle: 1,
             }
@@ -1493,6 +1504,9 @@ mod tests {
                     io::ErrorKind::BrokenPipe,
                     "broken pipe",
                 )));
+            }
+            if self.fail_invalid_entry_name.load(Ordering::SeqCst) {
+                return Err(SftpError::invalid_entry_name("../outside.txt"));
             }
             Ok((
                 vec![SftpRawEntry {
@@ -1591,8 +1605,18 @@ mod tests {
                     "broken pipe",
                 )));
             }
+            self.open_flags
+                .lock()
+                .expect("open flags")
+                .push((path.to_owned(), pflags));
             if pflags & SSH_FXF_CREAT != 0 {
                 let mut files = self.files.lock().expect("files");
+                if pflags & SSH_FXF_EXCL != 0 && files.contains_key(path) {
+                    return Err(SftpError::Status {
+                        code: crate::ssh::sftp::SSH_FX_FAILURE,
+                        message: "File exists".to_owned(),
+                    });
+                }
                 if pflags & SSH_FXF_TRUNC != 0 || !files.contains_key(path) {
                     files.insert(path.to_owned(), Vec::new());
                 }
@@ -1774,12 +1798,22 @@ mod tests {
             src_path: &str,
             dst_path: &str,
             _total_bytes: u64,
-            _dst_pflags: u32,
+            dst_pflags: u32,
             _dst_attrs: SftpAttrs,
             _is_cancelled: &dyn Fn() -> bool,
             on_progress: &mut dyn FnMut(u64),
         ) -> Result<u64, SftpError> {
+            self.same_host_copy_flags
+                .lock()
+                .expect("copy flags")
+                .push((dst_path.to_owned(), dst_pflags));
             let mut files = self.files.lock().expect("files");
+            if dst_pflags & SSH_FXF_EXCL != 0 && files.contains_key(dst_path) {
+                return Err(SftpError::Status {
+                    code: crate::ssh::sftp::SSH_FX_FAILURE,
+                    message: "File exists".to_owned(),
+                });
+            }
             let data = files
                 .get(src_path)
                 .cloned()
@@ -2075,5 +2109,153 @@ mod tests {
             .expect_err("transport error");
         assert!(matches!(err, RemoteFsError::Message(ref m) if m.contains("Connection closed")));
         assert!(manager.active_targets().is_empty());
+    }
+
+    #[test]
+    fn session_manager_keeps_session_cached_after_invalid_entry_name() {
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let fail_invalid = Arc::new(AtomicBool::new(false));
+        let spawns_c = Arc::clone(&spawns);
+        let fail_c = Arc::clone(&fail_invalid);
+
+        let manager = SshSessionManager::with_connector(Arc::new(move |_| {
+            spawns_c.fetch_add(1, Ordering::SeqCst);
+            let mut sess = FakeManagedSession::new(
+                "/home/deploy",
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicUsize::new(0)),
+            );
+            sess.fail_invalid_entry_name = Arc::clone(&fail_c);
+            Ok(Box::new(sess))
+        }));
+
+        let target = SshTarget::new("untrusted-host");
+        let bad_dir = RemotePath::new(target.clone(), "/bad");
+        let good_dir = RemotePath::new(target.clone(), "/good");
+
+        fail_invalid.store(true, Ordering::SeqCst);
+        let err = manager
+            .list_dir(&bad_dir, SystemTime::now(), &|| false)
+            .expect_err("invalid entry name must fail");
+        assert_eq!(
+            err,
+            "Server returned an invalid entry name: \"../outside.txt\""
+        );
+        assert_eq!(manager.active_targets(), vec![target]);
+
+        fail_invalid.store(false, Ordering::SeqCst);
+        let listing = manager
+            .list_dir(&good_dir, SystemTime::now(), &|| false)
+            .expect("subsequent listing must reuse cached session");
+        assert_eq!(listing.entries.len(), 2);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn download_file_refuses_to_write_through_existing_symlink() {
+        let dir = crate::test_support::TestDir::new("session_dl_excl");
+        let victim = dir.join("victim.txt");
+        let link = dir.join("dst_link");
+        std::fs::write(&victim, b"original").expect("write victim");
+        std::os::unix::fs::symlink(&victim, &link).expect("create symlink");
+
+        let target = SshTarget::new("host");
+        let files = Arc::new(Mutex::new(HashMap::from([(
+            "/remote.txt".to_owned(),
+            b"attacker".to_vec(),
+        )])));
+        let files_c = Arc::clone(&files);
+        let manager = SshSessionManager::with_connector(Arc::new(move |_| {
+            let mut sess = FakeManagedSession::new(
+                "/home/deploy",
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicUsize::new(0)),
+            );
+            sess.files = Arc::clone(&files_c);
+            Ok(Box::new(sess))
+        }));
+
+        let err = manager
+            .download_file(
+                &RemotePath::new(target, "/remote.txt"),
+                &link,
+                Some(8),
+                &|| false,
+                &mut |_| {},
+            )
+            .expect_err("download must fail on pre-existing symlink");
+        assert!(matches!(err, RemoteFsError::Message(ref m) if m.contains("Failed to create")));
+        assert_eq!(std::fs::read(&victim).expect("read victim"), b"original");
+    }
+
+    #[test]
+    fn remote_copies_open_destinations_with_excl_flag() {
+        let host_a = SshTarget::new("alpha");
+        let host_b = SshTarget::new("beta");
+        let files_a = Arc::new(Mutex::new(HashMap::from([(
+            "/src.bin".to_owned(),
+            b"data".to_vec(),
+        )])));
+        let files_b = Arc::new(Mutex::new(HashMap::new()));
+        let open_flags_b = Arc::new(Mutex::new(Vec::new()));
+        let copy_flags_a = Arc::new(Mutex::new(Vec::new()));
+
+        let fa = Arc::clone(&files_a);
+        let fb = Arc::clone(&files_b);
+        let ofb = Arc::clone(&open_flags_b);
+        let cfa = Arc::clone(&copy_flags_a);
+        let manager = SshSessionManager::with_connector(Arc::new(move |target| {
+            let mut sess = FakeManagedSession::new(
+                "/home/deploy",
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicUsize::new(0)),
+            );
+            if target.host == "alpha" {
+                sess.files = Arc::clone(&fa);
+                sess.same_host_copy_flags = Arc::clone(&cfa);
+            } else {
+                sess.files = Arc::clone(&fb);
+                sess.open_flags = Arc::clone(&ofb);
+            }
+            Ok(Box::new(sess))
+        }));
+
+        manager
+            .copy_remote_file_same_host(
+                &RemotePath::new(host_a.clone(), "/src.bin"),
+                &RemotePath::new(host_a.clone(), "/same_dst.bin"),
+                4,
+                SftpAttrs::default(),
+                &|| false,
+                &mut |_| {},
+            )
+            .expect("same-host copy");
+        let same_flags = copy_flags_a.lock().expect("same flags");
+        assert_eq!(
+            same_flags.as_slice(),
+            &[(
+                "/same_dst.bin".to_owned(),
+                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL,
+            )]
+        );
+
+        manager
+            .copy_remote_file_cross_host(
+                &RemotePath::new(host_a, "/src.bin"),
+                &RemotePath::new(host_b, "/cross_dst.bin"),
+                Some(4),
+                SftpAttrs::default(),
+                &|| false,
+                &mut |_| {},
+            )
+            .expect("cross-host copy");
+        let cross_flags = open_flags_b.lock().expect("cross flags");
+        assert_eq!(
+            cross_flags.as_slice(),
+            &[(
+                "/cross_dst.bin".to_owned(),
+                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL,
+            )]
+        );
     }
 }

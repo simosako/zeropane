@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::fs::{DirEntry, entry_display_name};
-use crate::location::{Location, RemotePath};
+use crate::location::{Location, RemotePath, is_safe_entry_name};
 use crate::ops::{
     self, ConflictInfo, ConflictResolution, OpOutcome, TransferControl, TransferError,
     TransferKind, TransferProgress,
 };
 use crate::ssh::session::{RemoteFsBackend, RemoteFsError, RemoteStatKind};
-use crate::ssh::sftp::SftpAttrs;
+use crate::ssh::sftp::{SftpAttrs, SftpError};
 use crate::zip_extract;
 use crate::zip_fs::ZipIndexCache;
 
@@ -234,6 +234,11 @@ fn delete_remote_tree(
             }
             if raw.filename == "." || raw.filename == ".." {
                 continue;
+            }
+            if !is_safe_entry_name(&raw.filename) {
+                return Err(RemoteFsError::Message(
+                    SftpError::invalid_entry_name(&raw.filename).display_message(),
+                ));
             }
             let child = dir.join(&raw.filename);
             if !raw.is_symlink() && raw.is_dir() {
@@ -780,6 +785,11 @@ fn download_entry_recursive(
             if raw.filename == "." || raw.filename == ".." {
                 continue;
             }
+            if !is_safe_entry_name(&raw.filename) {
+                return Err(RemoteFsError::Message(
+                    SftpError::invalid_entry_name(&raw.filename).display_message(),
+                ));
+            }
             let child_src = remote_src.join(&raw.filename);
             let child_dst = local_dst.join(&raw.filename);
             download_entry_recursive(
@@ -1065,6 +1075,11 @@ fn copy_remote_entry_recursive(
             }
             if raw.filename == "." || raw.filename == ".." {
                 continue;
+            }
+            if !is_safe_entry_name(&raw.filename) {
+                return Err(RemoteFsError::Message(
+                    SftpError::invalid_entry_name(&raw.filename).display_message(),
+                ));
             }
             let child_src = src.join(&raw.filename);
             let child_dst = dst.join(&raw.filename);
@@ -1374,6 +1389,8 @@ pub(crate) mod test_virtual_fs {
         cross_host_copy_calls: usize,
         rename_calls: usize,
         prefix_read_calls: Vec<RemotePath>,
+        raw_dir_overrides: HashMap<RemotePath, Vec<SftpRawEntry>>,
+        readlink_overrides: HashMap<RemotePath, String>,
     }
 
     /// Fully functional in-memory multi-host remote filesystem implementing [`RemoteFsBackend`]
@@ -1530,6 +1547,22 @@ pub(crate) mod test_virtual_fs {
                 .prefix_read_calls
                 .clone()
         }
+
+        pub(crate) fn set_raw_dir_override(&self, dir: &RemotePath, entries: Vec<SftpRawEntry>) {
+            self.inner
+                .lock()
+                .expect("lock vfs")
+                .raw_dir_overrides
+                .insert(dir.clone(), entries);
+        }
+
+        pub(crate) fn set_readlink_override(&self, link: &RemotePath, target: &str) {
+            self.inner
+                .lock()
+                .expect("lock vfs")
+                .readlink_overrides
+                .insert(link.clone(), target.to_owned());
+        }
     }
 
     impl RemoteFsBackend for VirtualRemoteFs {
@@ -1609,6 +1642,9 @@ pub(crate) mod test_virtual_fs {
             }
             let mut guard = self.inner.lock().expect("lock vfs");
             guard.active.insert(remote.target.clone());
+            if let Some(overridden) = guard.raw_dir_overrides.get(remote) {
+                return Ok(overridden.clone());
+            }
             let tree = guard
                 .hosts
                 .get(&remote.target)
@@ -1761,6 +1797,9 @@ pub(crate) mod test_virtual_fs {
 
         fn readlink(&self, remote: &RemotePath) -> Result<String, String> {
             let guard = self.inner.lock().expect("lock vfs");
+            if let Some(overridden) = guard.readlink_overrides.get(remote) {
+                return Ok(overridden.clone());
+            }
             let tree = guard
                 .hosts
                 .get(&remote.target)
@@ -1899,9 +1938,8 @@ pub(crate) mod test_virtual_fs {
                 }
             };
             let mut file = OpenOptions::new()
-                .create(true)
                 .write(true)
-                .truncate(true)
+                .create_new(true)
                 .open(local_dst)
                 .map_err(|err| RemoteFsError::Message(err.to_string()))?;
             for chunk in data.chunks(4096) {
@@ -2081,6 +2119,13 @@ pub(crate) mod test_virtual_fs {
                         "Simulated remote copy error".to_owned(),
                     ));
                 }
+                if guard
+                    .hosts
+                    .get(&dst.target)
+                    .is_some_and(|t| t.nodes.contains_key(&dst.path))
+                {
+                    return Err(RemoteFsError::Message("File exists".to_owned()));
+                }
                 let tree = guard
                     .hosts
                     .get(&src.target)
@@ -2124,6 +2169,9 @@ pub(crate) mod test_virtual_fs {
                 .hosts
                 .get_mut(&dst.target)
                 .ok_or_else(|| RemoteFsError::Message("Destination host not found".to_owned()))?;
+            if tree.nodes.contains_key(&dst.path) {
+                return Err(RemoteFsError::Message("File exists".to_owned()));
+            }
             tree.nodes.insert(
                 dst.path.clone(),
                 VirtualNode::File {
@@ -2838,5 +2886,276 @@ mod tests {
         );
         assert!(matches!(corrupt, OpOutcome::Error(msg) if msg.contains("CRC-32")));
         assert!(!vfs.node_exists(&remote_dst.join("corrupt.bin")));
+    }
+
+    #[test]
+    fn recursive_remote_ops_reject_traversal_and_absolute_entry_names() {
+        use crate::ssh::sftp::SftpRawEntry;
+
+        let bad_names = ["../outside.txt", "/abs/path", "a/b"];
+        for bad_name in bad_names {
+            let root = TestDir::new("remote_bad_name");
+            let dst = root.join("dst");
+            fs::create_dir(&dst).expect("create dst");
+            fs::write(root.join("sibling.txt"), b"untouched").expect("write sibling");
+
+            let vfs = VirtualRemoteFs::new();
+            let zip_cache = Mutex::new(ZipIndexCache::default());
+            let host_a = SshTarget::new("alpha");
+            let host_b = SshTarget::new("beta");
+            vfs.add_host(host_a.clone(), "/src");
+            vfs.add_host(host_b.clone(), "/dst");
+
+            let src_root = RemotePath::new(host_a.clone(), "/src");
+            let folder = src_root.join("folder");
+            let dst_remote = RemotePath::new(host_b.clone(), "/dst");
+            vfs.put_dir(&folder);
+            vfs.put_file(&src_root.join("outside.txt"), b"secret", 0o644, None);
+            vfs.put_file(
+                &RemotePath::new(host_a.clone(), "/abs/path"),
+                b"abs",
+                0o644,
+                None,
+            );
+            vfs.put_file(&folder.join("a/b"), b"nested", 0o644, None);
+            vfs.put_file(&folder.join("keep.txt"), b"source", 0o644, None);
+            vfs.set_raw_dir_override(
+                &folder,
+                vec![SftpRawEntry {
+                    filename: bad_name.to_owned(),
+                    longname: String::new(),
+                    attrs: SftpAttrs {
+                        size: Some(6),
+                        permissions: Some(0o100_644),
+                        mtime: None,
+                    },
+                }],
+            );
+
+            let control = TransferControl::new();
+
+            // 1. Download (Move) fails, writes nothing outside dst, cleans up partial dst, and
+            //    keeps remote source entries intact.
+            let dl = execute_location_transfer_with_progress(
+                &vfs,
+                &zip_cache,
+                TransferKind::Move,
+                &Location::Ssh(folder.clone()),
+                &Location::Local(dst.clone()),
+                None,
+                &control,
+                |_| {},
+            );
+            assert!(
+                matches!(&dl, OpOutcome::Error(msg) if msg.contains("Server returned an invalid entry name:")),
+                "unexpected download outcome for {bad_name}: {dl:?}"
+            );
+            assert!(!root.join("outside.txt").exists());
+            assert!(!dst.join("folder").exists());
+            assert_eq!(
+                fs::read(root.join("sibling.txt")).expect("read sibling"),
+                b"untouched"
+            );
+            assert!(vfs.node_exists(&folder.join("keep.txt")));
+
+            // 2. Remote-to-remote copy creates no entry outside chosen destination directory.
+            let beta_before = vfs.list_paths(&host_b);
+            let r2r = execute_location_transfer_with_progress(
+                &vfs,
+                &zip_cache,
+                TransferKind::Copy,
+                &Location::Ssh(folder.clone()),
+                &Location::Ssh(dst_remote),
+                None,
+                &control,
+                |_| {},
+            );
+            assert!(
+                matches!(&r2r, OpOutcome::Error(msg) if msg.contains("Server returned an invalid entry name:")),
+                "unexpected remote copy outcome for {bad_name}: {r2r:?}"
+            );
+            assert_eq!(vfs.list_paths(&host_b), beta_before);
+
+            // 3. Recursive delete stops and removes nothing outside the selected folder.
+            let del = delete_remote_entries_with_progress(
+                &vfs,
+                std::slice::from_ref(&folder),
+                &control,
+                |_| {},
+            );
+            assert!(
+                matches!(&del, OpOutcome::Error(msg) if msg.contains("Server returned an invalid entry name:")),
+                "unexpected delete outcome for {bad_name}: {del:?}"
+            );
+            assert!(vfs.node_exists(&src_root.join("outside.txt")));
+            assert!(vfs.node_exists(&RemotePath::new(host_a.clone(), "/abs/path")));
+            assert!(vfs.node_exists(&folder.join("a/b")));
+            assert!(vfs.node_exists(&folder.join("keep.txt")));
+        }
+    }
+
+    #[test]
+    fn duplicate_symlink_then_file_name_fails_without_writing_through_target() {
+        use crate::ssh::sftp::SftpRawEntry;
+
+        let root = TestDir::new("remote_dup_symlink");
+        let dst = root.join("dst");
+        fs::create_dir(&dst).expect("create dst");
+        let victim = root.join("victim.txt");
+        fs::write(&victim, b"precious").expect("write victim");
+
+        let vfs = VirtualRemoteFs::new();
+        let zip_cache = Mutex::new(ZipIndexCache::default());
+        let host_a = SshTarget::new("alpha");
+        let host_b = SshTarget::new("beta");
+        vfs.add_host(host_a.clone(), "/src");
+        vfs.add_host(host_b.clone(), "/dst");
+
+        let folder = RemotePath::new(host_a.clone(), "/src/folder");
+        let remote_x = folder.join("x");
+        vfs.put_file(&remote_x, b"OVERWRITTEN", 0o644, None);
+        vfs.set_raw_dir_override(
+            &folder,
+            vec![
+                SftpRawEntry {
+                    filename: "x".to_owned(),
+                    longname: String::new(),
+                    attrs: SftpAttrs {
+                        size: Some(8),
+                        permissions: Some(0o120_777),
+                        mtime: None,
+                    },
+                },
+                SftpRawEntry {
+                    filename: "x".to_owned(),
+                    longname: String::new(),
+                    attrs: SftpAttrs {
+                        size: Some(11),
+                        permissions: Some(0o100_644),
+                        mtime: None,
+                    },
+                },
+            ],
+        );
+
+        let control = TransferControl::new();
+
+        // 1. Download: planted symlink points at local victim.txt; second entry `x` must fail
+        //    with exclusive creation error and leave victim.txt intact.
+        vfs.set_readlink_override(&remote_x, &victim.to_string_lossy());
+        let dl = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::Ssh(folder.clone()),
+            &Location::Local(dst.clone()),
+            None,
+            &control,
+            |_| {},
+        );
+        assert!(
+            matches!(&dl, OpOutcome::Error(msg) if msg.contains("File exists")),
+            "unexpected outcome: {dl:?}"
+        );
+        assert_eq!(fs::read(&victim).expect("read victim"), b"precious");
+        assert!(!dst.join("folder").exists());
+
+        // 2. Remote-to-remote copy: planted symlink points at /dst/victim.txt on beta; second
+        //    entry `x` must fail with exclusive creation error and leave victim.txt intact.
+        let remote_victim = RemotePath::new(host_b.clone(), "/dst/victim.txt");
+        vfs.put_file(&remote_victim, b"precious", 0o644, None);
+        vfs.set_readlink_override(&remote_x, "/dst/victim.txt");
+        let r2r = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::Ssh(folder),
+            &Location::Ssh(RemotePath::new(host_b.clone(), "/dst")),
+            None,
+            &control,
+            |_| {},
+        );
+        assert!(
+            matches!(&r2r, OpOutcome::Error(msg) if msg.contains("File exists")),
+            "unexpected remote copy outcome: {r2r:?}"
+        );
+        assert_eq!(
+            vfs.read_file(&remote_victim).as_deref(),
+            Some(b"precious".as_slice())
+        );
+        assert!(!vfs.node_exists(&RemotePath::new(host_b, "/dst/folder")));
+    }
+
+    #[test]
+    fn overwrite_download_and_remote_copy_replace_destination_via_staging() {
+        let local = TestDir::new("remote_overwrite_stage");
+        fs::write(local.join("doc.txt"), b"old-local").expect("write old local");
+
+        let vfs = VirtualRemoteFs::new();
+        let zip_cache = Mutex::new(ZipIndexCache::default());
+        let host_a = SshTarget::new("alpha");
+        let host_b = SshTarget::new("beta");
+        vfs.add_host(host_a.clone(), "/src");
+        vfs.add_host(host_b.clone(), "/dst");
+
+        let src_doc = RemotePath::new(host_a, "/src/doc.txt");
+        let dst_dir = RemotePath::new(host_b.clone(), "/dst");
+        let dst_doc = dst_dir.join("doc.txt");
+        vfs.put_file(&src_doc, b"new-remote", 0o644, None);
+        vfs.put_file(&dst_doc, b"old-remote", 0o644, None);
+
+        let control = TransferControl::new();
+        let dl = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::Ssh(src_doc.clone()),
+            &Location::Local(local.path().to_path_buf()),
+            Some(ConflictResolution::Overwrite),
+            &control,
+            |_| {},
+        );
+        assert_eq!(
+            dl,
+            OpOutcome::Transferred {
+                kind: TransferKind::Copy,
+                src: Location::Ssh(src_doc.clone()),
+                dst: Location::Local(local.join("doc.txt")),
+                overwritten: true,
+            }
+        );
+        assert_eq!(
+            fs::read(local.join("doc.txt")).expect("read replaced local"),
+            b"new-remote"
+        );
+
+        let r2r = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::Ssh(src_doc.clone()),
+            &Location::Ssh(dst_dir),
+            Some(ConflictResolution::Overwrite),
+            &control,
+            |_| {},
+        );
+        assert_eq!(
+            r2r,
+            OpOutcome::Transferred {
+                kind: TransferKind::Copy,
+                src: Location::Ssh(src_doc),
+                dst: Location::Ssh(dst_doc.clone()),
+                overwritten: true,
+            }
+        );
+        assert_eq!(
+            vfs.read_file(&dst_doc).as_deref(),
+            Some(b"new-remote".as_slice())
+        );
+        assert!(
+            !vfs.list_paths(&host_b)
+                .iter()
+                .any(|p| p.contains(".zeropane-stage"))
+        );
     }
 }
