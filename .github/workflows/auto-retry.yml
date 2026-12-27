@@ -1,0 +1,61 @@
+name: Auto Retry Runner Timeout
+
+on:
+  workflow_run:
+    workflows: ["CI", "Release"]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency:
+  group: auto-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry runner acquisition timeout
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run failed jobs only if all failures are runner acquisition timeouts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          # Collect jobs that failed or were cancelled with zero executed steps.
+          JOBS_JSON="$(gh api --paginate "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs?per_page=100")"
+          FAILED_JOBS="$(printf '%s' "${JOBS_JSON}" | jq -s -r '
+            [.[].jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled")]
+            | if length == 0 then empty else .[] | "\(.id)\t\(.steps | length)" end
+          ')"
+
+          if [[ -z "${FAILED_JOBS}" ]]; then
+            echo "No failed or cancelled jobs found for run ${RUN_ID}; skipping retry."
+            exit 0
+          fi
+
+          while IFS=$'\t' read -r job_id step_count; do
+            if [[ "${step_count}" != "0" ]]; then
+              echo "Job ${job_id} executed ${step_count} step(s); skipping retry."
+              exit 0
+            fi
+
+            ANNOTATIONS="$(gh api --paginate "repos/${GH_REPO}/check-runs/${job_id}/annotations?per_page=100" \
+              | jq -s -r '.[][].message')"
+            if ! grep -Fq "The job was not acquired by Runner of type hosted" <<< "${ANNOTATIONS}"; then
+              echo "Job ${job_id} did not fail with a hosted runner acquisition timeout; skipping retry."
+              exit 0
+            fi
+            echo "Job ${job_id} confirmed as hosted runner acquisition timeout."
+          done <<< "${FAILED_JOBS}"
+
+          echo "All failed/cancelled jobs in run ${RUN_ID} (attempt ${RUN_ATTEMPT}) timed out waiting for a hosted runner; retrying failed jobs..."
+          gh run rerun "${RUN_ID}" --repo "${GH_REPO}" --failed
