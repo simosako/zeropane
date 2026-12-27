@@ -23,14 +23,18 @@ mod test_support;
 mod theme;
 mod ui;
 mod watcher;
+mod zip_extract;
 mod zip_fs;
 mod zip_index;
+
+use std::time::Duration;
 
 use rune::{App, AppSpec, ColorScheme, MacWindowOptions};
 
 use crate::app::AppState;
 
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1200.0, 760.0);
+const QUIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn is_headless_cli_run() -> bool {
     std::env::args().skip(1).any(|arg| {
@@ -113,6 +117,9 @@ fn main() {
         })
         .on_quit(|state, _| {
             state.handle_window_close();
+        })
+        .on_quit_cleanup(QUIT_CLEANUP_TIMEOUT, |state, cleanup, _| {
+            state.handle_quit_cleanup(cleanup);
         });
 
     let handle = app.handle();

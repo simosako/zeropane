@@ -143,6 +143,19 @@ pub trait RemoteFsBackend: Send + Sync {
     /// Creates a remote symbolic link at `link` pointing to `target_path` (`SSH_FXP_SYMLINK`).
     fn symlink(&self, target_path: &str, link: &RemotePath) -> Result<(), String>;
 
+    /// Streams an arbitrary [`Read`] payload to `remote_dst` using bounded in-flight pipelined
+    /// writes with zero local temporary files.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_reader(
+        &self,
+        reader: &mut dyn Read,
+        remote_dst: &RemotePath,
+        attrs: SftpAttrs,
+        exclusive: bool,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, RemoteFsError>;
+
     /// Streams a local file to `remote_dst` using bounded in-flight pipelined writes.
     #[allow(clippy::too_many_arguments)]
     fn upload_file(
@@ -153,7 +166,22 @@ pub trait RemoteFsBackend: Send + Sync {
         exclusive: bool,
         is_cancelled: &(dyn Fn() -> bool + Send + Sync),
         on_progress: &mut dyn FnMut(u64),
-    ) -> Result<u64, RemoteFsError>;
+    ) -> Result<u64, RemoteFsError> {
+        if is_cancelled() {
+            return Err(RemoteFsError::Cancelled);
+        }
+        let mut local_file = File::open(local_src).map_err(|err| {
+            RemoteFsError::Message(format!("Failed to open '{}': {err}", local_src.display()))
+        })?;
+        self.upload_reader(
+            &mut local_file,
+            remote_dst,
+            attrs,
+            exclusive,
+            is_cancelled,
+            on_progress,
+        )
+    }
 
     /// Streams `remote_src` to a local file using bounded in-flight pipelined reads.
     fn download_file(
@@ -966,9 +994,9 @@ impl RemoteFsBackend for SshSessionManager {
         .map_err(RemoteFsError::into_message)
     }
 
-    fn upload_file(
+    fn upload_reader(
         &self,
-        local_src: &Path,
+        reader: &mut dyn Read,
         remote_dst: &RemotePath,
         attrs: SftpAttrs,
         exclusive: bool,
@@ -978,9 +1006,6 @@ impl RemoteFsBackend for SshSessionManager {
         if is_cancelled() {
             return Err(RemoteFsError::Cancelled);
         }
-        let mut local_file = File::open(local_src).map_err(|err| {
-            RemoteFsError::Message(format!("Failed to open '{}': {err}", local_src.display()))
-        })?;
         let pflags = if exclusive {
             SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL
         } else {
@@ -994,7 +1019,7 @@ impl RemoteFsBackend for SshSessionManager {
         let bytes = self.with_session(&remote_dst.target, |session| {
             let handle = session.open(&remote_dst.path, pflags, open_attrs)?;
             let write_res =
-                session.write_file_from_reader(&handle, &mut local_file, is_cancelled, on_progress);
+                session.write_file_from_reader(&handle, reader, is_cancelled, on_progress);
             let transport_broken = write_res
                 .as_ref()
                 .err()

@@ -734,12 +734,19 @@ pub(super) fn drag_preview_pill(p: &'static Palette, state: &AppState) -> El {
     let Some(first) = drag.payload.items.first() else {
         return el();
     };
-    let is_copy = state.resolved_active_drag_kind() == Some(TransferKind::Copy);
+    let read_only_zip = drag.hovered_read_only_zip.is_some();
+    let is_copy = !read_only_zip && state.resolved_active_drag_kind() == Some(TransferKind::Copy);
     let icon = entry_icon(p, first.kind, false);
     let label = if first.kind == EntryKind::Directory {
         format!("{}/", first.name)
     } else {
         first.name.clone()
+    };
+
+    let border_color = if read_only_zip {
+        p.error_border
+    } else {
+        p.active_accent.alpha(0.85)
     };
 
     let mut pill = row()
@@ -751,7 +758,7 @@ pub(super) fn drag_preview_pill(p: &'static Palette, state: &AppState) -> El {
         .gap(7.0)
         .radius(8.0)
         .fill(p.preview_card_bg)
-        .border(1.0, p.active_accent.alpha(0.85))
+        .border(1.0, border_color)
         .child(icon)
         .child(
             text(label)
@@ -777,7 +784,17 @@ pub(super) fn drag_preview_pill(p: &'static Palette, state: &AppState) -> El {
         );
     }
 
-    if is_copy {
+    if read_only_zip {
+        pill = pill.child(
+            el().key("drag-preview-readonly-badge")
+                .h(18.0)
+                .px(6.0)
+                .center()
+                .radius(9.0)
+                .fill(p.error_bg)
+                .child(text("Read-only").font(theme::FONT_META).color(p.error_text)),
+        );
+    } else if is_copy {
         pill = pill.child(
             el().key("drag-preview-copy-badge")
                 .h(18.0)

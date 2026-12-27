@@ -31,7 +31,7 @@ pub const REMOTE_STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane  [Space] Quick
 
 /// Bottom status bar shortcut hint text in normal browsing mode inside a read-only virtual `.zip` pane.
 pub const ZIP_STATUS_SHORTCUT_HINTS: &str =
-    "Read-only ZIP  [Tab] Switch Pane  [Space] Quick Look  [Backspace] Exit / Up";
+    "Read-only ZIP  [Tab] Switch Pane  [Space] Quick Look  [F5] Copy  [Backspace] Exit / Up";
 
 /// Bottom status bar shortcut hint text while inline direct path editing is active.
 pub const PATH_JUMP_STATUS_HINTS: &str = "[Return] Go   [Esc] Cancel";
@@ -409,8 +409,12 @@ fn pane_shell(p: &'static Palette, state: &AppState, side: PaneSide, hair: f32) 
 }
 
 fn status_shortcut_hints(state: &AppState) -> &'static str {
-    if state.active_drag.is_some() {
-        DRAG_STATUS_HINTS
+    if let Some(drag) = &state.active_drag {
+        if drag.payload.is_zip() || drag.hovered_read_only_zip.is_some() {
+            EXTERNAL_DROP_STATUS_HINTS
+        } else {
+            DRAG_STATUS_HINTS
+        }
     } else if let Some(ext) = &state.external_drop {
         if ext.source_ephemeral {
             EXTERNAL_DROP_STATUS_HINTS
@@ -431,7 +435,11 @@ fn status_shortcut_hints(state: &AppState) -> &'static str {
 fn status_bar(p: &'static Palette, state: &AppState, hair: f32) -> El {
     let summary = format_status_summary(state);
     let has_error = state.rename.as_ref().is_some_and(|r| r.error.is_some())
-        || state.path_jump.as_ref().is_some_and(|j| j.error.is_some());
+        || state.path_jump.as_ref().is_some_and(|j| j.error.is_some())
+        || state
+            .active_drag
+            .as_ref()
+            .is_some_and(|d| d.hovered_read_only_zip.is_some());
     let summary_color = if has_error {
         p.error_text
     } else {
@@ -592,6 +600,9 @@ fn dir_size_cancel_control(p: &'static Palette, hair: f32) -> El {
 
 fn format_status_summary(state: &AppState) -> String {
     if let Some(drag) = &state.active_drag {
+        if drag.hovered_read_only_zip.is_some() {
+            return "Cannot copy into ZIP archive — ZIP archives are read-only".to_owned();
+        }
         let item_desc = if let [first] = drag.payload.items.as_slice() {
             format!("\"{}\"", first.name)
         } else {

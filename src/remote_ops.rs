@@ -9,6 +9,7 @@
 use std::fs::{self, File};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -20,6 +21,8 @@ use crate::ops::{
 };
 use crate::ssh::session::{RemoteFsBackend, RemoteFsError, RemoteStatKind};
 use crate::ssh::sftp::SftpAttrs;
+use crate::zip_extract;
+use crate::zip_fs::ZipIndexCache;
 
 static REMOTE_STAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -250,7 +253,7 @@ fn delete_remote_tree(
 }
 
 /// Best-effort recursive removal of a temporary remote staging or incomplete transfer artifact.
-fn remove_remote_tree_best_effort(backend: &dyn RemoteFsBackend, target: &RemotePath) {
+pub(crate) fn remove_remote_tree_best_effort(backend: &dyn RemoteFsBackend, target: &RemotePath) {
     let never_cancel = TransferControl::new();
     let mut dummy_progress = TransferProgress::default();
     let _ = delete_remote_tree(
@@ -262,10 +265,13 @@ fn remove_remote_tree_best_effort(backend: &dyn RemoteFsBackend, target: &Remote
     );
 }
 
-/// Executes a copy or move transfer across any combination of local and remote SSH locations.
+/// Executes a copy or move transfer across any combination of local, remote SSH, and read-only
+/// virtual `.zip` source locations.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn execute_location_transfer_with_progress<F>(
     backend: &dyn RemoteFsBackend,
+    zip_cache: &Mutex<ZipIndexCache>,
     kind: TransferKind,
     src: &Location,
     dst_dir: &Location,
@@ -318,6 +324,27 @@ where
             control,
             &mut on_progress,
         ),
+        (Location::Zip(zip_src), Location::Local(dst_local_dir)) if kind == TransferKind::Copy => {
+            zip_extract::extract_zip_to_local(
+                zip_cache,
+                zip_src,
+                dst_local_dir,
+                resolution,
+                control,
+                &mut on_progress,
+            )
+        }
+        (Location::Zip(zip_src), Location::Ssh(dst_remote_dir)) if kind == TransferKind::Copy => {
+            zip_extract::extract_zip_to_remote(
+                backend,
+                zip_cache,
+                zip_src,
+                dst_remote_dir,
+                resolution,
+                control,
+                &mut on_progress,
+            )
+        }
         (Location::Zip(_), _) | (_, Location::Zip(_)) => {
             OpOutcome::Error("ZIP archives are read-only".to_owned())
         }
@@ -1102,7 +1129,7 @@ fn copy_remote_entry_recursive(
 /// Uses atomic `backend.rename(stage, target, true)` (leveraging `posix-rename@openssh.com` when
 /// supported) for file/symlink-to-file/symlink replacements, and a rollback-safe backup-swap +
 /// recursive backup cleanup whenever either side is a directory.
-fn swap_remote_stage_into_target(
+pub(crate) fn swap_remote_stage_into_target(
     backend: &dyn RemoteFsBackend,
     stage: &RemotePath,
     target: &RemotePath,
@@ -1137,7 +1164,7 @@ fn swap_remote_stage_into_target(
     }
 }
 
-fn ensure_remote_dir_exists(
+pub(crate) fn ensure_remote_dir_exists(
     backend: &dyn RemoteFsBackend,
     dst_dir: &RemotePath,
 ) -> Result<(), String> {
@@ -1147,7 +1174,7 @@ fn ensure_remote_dir_exists(
     }
 }
 
-fn unique_remote_sibling(
+pub(crate) fn unique_remote_sibling(
     backend: &dyn RemoteFsBackend,
     dst_dir: &RemotePath,
     name: &str,
@@ -1163,7 +1190,7 @@ fn unique_remote_sibling(
     Ok(dst_dir.join(&format!("{name} copy")))
 }
 
-fn make_remote_stage_path(dst_dir: &RemotePath, name: &str) -> RemotePath {
+pub(crate) fn make_remote_stage_path(dst_dir: &RemotePath, name: &str) -> RemotePath {
     make_remote_temp_path(dst_dir, ".zeropane-stage", name)
 }
 
@@ -1222,7 +1249,7 @@ fn map_transfer_error(kind: TransferKind, name: &str, err: RemoteFsError) -> OpO
 #[cfg(test)]
 pub(crate) mod test_virtual_fs {
     use std::collections::{BTreeMap, HashMap, HashSet};
-    use std::fs::{self, OpenOptions};
+    use std::fs::OpenOptions;
     use std::io::{Read, Write};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -1759,9 +1786,9 @@ pub(crate) mod test_virtual_fs {
             Ok(())
         }
 
-        fn upload_file(
+        fn upload_reader(
             &self,
-            local_src: &Path,
+            reader: &mut dyn Read,
             remote_dst: &RemotePath,
             attrs: SftpAttrs,
             exclusive: bool,
@@ -1789,8 +1816,6 @@ pub(crate) mod test_virtual_fs {
                     return Err(RemoteFsError::Message("File exists".to_owned()));
                 }
             }
-            let mut file =
-                fs::File::open(local_src).map_err(|err| RemoteFsError::Message(err.to_string()))?;
             let mut out = Vec::new();
             let mut buf = [0u8; 4096];
             loop {
@@ -1809,7 +1834,7 @@ pub(crate) mod test_virtual_fs {
                     }
                     return Err(RemoteFsError::Cancelled);
                 }
-                let n = file
+                let n = reader
                     .read(&mut buf)
                     .map_err(|err| RemoteFsError::Message(err.to_string()))?;
                 if n == 0 {
@@ -2240,6 +2265,7 @@ mod tests {
         std::os::unix::fs::symlink("../outside", local.join("folder/sym")).expect("symlink");
 
         let vfs = VirtualRemoteFs::new();
+        let zip_cache = Mutex::new(ZipIndexCache::default());
         let host = SshTarget::new("prod");
         vfs.add_host(host.clone(), "/home/deploy");
         let dst = RemotePath::new(host.clone(), "/home/deploy");
@@ -2249,6 +2275,7 @@ mod tests {
         let mut saw_total = None;
         let out = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Copy,
             &Location::Local(local.join("folder")),
             &Location::Ssh(dst.clone()),
@@ -2281,6 +2308,7 @@ mod tests {
         vfs.put_file(&dst.join("doc.bin"), b"original-content", 0o644, None);
         let conflict = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Copy,
             &Location::Local(local.join("doc.bin")),
             &Location::Ssh(dst.clone()),
@@ -2299,6 +2327,7 @@ mod tests {
         vfs.set_fail_upload_contains(Some(".zeropane-stage"));
         let failed = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Copy,
             &Location::Local(local.join("doc.bin")),
             &Location::Ssh(dst.clone()),
@@ -2322,6 +2351,7 @@ mod tests {
         vfs.set_fail_upload_contains(None);
         let keep = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Copy,
             &Location::Local(local.join("doc.bin")),
             &Location::Ssh(dst.clone()),
@@ -2347,6 +2377,7 @@ mod tests {
         vfs.set_cancel_after_chunks(2, Arc::clone(&cancel_flag));
         let cancelled = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Move,
             &Location::Local(local.join("moveme.bin")),
             &Location::Ssh(dst.clone()),
@@ -2366,6 +2397,7 @@ mod tests {
         vfs.set_cancel_after_chunks(10_000, Arc::new(AtomicBool::new(false)));
         let moved = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Move,
             &Location::Local(local.join("moveme.bin")),
             &Location::Ssh(dst.clone()),
@@ -2388,6 +2420,7 @@ mod tests {
     fn download_and_remote_to_remote_handle_symlinks_fifo_same_host_and_cross_host() {
         let local = TestDir::new("remote_download");
         let vfs = VirtualRemoteFs::new();
+        let zip_cache = Mutex::new(ZipIndexCache::default());
         let host_a = SshTarget::new("alpha");
         let host_b = SshTarget::new("beta");
         vfs.add_host(host_a.clone(), "/data");
@@ -2412,6 +2445,7 @@ mod tests {
         // 1. Special remote FIFO is safely refused without hanging.
         let fifo_err = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Copy,
             &Location::Ssh(dir_a.join("pipe.fifo")),
             &Location::Local(local.path().to_path_buf()),
@@ -2426,6 +2460,7 @@ mod tests {
         let mut file_total = None;
         let dl_file = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Copy,
             &Location::Ssh(dir_a.join("report.txt")),
             &Location::Local(local.path().to_path_buf()),
@@ -2443,6 +2478,7 @@ mod tests {
         let mut dir_total_ever_some = false;
         let dl_dir = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Copy,
             &Location::Ssh(dir_a.join("pkg")),
             &Location::Local(local.path().to_path_buf()),
@@ -2465,6 +2501,7 @@ mod tests {
         // Copy returns Conflict with `allow_overwrite: false` and KeepBoth creates sibling.
         let noop = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Move,
             &Location::Ssh(dir_a.join("report.txt")),
             &Location::Ssh(dir_a.clone()),
@@ -2476,6 +2513,7 @@ mod tests {
 
         let same_copy_conflict = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Copy,
             &Location::Ssh(dir_a.join("report.txt")),
             &Location::Ssh(dir_a.clone()),
@@ -2493,6 +2531,7 @@ mod tests {
 
         let same_copy = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Copy,
             &Location::Ssh(dir_a.join("report.txt")),
             &Location::Ssh(dir_a.clone()),
@@ -2514,6 +2553,7 @@ mod tests {
         let renames_before = vfs.rename_calls();
         let same_move = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Move,
             &Location::Ssh(dir_a.join("report 2.txt")),
             &Location::Ssh(dir_a2.clone()),
@@ -2531,6 +2571,7 @@ mod tests {
         vfs.set_fail_copy_contains(Some("sub.txt"));
         let failed_cross = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Move,
             &Location::Ssh(dir_a.join("pkg")),
             &Location::Ssh(dir_b.clone()),
@@ -2545,6 +2586,7 @@ mod tests {
         vfs.set_fail_copy_contains(None);
         let ok_cross = execute_location_transfer_with_progress(
             &vfs,
+            &zip_cache,
             TransferKind::Move,
             &Location::Ssh(dir_a.join("pkg")),
             &Location::Ssh(dir_b.clone()),
@@ -2601,5 +2643,200 @@ mod tests {
             .expect_err("cancelled");
         assert_eq!(cancelled, RemoteFsError::Cancelled);
         assert_eq!(vfs.prefix_read_calls().len(), 3);
+    }
+
+    #[test]
+    fn zip_to_local_and_remote_dispatch_streams_with_conflicts_cancel_and_read_only_guards() {
+        use crate::zip_extract::test_helpers::{ZipBuilderEntry, write_real_zip};
+
+        let dir = TestDir::new("remote_zip_extract");
+        let archive = dir.path().join("deploy.zip");
+        let big = vec![b'R'; 32_768];
+        let mut bad_crc = ZipBuilderEntry::deflated("corrupt.bin", b"bad");
+        bad_crc.crc_override = Some(0xdead_beef);
+
+        write_real_zip(
+            &archive,
+            &[
+                ZipBuilderEntry::dir("site/"),
+                ZipBuilderEntry::deflated("site/index.html", b"<h1>Hi</h1>"),
+                ZipBuilderEntry::symlink("site/home.html", "index.html"),
+                ZipBuilderEntry::deflated("big.dat", &big),
+                bad_crc,
+            ],
+        );
+
+        let vfs = VirtualRemoteFs::new();
+        let host = SshTarget::new("prod-web");
+        vfs.add_host(host.clone(), "/srv/www");
+        let remote_dst = RemotePath::new(host.clone(), "/srv/www");
+        let zip_cache = Mutex::new(ZipIndexCache::default());
+        let control = TransferControl::new();
+
+        // 1. Move FROM `.zip` and Copy INTO `.zip` are strictly refused.
+        let refused_move = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Move,
+            &Location::zip(&archive, "site/index.html"),
+            &Location::Ssh(remote_dst.clone()),
+            None,
+            &control,
+            |_| {},
+        );
+        assert!(matches!(refused_move, OpOutcome::Error(msg) if msg.contains("read-only")));
+
+        let refused_dst = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::Local(dir.path().to_path_buf()),
+            &Location::zip_root(&archive),
+            None,
+            &control,
+            |_| {},
+        );
+        assert!(matches!(refused_dst, OpOutcome::Error(msg) if msg.contains("read-only")));
+
+        // 2. Copy virtual folder from `.zip` directly to remote SSH over SFTP (`upload_reader`).
+        let mut saw_total = None;
+        let out = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::zip(&archive, "site"),
+            &Location::Ssh(remote_dst.clone()),
+            None,
+            &control,
+            |p| saw_total = p.bytes_total,
+        );
+        assert_eq!(
+            out,
+            OpOutcome::Transferred {
+                kind: TransferKind::Copy,
+                src: Location::zip(&archive, "site"),
+                dst: Location::Ssh(remote_dst.join("site")),
+                overwritten: false,
+            }
+        );
+        assert!(saw_total.is_some_and(|n| n > 0));
+        assert_eq!(
+            vfs.read_file(&remote_dst.join("site/index.html"))
+                .as_deref(),
+            Some(b"<h1>Hi</h1>".as_slice())
+        );
+        assert_eq!(
+            vfs.read_symlink(&remote_dst.join("site/home.html"))
+                .as_deref(),
+            Some("index.html")
+        );
+
+        // 3. Conflict on remote destination supports KeepBoth and staged Overwrite.
+        vfs.put_file(&remote_dst.join("big.dat"), b"old-remote", 0o644, None);
+        let conflict = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::zip(&archive, "big.dat"),
+            &Location::Ssh(remote_dst.clone()),
+            None,
+            &control,
+            |_| {},
+        );
+        assert!(matches!(
+            conflict,
+            OpOutcome::Conflict(ConflictInfo {
+                allow_overwrite: true,
+                ..
+            })
+        ));
+
+        let keep = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::zip(&archive, "big.dat"),
+            &Location::Ssh(remote_dst.clone()),
+            Some(ConflictResolution::KeepBoth),
+            &control,
+            |_| {},
+        );
+        assert_eq!(
+            keep,
+            OpOutcome::Transferred {
+                kind: TransferKind::Copy,
+                src: Location::zip(&archive, "big.dat"),
+                dst: Location::Ssh(remote_dst.join("big 2.dat")),
+                overwritten: false,
+            }
+        );
+        assert_eq!(
+            vfs.read_file(&remote_dst.join("big 2.dat")),
+            Some(big.clone())
+        );
+
+        // 4. Mid-stream cancellation during remote Overwrite cleans up stage and keeps old target.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_ctrl = TransferControl::new();
+        let ctrl_clone = cancel_ctrl.clone();
+        vfs.set_cancel_after_chunks(2, Arc::clone(&cancel_flag));
+        let cancelled = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::zip(&archive, "big.dat"),
+            &Location::Ssh(remote_dst.clone()),
+            Some(ConflictResolution::Overwrite),
+            &cancel_ctrl,
+            |_| {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    ctrl_clone.cancel();
+                }
+            },
+        );
+        assert_eq!(cancelled, OpOutcome::Cancelled);
+        assert_eq!(
+            vfs.read_file(&remote_dst.join("big.dat")).as_deref(),
+            Some(b"old-remote".as_slice())
+        );
+        assert!(
+            !vfs.list_paths(&host)
+                .iter()
+                .any(|p| p.contains(".zeropane-stage"))
+        );
+
+        // 5. Completing remote Overwrite succeeds; corrupt CRC entry fails and leaves no partial file.
+        vfs.set_cancel_after_chunks(10_000, Arc::new(AtomicBool::new(false)));
+        let overwritten = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::zip(&archive, "big.dat"),
+            &Location::Ssh(remote_dst.clone()),
+            Some(ConflictResolution::Overwrite),
+            &control,
+            |_| {},
+        );
+        assert!(matches!(
+            overwritten,
+            OpOutcome::Transferred {
+                overwritten: true,
+                ..
+            }
+        ));
+        assert_eq!(vfs.read_file(&remote_dst.join("big.dat")), Some(big));
+
+        let corrupt = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::zip(&archive, "corrupt.bin"),
+            &Location::Ssh(remote_dst.clone()),
+            None,
+            &control,
+            |_| {},
+        );
+        assert!(matches!(corrupt, OpOutcome::Error(msg) if msg.contains("CRC-32")));
+        assert!(!vfs.node_exists(&remote_dst.join("corrupt.bin")));
     }
 }

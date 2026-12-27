@@ -38,7 +38,13 @@ impl FileDragPayload {
         self.items.first().is_some_and(|item| item.path.is_remote())
     }
 
-    /// Returns the SSH target when dragging from a remote pane, or `None` for local drags.
+    /// Returns `true` when this drag originated from a read-only virtual `.zip` pane.
+    #[must_use]
+    pub fn is_zip(&self) -> bool {
+        self.items.first().is_some_and(|item| item.path.is_zip())
+    }
+
+    /// Returns the SSH target when dragging from a remote pane, or `None` for local/zip drags.
     #[must_use]
     pub fn source_ssh_target(&self) -> Option<&SshTarget> {
         self.items.first().and_then(|item| item.path.ssh_target())
@@ -87,6 +93,9 @@ pub struct ActiveDragState {
     /// O(1) lookup set for dimming dragged source rows in the source pane.
     pub source_paths: HashSet<Location>,
     pub hovered_target: Option<HoveredDropTarget>,
+    /// Set when the pointer hovers over a read-only virtual `.zip` pane so the UI can surface a
+    /// live refusal notice without highlighting the pane as an accepted drop target.
+    pub hovered_read_only_zip: Option<PaneSide>,
 }
 
 /// Live UI state for an active external macOS file drag hovering over zeropane.
@@ -330,8 +339,11 @@ pub fn is_valid_drop_location_destination(sources: &[Location], dst_dir: &Locati
 }
 
 fn is_valid_drop_source_location(src: &Location, dst_dir: &Location) -> bool {
-    if src.is_zip() || dst_dir.is_zip() {
+    if dst_dir.is_zip() {
         return false;
+    }
+    if src.is_zip() {
+        return true;
     }
     if src.parent().as_ref() == Some(dst_dir) {
         return false;
@@ -419,7 +431,7 @@ impl AppState {
     }
 
     /// Builds an in-app [`FileDragPayload`] for row `index` in `side` following macOS Finder rules
-    /// for both local and remote SSH panes.
+    /// for local, remote SSH, and read-only virtual `.zip` (Copy-only) panes.
     ///
     /// Returns `None` for the synthetic `..` parent row, unready panes, or while another mutating
     /// workflow/editor/popover is active.
@@ -429,7 +441,7 @@ impl AppState {
             return None;
         }
         let pane = self.pane(side);
-        if pane.load_state != PaneLoadState::Ready || pane.is_zip() {
+        if pane.load_state != PaneLoadState::Ready {
             return None;
         }
         let entry = pane.entries.get(index)?;
@@ -501,6 +513,7 @@ impl AppState {
             payload: payload.clone(),
             source_paths,
             hovered_target: None,
+            hovered_read_only_zip: None,
         });
         self.pane_mut(side).bump_revision();
     }
@@ -529,6 +542,21 @@ impl AppState {
         }
     }
 
+    /// Returns `true` when `side` is a ready read-only virtual `.zip` pane (without Quick Look
+    /// shadowing it) receiving a cross-pane drag, so the pane can surface live hover and drop
+    /// refusal notices in the status bar without ever accepting or mutating the archive.
+    #[must_use]
+    pub fn is_read_only_zip_drop_target(&self, payload: &FileDragPayload, side: PaneSide) -> bool {
+        if self.active_op.is_some() || self.has_modal_banner() {
+            return false;
+        }
+        if self.preview_for(side).is_some() || payload.source_side == side {
+            return false;
+        }
+        let pane = self.pane(side);
+        pane.load_state == PaneLoadState::Ready && pane.is_zip()
+    }
+
     /// Updates hovered drop target state and bumps virtual row revisions only on target changes.
     pub fn update_drag_hover(
         &mut self,
@@ -539,6 +567,28 @@ impl AppState {
         tx: &mut Tx,
     ) {
         self.active_mods = tx.mods();
+        if self.pane(target.side()).is_zip() || dst_dir.is_zip() {
+            let side = target.side();
+            match phase {
+                PayloadHoverPhase::Leave => {
+                    if let Some(drag) = self.active_drag.as_mut()
+                        && drag.hovered_read_only_zip == Some(side)
+                    {
+                        drag.hovered_read_only_zip = None;
+                    }
+                }
+                PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                    let prev_side = self.active_drag.as_mut().and_then(|drag| {
+                        drag.hovered_read_only_zip = Some(side);
+                        drag.hovered_target.take().map(|h| h.target.side())
+                    });
+                    if let Some(prev) = prev_side {
+                        self.pane_mut(prev).bump_revision();
+                    }
+                }
+            }
+            return;
+        }
         match phase {
             PayloadHoverPhase::Leave => {
                 let clear_side = self.active_drag.as_mut().and_then(|drag| {
@@ -565,6 +615,7 @@ impl AppState {
                     dst_dev_id,
                 };
                 let changed_sides = self.active_drag.as_mut().and_then(|drag| {
+                    drag.hovered_read_only_zip = None;
                     if drag.hovered_target.as_ref() == Some(&next_hover) {
                         return None;
                     }
@@ -596,7 +647,7 @@ impl AppState {
         let mut item = DragItem::new();
         let mut count = 0usize;
         if let Some(drag) = &self.active_drag {
-            if drag.payload.is_remote() {
+            if drag.payload.is_remote() || drag.payload.is_zip() {
                 return None;
             }
             for entry in &drag.payload.items {
@@ -605,7 +656,7 @@ impl AppState {
                 count += 1;
             }
         } else if let Some(payload) = self.build_row_drag_payload(side, index) {
-            if payload.is_remote() {
+            if payload.is_remote() || payload.is_zip() {
                 return None;
             }
             for entry in payload.items {
@@ -627,7 +678,10 @@ impl AppState {
             return;
         };
         let source_side = drag.payload.source_side;
-        if outcome == PayloadDragOutcome::HandedOff && !drag.payload.is_remote() {
+        if outcome == PayloadDragOutcome::HandedOff
+            && !drag.payload.is_remote()
+            && !drag.payload.is_zip()
+        {
             let item_names = drag.payload.items.into_iter().map(|i| i.name).collect();
             let local_paths: HashSet<PathBuf> = drag
                 .source_paths
@@ -665,7 +719,7 @@ impl AppState {
         let Some(payload) = self.build_row_drag_payload(side, index) else {
             return;
         };
-        if payload.is_remote() {
+        if payload.is_remote() || payload.is_zip() {
             return;
         }
         let source_paths: HashSet<PathBuf> = payload
@@ -745,6 +799,9 @@ impl AppState {
     #[must_use]
     pub fn resolved_active_drag_kind(&self) -> Option<TransferKind> {
         let drag = self.active_drag.as_ref()?;
+        if drag.payload.is_zip() {
+            return Some(TransferKind::Copy);
+        }
         let dst_dev_id = drag.hovered_target.as_ref().and_then(|h| h.dst_dev_id);
         let dst_ssh = drag
             .hovered_target
@@ -801,17 +858,28 @@ impl AppState {
     ) {
         let mods = tx.mods();
         self.active_mods = mods;
+        if dst_dir.is_zip() || self.pane(target.side()).is_zip() {
+            self.end_file_drag(PayloadDragOutcome::Cancelled);
+            self.status_notice =
+                Some("Cannot copy into ZIP archive — ZIP archives are read-only".to_owned());
+            tx.instant();
+            return;
+        }
         if !self.accepts_file_drop_target(payload, target) {
             self.end_file_drag(PayloadDragOutcome::Cancelled);
             return;
         }
-        let kind = resolve_location_drag_transfer_kind(
-            payload.source_ssh_target(),
-            payload.source_dev_id,
-            dst_dir.ssh_target(),
-            dst_dev_id,
-            mods,
-        );
+        let kind = if payload.is_zip() {
+            TransferKind::Copy
+        } else {
+            resolve_location_drag_transfer_kind(
+                payload.source_ssh_target(),
+                payload.source_dev_id,
+                dst_dir.ssh_target(),
+                dst_dev_id,
+                mods,
+            )
+        };
         let sources: Vec<Location> = payload.items.iter().map(|i| i.path.clone()).collect();
         let source_side = payload.source_side;
         self.end_file_drag(PayloadDragOutcome::Dropped);

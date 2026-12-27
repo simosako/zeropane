@@ -9,6 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::fs::{SortColumn, SortDirection, SortSpec};
 use crate::location::{
@@ -123,6 +124,124 @@ pub fn save_to_path(path: &Path, state: &PersistedState) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Serialized, coalescing off-thread writer for `state.conf`.
+///
+/// Spawns a single on-demand worker thread only while writes are pending so idle memory,
+/// thread count, and CPU usage remain zero. Rapid updates overwrite the single pending slot so
+/// out-of-order writes can never clobber newer state, and shutdown hooks can register
+/// completion callbacks via [`Self::when_idle`] without blocking the UI thread.
+#[derive(Clone, Default)]
+pub struct AsyncStateWriter {
+    inner: Arc<Mutex<AsyncWriterInner>>,
+}
+
+#[derive(Default)]
+struct AsyncWriterInner {
+    pending: Option<(PathBuf, PersistedState)>,
+    running: bool,
+    waiters: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl AsyncStateWriter {
+    /// Queues `state` to be written atomically to `path` on an on-demand background thread.
+    pub fn enqueue(&self, path: PathBuf, state: PersistedState) {
+        let should_spawn = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pending = Some((path, state));
+            if guard.running {
+                false
+            } else {
+                guard.running = true;
+                true
+            }
+        };
+
+        if !should_spawn {
+            return;
+        }
+
+        let worker_inner = Arc::clone(&self.inner);
+        let spawned = std::thread::Builder::new()
+            .name("zeropane-state-save".to_owned())
+            .spawn(move || drain_async_writes(worker_inner));
+
+        if spawned.is_err() {
+            // Fallback when the OS refuses a new thread: drain on the caller thread so state is
+            // not lost and any registered shutdown waiters still complete.
+            drain_async_writes(Arc::clone(&self.inner));
+        }
+    }
+
+    /// Runs `on_idle` immediately if no background save is in flight, or once the active
+    /// background save worker finishes draining all queued snapshots.
+    pub fn when_idle<F>(&self, on_idle: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let immediate = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.running || guard.pending.is_some() {
+                guard.waiters.push(Box::new(on_idle));
+                None
+            } else {
+                Some(on_idle)
+            }
+        };
+
+        if let Some(callback) = immediate {
+            callback();
+        }
+    }
+}
+
+struct WorkerCleanupGuard<'a> {
+    inner: &'a Mutex<AsyncWriterInner>,
+    finished_cleanly: bool,
+}
+
+impl Drop for WorkerCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished_cleanly {
+            return;
+        }
+        let waiters = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.running = false;
+            std::mem::take(&mut guard.waiters)
+        };
+        for waiter in waiters {
+            waiter();
+        }
+    }
+}
+
+fn drain_async_writes(inner: Arc<Mutex<AsyncWriterInner>>) {
+    let mut cleanup = WorkerCleanupGuard {
+        inner: &inner,
+        finished_cleanly: false,
+    };
+
+    loop {
+        let next = {
+            let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.pending.take() {
+                Some(item) => item,
+                None => {
+                    guard.running = false;
+                    cleanup.finished_cleanly = true;
+                    let waiters = std::mem::take(&mut guard.waiters);
+                    drop(guard);
+                    for waiter in waiters {
+                        waiter();
+                    }
+                    return;
+                }
+            }
+        };
+        let _ = save_to_path(&next.0, &next.1);
+    }
 }
 
 /// Serializes `state` into zeropane's human-readable line-oriented `version=1` format.
@@ -533,5 +652,48 @@ bookmark=/Users/demo/B
             .filter_map(|e| e.file_name().into_string().ok())
             .collect();
         assert_eq!(entries, vec!["state.conf"]);
+    }
+
+    #[test]
+    fn async_state_writer_when_idle_fires_immediately_when_no_work_is_pending() {
+        let writer = AsyncStateWriter::default();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        writer.when_idle(move || {
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert!(fired.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn async_state_writer_persists_latest_snapshot_and_notifies_when_idle() {
+        let dir = TestDir::uncreated("state-async");
+        let path = dir.join("nested").join("state.conf");
+        let writer = AsyncStateWriter::default();
+
+        let first = PersistedState {
+            show_hidden: false,
+            window_size: Some((1000, 700)),
+            ..PersistedState::default()
+        };
+        let latest = PersistedState {
+            show_hidden: true,
+            preview_wrap: false,
+            window_size: Some((1440, 900)),
+            bookmarks: vec![Location::local("/Users/demo/Projects")],
+            ..PersistedState::default()
+        };
+
+        writer.enqueue(path.clone(), first);
+        writer.enqueue(path.clone(), latest.clone());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        writer.when_idle(move || {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("async writer should finish and notify waiters");
+
+        assert_eq!(load_from_path(&path), latest);
     }
 }

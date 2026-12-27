@@ -1413,3 +1413,28 @@ fn external_finder_drop_in_onto_remote_ssh_pane_supports_guards_feedback_copy_an
         Some(b"png-bytes".as_slice())
     );
 }
+
+#[test]
+fn drop_validation_allows_zip_sources_to_local_or_ssh_and_rejects_zip_destinations() {
+    use crate::location::{Location, RemotePath, SshTarget};
+
+    let archive = PathBuf::from("/tmp/example.zip");
+    let zip_file = Location::zip(&archive, "src/main.rs");
+    let zip_dir = Location::zip(&archive, "src");
+    let local_dst = Location::Local(PathBuf::from("/tmp/out"));
+    let ssh_dst = Location::Ssh(RemotePath::new(SshTarget::new("prod"), "/srv"));
+
+    assert!(is_valid_drop_location_destination(
+        std::slice::from_ref(&zip_file),
+        &local_dst
+    ));
+    assert!(is_valid_drop_location_destination(
+        std::slice::from_ref(&zip_file),
+        &ssh_dst
+    ));
+    assert!(!is_valid_drop_location_destination(
+        std::slice::from_ref(&zip_file),
+        &zip_dir
+    ));
+    assert!(!is_valid_drop_location_destination(&[local_dst], &zip_dir));
+}

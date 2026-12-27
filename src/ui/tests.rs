@@ -3825,9 +3825,53 @@ fn zip_pane_renders_archive_badge_internal_path_and_read_only_status_hints() {
     assert!(rt.find("pane-left-zip-badge").is_some());
     assert!(rt.find("pane-right-zip-badge").is_none());
     assert_eq!(status_shortcut_hints(&rt.state), ZIP_STATUS_SHORTCUT_HINTS);
+    assert!(ZIP_STATUS_SHORTCUT_HINTS.contains("[F5] Copy"));
+    assert!(!ZIP_STATUS_SHORTCUT_HINTS.contains("[F6]"));
+    assert!(!ZIP_STATUS_SHORTCUT_HINTS.contains("[F2]"));
+    assert!(!ZIP_STATUS_SHORTCUT_HINTS.contains("[F7]"));
+    assert!(!ZIP_STATUS_SHORTCUT_HINTS.contains("[F8"));
 
-    // Switching to right local pane restores standard local shortcut hints.
-    rt.update(|s, tx| s.switch_active_pane(tx));
+    // Active drag from `.zip` pane uses Copy-only status hint (`[Esc] Cancel`).
+    let payload = rt
+        .state
+        .build_row_drag_payload(PaneSide::Left, 1)
+        .expect("zip drag payload");
+    rt.update(|s, tx| s.begin_file_drag(PaneSide::Left, 1, &payload, tx));
+    rt.frame(0.0);
+    assert_eq!(status_shortcut_hints(&rt.state), EXTERNAL_DROP_STATUS_HINTS);
+    rt.state.end_file_drag(rune::PayloadDragOutcome::Cancelled);
+
+    // Dragging from local right pane over read-only `.zip` left pane shows live refusal summary
+    // and `[Esc] Cancel` hint without highlighting the `.zip` pane as an accepted drop target.
+    let local_payload = rt
+        .state
+        .build_row_drag_payload(PaneSide::Right, 1)
+        .expect("local right drag payload");
+    rt.update(|s, tx| {
+        s.begin_file_drag(PaneSide::Right, 1, &local_payload, tx);
+        let zip_cwd = s.left.cwd.clone();
+        s.update_drag_hover(
+            DropTarget::Pane(PaneSide::Left),
+            zip_cwd,
+            None,
+            rune::PayloadHoverPhase::Enter,
+            tx,
+        );
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        format_status_summary(&rt.state),
+        "Cannot copy into ZIP archive — ZIP archives are read-only"
+    );
+    assert_eq!(status_shortcut_hints(&rt.state), EXTERNAL_DROP_STATUS_HINTS);
+    rt.state.end_file_drag(rune::PayloadDragOutcome::Cancelled);
+
+    // Dragging from right local pane activated it, so standard local shortcut hints are restored.
     rt.frame(0.0);
     assert_eq!(status_shortcut_hints(&rt.state), STATUS_SHORTCUT_HINTS);
+
+    // Switching back to left `.zip` pane restores ZIP shortcut hints.
+    rt.update(|s, tx| s.switch_active_pane(tx));
+    rt.frame(0.0);
+    assert_eq!(status_shortcut_hints(&rt.state), ZIP_STATUS_SHORTCUT_HINTS);
 }

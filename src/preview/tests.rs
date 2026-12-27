@@ -1629,3 +1629,240 @@ fn load_remote_preview_handles_text_rich_truncation_binary_images_caps_and_zero_
         "media/PDF/ZIP/dir/symlink must make zero SFTP content downloads"
     );
 }
+
+#[test]
+fn load_zip_entry_preview_covers_text_rich_images_oversized_and_metadata_fallbacks() {
+    use std::sync::Mutex;
+
+    use crate::location::Location;
+    use crate::test_support::TestDir;
+    use crate::zip_extract::test_helpers::{ZipBuilderEntry, write_real_zip};
+    use crate::zip_fs::{ZipIndexCache, load_or_get_archive_index};
+
+    let dir = TestDir::new("preview-zip-content");
+    let archive = dir.path().join("bundle.zip");
+
+    let big_rs = "fn main() {}\n"
+        .repeat((TEXT_PREVIEW_MAX_BYTES / 13) + 100)
+        .into_bytes();
+    let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0af"/></svg>"##;
+
+    let mut encrypted = ZipBuilderEntry::deflated("secret.txt", b"hidden");
+    encrypted.flags = 0x0001;
+
+    let mut zstd_entry = ZipBuilderEntry::stored("data.txt", b"not real zstd");
+    zstd_entry.method = 93;
+
+    let mut bad_crc = ZipBuilderEntry::deflated("corrupt.rs", b"fn broken() {}");
+    bad_crc.crc_override = Some(0xdead_beef);
+
+    let mut huge_img = ZipBuilderEntry::stored("huge.png", b"tiny");
+    huge_img.uncompressed_override =
+        Some((crate::zip_extract::ZIP_IMAGE_PREVIEW_MAX_BYTES as u32) + 1);
+
+    write_real_zip(
+        &archive,
+        &[
+            ZipBuilderEntry::deflated("main.rs", &big_rs),
+            ZipBuilderEntry::deflated("README.md", b"# Archive\n\n![img](./diagram.png)\n"),
+            ZipBuilderEntry::deflated("flow.mmd", b"graph TD\n  A --> B\n"),
+            ZipBuilderEntry::deflated(
+                "fix.diff",
+                b"--- a/foo.rs\n+++ b/foo.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            ),
+            ZipBuilderEntry::deflated("server.log", b"\x1b[32mOK\x1b[0m started\n"),
+            ZipBuilderEntry::deflated("bin.txt", b"abc\0def"),
+            ZipBuilderEntry::deflated("latin1.txt", &[0xff, 0xfe, 0x80]),
+            ZipBuilderEntry::deflated("icon.png", crate::branding::APP_ICON_PNG),
+            ZipBuilderEntry::deflated("logo.svg", svg_bytes),
+            ZipBuilderEntry::stored("doc.pdf", b"%PDF-1.7"),
+            ZipBuilderEntry::stored("clip.mp4", b"mp4"),
+            ZipBuilderEntry::stored("song.mp3", b"mp3"),
+            ZipBuilderEntry::stored("nested.zip", b"PK\x05\x06"),
+            ZipBuilderEntry::dir("subdir/"),
+            ZipBuilderEntry::symlink("link.rs", "main.rs"),
+            encrypted,
+            zstd_entry,
+            bad_crc,
+            huge_img,
+        ],
+    );
+
+    let cache = Mutex::new(ZipIndexCache::default());
+    let index = load_or_get_archive_index(&cache, &archive).expect("index bundle.zip");
+
+    let mk_entry = |name: &str, kind: EntryKind, is_symlink: bool| {
+        let node = index.lookup_node(name);
+        DirEntry::from_parts(
+            name.to_owned(),
+            Location::zip(&archive, name),
+            kind,
+            node.filter(|n| !n.is_dir).map(|n| n.uncompressed_size),
+            "1m ago".to_owned(),
+        )
+        .with_mode(node.and_then(|n| n.unix_mode))
+        .with_symlink(is_symlink)
+    };
+
+    // 1. Oversized Rust code (> 256 KiB) truncates at TEXT_PREVIEW_MAX_BYTES with syntax highlighting.
+    let rs_entry = mk_entry("main.rs", EntryKind::File, false);
+    assert!(is_zip_preview_decompressible(
+        &rs_entry,
+        index.lookup_node("main.rs")
+    ));
+    let rs_out = load_zip_entry_preview(&cache, &rs_entry, None, &|| false).expect("rs out");
+    match rs_out.payload {
+        PreviewPayload::Text(txt) => {
+            assert!(txt.truncated);
+            assert_eq!(txt.shown_bytes, TEXT_PREVIEW_MAX_BYTES);
+            assert_eq!(txt.total_bytes, big_rs.len() as u64);
+        }
+        other => panic!("expected truncated Text payload, got {other:?}"),
+    }
+
+    // 2. Markdown renders with zero local/archive image lookups.
+    let md_entry = mk_entry("README.md", EntryKind::File, false);
+    let md_out = load_zip_entry_preview(&cache, &md_entry, None, &|| false).expect("md out");
+    match md_out.payload {
+        PreviewPayload::Markdown(md) => {
+            assert!(md.local_images.is_empty());
+            assert!(!md.truncated);
+        }
+        other => panic!("expected Markdown payload, got {other:?}"),
+    }
+
+    // 3. Mermaid, Diff, and ANSI log (.log with CSI escapes -> "ANSI log (ZIP)").
+    let mmd_out = load_zip_entry_preview(
+        &cache,
+        &mk_entry("flow.mmd", EntryKind::File, false),
+        None,
+        &|| false,
+    )
+    .expect("mmd");
+    assert!(matches!(mmd_out.payload, PreviewPayload::Mermaid(_)));
+
+    let diff_out = load_zip_entry_preview(
+        &cache,
+        &mk_entry("fix.diff", EntryKind::File, false),
+        None,
+        &|| false,
+    )
+    .expect("diff");
+    assert!(matches!(diff_out.payload, PreviewPayload::Diff(_)));
+
+    let log_out = load_zip_entry_preview(
+        &cache,
+        &mk_entry("server.log", EntryKind::File, false),
+        None,
+        &|| false,
+    )
+    .expect("log");
+    assert!(matches!(log_out.payload, PreviewPayload::AnsiLog(_)));
+    assert_eq!(log_out.kind_label, "ANSI log (ZIP)");
+
+    // 4. NUL bytes and invalid UTF-8 fall back cleanly to Binary file (ZIP) metadata.
+    let bin_out = load_zip_entry_preview(
+        &cache,
+        &mk_entry("bin.txt", EntryKind::File, false),
+        None,
+        &|| false,
+    )
+    .expect("bin fallback");
+    assert_eq!(bin_out.kind_label, "Binary file (ZIP)");
+    assert!(matches!(
+        bin_out.payload,
+        PreviewPayload::Metadata(ref meta)
+            if meta.note.as_deref().is_some_and(|n| n.contains("Binary"))
+    ));
+
+    let bad_utf8_out = load_zip_entry_preview(
+        &cache,
+        &mk_entry("latin1.txt", EntryKind::File, false),
+        None,
+        &|| false,
+    )
+    .expect("utf8 fallback");
+    assert_eq!(bad_utf8_out.kind_label, "Binary file (ZIP)");
+    assert!(matches!(
+        bad_utf8_out.payload,
+        PreviewPayload::Metadata(ref meta)
+            if meta.note.as_deref().is_some_and(|n| n.contains("UTF-8"))
+    ));
+
+    // 5. Images <= 4 MiB decode in memory via StartImageBytes (PNG + SVG).
+    let png_entry = mk_entry("icon.png", EntryKind::File, false);
+    assert!(is_zip_preview_decompressible(
+        &png_entry,
+        index.lookup_node("icon.png")
+    ));
+    let png_out = load_zip_entry_preview(&cache, &png_entry, None, &|| false).expect("png");
+    match png_out.payload {
+        PreviewPayload::StartImageBytes {
+            bytes,
+            is_svg,
+            fallback_meta,
+        } => {
+            assert_eq!(bytes.as_ref(), crate::branding::APP_ICON_PNG);
+            assert!(!is_svg);
+            assert!(!fallback_meta.thumbnail_eligible);
+        }
+        other => panic!("expected StartImageBytes for png, got {other:?}"),
+    }
+
+    let svg_out = load_zip_entry_preview(
+        &cache,
+        &mk_entry("logo.svg", EntryKind::File, false),
+        None,
+        &|| false,
+    )
+    .expect("svg");
+    assert!(matches!(
+        svg_out.payload,
+        PreviewPayload::StartImageBytes { is_svg: true, .. }
+    ));
+
+    // 6. Oversized image (> 4 MiB) skips decompression upfront with explicit 4 MiB note.
+    let huge_entry = mk_entry("huge.png", EntryKind::File, false);
+    let huge_node = index.lookup_node("huge.png");
+    assert!(!is_zip_preview_decompressible(&huge_entry, huge_node));
+    assert!(is_zip_oversized_image(&huge_entry, huge_node));
+    let huge_out = load_zip_entry_preview(&cache, &huge_entry, None, &|| false).expect("huge");
+    assert!(matches!(
+        huge_out.payload,
+        PreviewPayload::Metadata(ref meta)
+            if meta.note.as_deref().is_some_and(|n| n.contains("4 MiB"))
+    ));
+
+    // 7. Encrypted, unsupported method, corrupt CRC, dir, symlink, PDF, media, nested zip fall back safely.
+    for (name, kind, is_symlink) in [
+        ("secret.txt", EntryKind::File, false),
+        ("data.txt", EntryKind::File, false),
+        ("doc.pdf", EntryKind::File, false),
+        ("clip.mp4", EntryKind::File, false),
+        ("song.mp3", EntryKind::File, false),
+        ("nested.zip", EntryKind::File, false),
+        ("subdir", EntryKind::Directory, false),
+        ("link.rs", EntryKind::File, true),
+    ] {
+        let entry = mk_entry(name, kind, is_symlink);
+        assert!(
+            !is_zip_preview_decompressible(&entry, index.lookup_node(name)),
+            "expected {name} to stay metadata-only"
+        );
+        let out = load_zip_entry_preview(&cache, &entry, None, &|| false).expect(name);
+        assert!(matches!(out.payload, PreviewPayload::Metadata(_)), "{name}");
+    }
+
+    let corrupt_out = load_zip_entry_preview(
+        &cache,
+        &mk_entry("corrupt.rs", EntryKind::File, false),
+        None,
+        &|| false,
+    )
+    .expect("corrupt fallback");
+    assert!(matches!(
+        corrupt_out.payload,
+        PreviewPayload::Metadata(ref meta)
+            if meta.note.as_deref().is_some_and(|n| n.contains("CRC-32"))
+    ));
+}

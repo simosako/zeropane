@@ -56,9 +56,7 @@ pub(crate) struct ZipVirtualNode {
     pub uncompressed_size: u64,
     pub compressed_size: u64,
     pub compression_method: u16,
-    #[allow(dead_code)] // Consumed by Change 2 selective extraction / payload preview.
     pub crc32: u32,
-    #[allow(dead_code)] // Consumed by Change 2 selective extraction / payload preview.
     pub local_header_offset: u64,
     pub encrypted: bool,
     pub modified: Option<SystemTime>,
@@ -93,6 +91,24 @@ pub(crate) fn normalize_zip_entry_path(raw: &str) -> Option<String> {
     }
 
     Some(segments.join("/"))
+}
+
+/// A single descendant entry inside a collected virtual `.zip` subtree, with its path relative to
+/// the extracted root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ZipSubtreeEntry {
+    pub rel_path: String,
+    pub node: ZipVirtualNode,
+}
+
+/// Deterministic extraction plan for a single file, symbolic link, or virtual directory subtree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ZipSubtreePlan {
+    pub root: ZipVirtualNode,
+    /// Depth-first ordered descendants of `root` (empty for non-directories or empty folders).
+    pub descendants: Vec<ZipSubtreeEntry>,
+    /// Exact sum of `uncompressed_size` across all non-directory entries in the subtree.
+    pub total_uncompressed_bytes: u64,
 }
 
 /// Indexed read-only virtual directory tree for a single `.zip` archive.
@@ -166,6 +182,70 @@ impl ZipArchiveIndex {
     #[must_use]
     pub(crate) fn direct_child_count(&self, inner_path: &str) -> Option<usize> {
         self.dirs.get(inner_path).map(Vec::len)
+    }
+
+    /// Collects a deterministic depth-first extraction plan for a file, symbolic link, or virtual
+    /// folder at `inner_path`, along with the exact total uncompressed byte count.
+    #[must_use]
+    pub(crate) fn collect_subtree(&self, inner_path: &str) -> Option<ZipSubtreePlan> {
+        let root = self.lookup_node(inner_path)?.clone();
+        if !root.is_dir {
+            let total_uncompressed_bytes = root.uncompressed_size;
+            return Some(ZipSubtreePlan {
+                root,
+                descendants: Vec::new(),
+                total_uncompressed_bytes,
+            });
+        }
+
+        let mut descendants = Vec::new();
+        let mut total_uncompressed_bytes = 0u64;
+        self.collect_subtree_dir(
+            &root.inner_path,
+            "",
+            &mut descendants,
+            &mut total_uncompressed_bytes,
+        );
+        Some(ZipSubtreePlan {
+            root,
+            descendants,
+            total_uncompressed_bytes,
+        })
+    }
+
+    fn collect_subtree_dir(
+        &self,
+        dir_inner_path: &str,
+        rel_prefix: &str,
+        out: &mut Vec<ZipSubtreeEntry>,
+        total_uncompressed_bytes: &mut u64,
+    ) {
+        let Some(children) = self.dirs.get(dir_inner_path) else {
+            return;
+        };
+        for child in children {
+            let rel_path = if rel_prefix.is_empty() {
+                child.name.clone()
+            } else {
+                format!("{rel_prefix}/{}", child.name)
+            };
+            if !child.is_dir {
+                *total_uncompressed_bytes =
+                    total_uncompressed_bytes.saturating_add(child.uncompressed_size);
+            }
+            out.push(ZipSubtreeEntry {
+                rel_path: rel_path.clone(),
+                node: child.clone(),
+            });
+            if child.is_dir {
+                self.collect_subtree_dir(
+                    &child.inner_path,
+                    &rel_path,
+                    out,
+                    total_uncompressed_bytes,
+                );
+            }
+        }
     }
 
     /// Generates a sorted [`DirListing`] for `zip_path` (`inner_path == ""` for archive root).
@@ -841,5 +921,65 @@ mod tests {
         cache.lock().expect("lock").clear();
         assert_eq!(cache.lock().expect("lock").len(), 0);
         let _ = Duration::from_secs(0);
+    }
+
+    #[test]
+    fn collect_subtree_handles_files_nested_folders_empty_folders_and_missing_paths() {
+        let dir = TestDir::new("zip-fs-subtree");
+        let zip_path = dir.path().join("tree.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                RawEntry::file("top.txt", 120),
+                RawEntry::dir("empty/"),
+                RawEntry::file("pkg/README.md", 50),
+                RawEntry::file("pkg/src/main.rs", 300),
+                RawEntry::file("pkg/src/lib.rs", 200),
+                RawEntry::dir("pkg/assets/"),
+                RawEntry::symlink("pkg/current"),
+            ],
+        );
+
+        let cache = Mutex::new(ZipIndexCache::default());
+        let idx = load_or_get_archive_index(&cache, &zip_path).expect("load tree.zip");
+
+        // Missing and root paths return None.
+        assert!(idx.collect_subtree("").is_none());
+        assert!(idx.collect_subtree("missing/path").is_none());
+
+        // Single file returns empty descendants and its own uncompressed size.
+        let file_plan = idx.collect_subtree("top.txt").expect("top.txt plan");
+        assert_eq!(file_plan.root.name, "top.txt");
+        assert!(!file_plan.root.is_dir);
+        assert!(file_plan.descendants.is_empty());
+        assert_eq!(file_plan.total_uncompressed_bytes, 120);
+
+        // Empty virtual folder returns zero descendants and zero bytes.
+        let empty_plan = idx.collect_subtree("empty").expect("empty plan");
+        assert!(empty_plan.root.is_dir);
+        assert!(empty_plan.descendants.is_empty());
+        assert_eq!(empty_plan.total_uncompressed_bytes, 0);
+
+        // Nested virtual folder returns depth-first deterministic descendants and exact total bytes.
+        let pkg_plan = idx.collect_subtree("pkg").expect("pkg plan");
+        assert!(pkg_plan.root.is_dir);
+        let rels: Vec<(&str, bool, bool)> = pkg_plan
+            .descendants
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e.node.is_dir, e.node.is_symlink))
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                ("README.md", false, false),
+                ("assets", true, false),
+                ("current", false, true),
+                ("src", true, false),
+                ("src/lib.rs", false, false),
+                ("src/main.rs", false, false),
+            ]
+        );
+        // 50 (README.md) + 12 (symlink current) + 200 (lib.rs) + 300 (main.rs) = 562
+        assert_eq!(pkg_plan.total_uncompressed_bytes, 562);
     }
 }

@@ -21,8 +21,9 @@ use super::classify::{classify_image_extension, is_thumbnail_skipped};
 use super::{
     AnsiLogLoaded, BINARY_SNIFF_BYTES, DiffLoaded, HighlightedLine, MARKDOWN_MAX_LOCAL_IMAGES,
     MAX_LINE_BYTES, MarkdownImageRef, MarkdownLoaded, MermaidLoaded, PreviewKind, PreviewOutcome,
-    PreviewPayload, TEXT_PREVIEW_MAX_BYTES, TextPreview, build_remote_metadata, format_read_error,
-    load_metadata_outcome, write_count, write_thousands,
+    PreviewPayload, TEXT_PREVIEW_MAX_BYTES, TextPreview, build_remote_metadata,
+    build_zip_metadata_with_note, format_read_error, load_metadata_outcome, write_count,
+    write_thousands,
 };
 
 pub(super) fn write_diff_summary(
@@ -63,7 +64,8 @@ pub fn count_diff_lines(files: &[FileDiff]) -> (usize, usize) {
     (additions, deletions)
 }
 
-enum BinaryDecodeReason {
+#[derive(Clone, Copy)]
+pub(super) enum BinaryDecodeReason {
     NulByte,
     InvalidUtf8,
 }
@@ -179,6 +181,35 @@ fn read_bounded_utf8_text(
     }
 }
 
+/// Builds a bounded text/code/Markdown/Mermaid/Diff/ANSI-log [`PreviewOutcome`] purely from
+/// already-fetched/decompressed bytes, delegating NUL-byte or invalid-UTF-8 fallback metadata to
+/// `on_binary`.
+#[must_use]
+fn build_bounded_bytes_text_outcome(
+    location: Location,
+    classified: PreviewKind,
+    kind_label: &str,
+    bytes: Vec<u8>,
+    total_bytes: u64,
+    truncated: bool,
+    on_binary: impl FnOnce(BinaryDecodeReason) -> PreviewOutcome,
+) -> PreviewOutcome {
+    let source = match decode_bounded_utf8(bytes, truncated) {
+        Ok(source) => source,
+        Err(reason) => return on_binary(reason),
+    };
+
+    build_rich_outcome_from_source(
+        location,
+        classified,
+        kind_label,
+        source,
+        total_bytes,
+        truncated,
+        Vec::new(),
+    )
+}
+
 /// Builds a remote text/code/Markdown/Mermaid/Diff/ANSI-log [`PreviewOutcome`] purely from
 /// bounded in-memory bytes fetched via SFTP prefix read (zero extra SFTP requests).
 #[must_use]
@@ -195,9 +226,14 @@ pub(super) fn build_remote_text_outcome(
         .unwrap_or(bytes.len() as u64);
     let location = entry.path.clone();
 
-    let source = match decode_bounded_utf8(bytes, truncated) {
-        Ok(source) => source,
-        Err(reason) => {
+    build_bounded_bytes_text_outcome(
+        location.clone(),
+        classified,
+        remote_kind_label,
+        bytes,
+        total_bytes,
+        truncated,
+        |reason| {
             let note = match reason {
                 BinaryDecodeReason::NulByte => {
                     "Remote binary content cannot be displayed as text.".to_owned()
@@ -212,23 +248,57 @@ pub(super) fn build_remote_text_outcome(
                 Some(total_bytes),
                 Some(note),
             );
-            return PreviewOutcome::for_location(
+            PreviewOutcome::for_location(
                 location,
                 "Remote Binary file",
                 Some(total_bytes),
                 PreviewPayload::Metadata(meta),
-            );
-        }
-    };
+            )
+        },
+    )
+}
 
-    build_rich_outcome_from_source(
-        location,
+/// Builds a virtual `.zip` text/code/Markdown/Mermaid/Diff/ANSI-log [`PreviewOutcome`] purely
+/// from bounded in-memory decompressed bytes (zero local disk or nested archive image lookups).
+#[must_use]
+pub(super) fn build_zip_text_outcome(
+    entry: &DirEntry,
+    node: &crate::zip_fs::ZipVirtualNode,
+    home_dir: Option<&Path>,
+    classified: PreviewKind,
+    zip_kind_label: &str,
+    bytes: Vec<u8>,
+    truncated: bool,
+) -> PreviewOutcome {
+    let total_bytes = node.uncompressed_size;
+    let location = entry.path.clone();
+
+    build_bounded_bytes_text_outcome(
+        location.clone(),
         classified,
-        remote_kind_label,
-        source,
+        zip_kind_label,
+        bytes,
         total_bytes,
         truncated,
-        Vec::new(),
+        |reason| {
+            let note = match reason {
+                BinaryDecodeReason::NulByte => {
+                    "Binary content inside ZIP archive cannot be displayed as text.".to_owned()
+                }
+                BinaryDecodeReason::InvalidUtf8 => {
+                    "Non-UTF-8 content inside ZIP archive cannot be displayed as text.".to_owned()
+                }
+            };
+            let mut meta =
+                build_zip_metadata_with_note(entry, Some(node), None, home_dir, Some(note));
+            meta.kind_label = "Binary file (ZIP)".to_owned();
+            PreviewOutcome::for_location(
+                location,
+                "Binary file (ZIP)",
+                Some(total_bytes),
+                PreviewPayload::Metadata(meta),
+            )
+        },
     )
 }
 
@@ -316,6 +386,8 @@ fn build_rich_outcome_from_source(
             if contains_ansi_csi(&source) {
                 let ansi_label = if location.is_remote() {
                     "Remote ANSI log"
+                } else if location.is_zip() {
+                    "ANSI log (ZIP)"
                 } else {
                     "ANSI log"
                 };

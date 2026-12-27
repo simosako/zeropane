@@ -70,6 +70,7 @@ pub const SCENES: &[(&str, SceneFn)] = &[
     ("remote-quick-look", scene_remote_quick_look),
     ("bookmarks-remote", scene_bookmarks_remote),
     ("zip-browsing", scene_zip_browsing),
+    ("zip-preview", scene_zip_preview),
 ];
 
 fn demo_left_pane() -> PaneState {
@@ -1027,6 +1028,7 @@ fn scene_drag_drop(state: &mut AppState) {
         },
         source_paths,
         hovered_target,
+        hovered_read_only_zip: None,
     });
     state.left.bump_revision();
     state.right.bump_revision();
@@ -1515,4 +1517,36 @@ fn scene_zip_browsing(state: &mut AppState) {
         PaneSide::Left,
         Some(PathBuf::from("/Users/demo")),
     );
+}
+
+fn scene_zip_preview(state: &mut AppState) {
+    scene_zip_browsing(state);
+    let Some(selected) = state.left.selected_entry().cloned() else {
+        return;
+    };
+    let source = concat!(
+        "//! Bounded in-memory Quick Look preview inside a read-only `.zip` archive.\n",
+        "\n",
+        "use std::fs::File;\n",
+        "use rune_deflate::{Crc32, Decoder, Format};\n",
+        "\n",
+        "pub const MAX_PREVIEW_BYTES: usize = 256 * 1024;\n",
+        "\n",
+        "pub fn preview_summary(name: &str, uncompressed: u64) -> String {\n",
+        "    format!(\"{name} ({uncompressed} bytes, streamed with zero temp files)\")\n",
+        "}\n",
+        "\n",
+        "pub fn safe_mode(raw: u32) -> u32 {\n",
+        "    // Strip setuid, setgid, and sticky bits on selective extraction.\n",
+        "    raw & 0o777\n",
+        "}\n",
+    );
+    let lang = Lang::from_name("rust").unwrap_or(Lang::PLAIN);
+    let highlighted = preview::highlight_text_source(source, lang, 39_180, false);
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &selected,
+        "Rust source file (ZIP)",
+        PreviewContent::Text(highlighted),
+    ));
 }

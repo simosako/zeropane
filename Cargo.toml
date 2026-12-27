@@ -53,6 +53,7 @@ rune = { git = "https://github.com/simosako/rune", rev = "cf087c851089ccf917f06a
     "virtual-list",
     "webp",
 ] }
+rune-deflate = { git = "https://github.com/simosako/rune", rev = "cf087c851089ccf917f06abc00e52ad65081e5ac" }
 rune-highlights = { git = "https://github.com/simosako/rune", rev = "cf087c851089ccf917f06abc00e52ad65081e5ac" }
 rune-kit-core = { git = "https://github.com/simosako/rune", rev = "cf087c851089ccf917f06abc00e52ad65081e5ac", default-features = false, features = ["markdown", "syntax", "mermaid", "ansi-log"] }
 trash = "5"

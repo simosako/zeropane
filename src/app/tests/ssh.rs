@@ -197,9 +197,9 @@ impl RemoteFsBackend for MockRemoteBackend {
         Ok(())
     }
 
-    fn upload_file(
+    fn upload_reader(
         &self,
-        _local_src: &std::path::Path,
+        _reader: &mut dyn std::io::Read,
         _remote_dst: &RemotePath,
         _attrs: SftpAttrs,
         _exclusive: bool,
@@ -987,7 +987,7 @@ fn remote_clipboard_handles_local_to_remote_remote_to_local_remote_to_remote_and
     let local_idx = entry_index(&rt.state.left, "local_note.txt");
     rt.state.left.select_index(local_idx);
     send_key(&mut rt, Key::Command('c'), Mods::CMD);
-    assert!(rt.state.remote_clipboard.is_none());
+    assert!(rt.state.internal_clipboard.is_none());
     assert_eq!(mem.content().expect("clip").files().len(), 1);
 
     send_key(&mut rt, Key::Tab, Mods::default());
@@ -1004,11 +1004,10 @@ fn remote_clipboard_handles_local_to_remote_remote_to_local_remote_to_remote_and
     rt.state.right.select_index(rem_idx);
     send_key(&mut rt, Key::Command('c'), Mods::CMD);
     assert_eq!(
-        rt.state
-            .remote_clipboard
-            .as_ref()
-            .map(|c| c.items.as_slice()),
-        Some(std::slice::from_ref(&dir_a.join("remote_a.txt")))
+        rt.state.internal_clipboard,
+        Some(crate::app::InternalClipboard::Remote(vec![
+            dir_a.join("remote_a.txt")
+        ]))
     );
     assert!(mem.content().expect("clip").files().is_empty());
 
@@ -1041,7 +1040,7 @@ fn remote_clipboard_handles_local_to_remote_remote_to_local_remote_to_remote_and
         vfs.read_file(&dir_b.join("local_note.txt")).as_deref(),
         Some(b"local-body".as_slice())
     );
-    assert!(rt.state.remote_clipboard.is_none());
+    assert!(rt.state.internal_clipboard.is_none());
 }
 
 #[test]

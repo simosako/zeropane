@@ -206,6 +206,11 @@ impl AppState {
             return menu
                 .item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")))
                 .separator()
+                .item(
+                    popup_item(CTX_COPY_OPPOSITE, "Copy to Opposite Pane", Some("f5"))
+                        .enabled(can_transfer_opposite),
+                )
+                .item(popup_item(CTX_COPY_CLIPBOARD, "Copy", Some("cmd+c")))
                 .item(popup_item(CTX_COPY_PATH, "Copy Path", Some("alt+cmd+c")))
                 .separator()
                 .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
@@ -309,6 +314,19 @@ impl AppState {
 
         if self.active_pane().is_zip() {
             return PopupMenu::new()
+                .item(
+                    popup_item(
+                        CTX_COPY_OPPOSITE,
+                        format!("Copy {count} Items to Opposite Pane"),
+                        Some("f5"),
+                    )
+                    .enabled(can_transfer_opposite),
+                )
+                .item(popup_item(
+                    CTX_COPY_CLIPBOARD,
+                    format!("Copy {count} Items"),
+                    Some("cmd+c"),
+                ))
                 .item(popup_item(
                     CTX_COPY_PATH,
                     format!("Copy {count} Paths"),
@@ -485,11 +503,29 @@ impl AppState {
     }
 
     /// Builds a native macOS context menu for empty pane background space.
+    #[cfg(test)]
     #[must_use]
     pub fn build_pane_context_menu(
         &self,
         side: PaneSide,
         clipboard_file_count: usize,
+    ) -> PopupMenu {
+        let allows_move = clipboard_file_count > 0
+            && self
+                .internal_clipboard
+                .as_ref()
+                .is_none_or(crate::app::InternalClipboard::supports_move);
+        self.build_pane_context_menu_with_clipboard(side, clipboard_file_count, allows_move)
+    }
+
+    /// Builds a native macOS context menu for empty pane background space with explicit clipboard
+    /// paste-move capability (disabled when the clipboard holds read-only `.zip` entries).
+    #[must_use]
+    pub fn build_pane_context_menu_with_clipboard(
+        &self,
+        side: PaneSide,
+        clipboard_file_count: usize,
+        clipboard_allows_move: bool,
     ) -> PopupMenu {
         let sort = self.pane(side).sort;
         let sort_submenu = PopupMenu::new()
@@ -513,6 +549,7 @@ impl AppState {
         let can_mutate = self.can_mutate();
         let can_create = can_mutate && readable;
         let can_paste = can_create && clipboard_file_count > 0;
+        let can_paste_move = can_paste && clipboard_allows_move;
         let (paste_title, move_here_title) = match clipboard_file_count {
             0 => ("Paste".to_owned(), "Move Items Here".to_owned()),
             1 => ("Paste Item".to_owned(), "Move Item Here".to_owned()),
@@ -544,7 +581,7 @@ impl AppState {
                 .item(popup_item(CTX_PASTE_COPY, paste_title, Some("cmd+v")).enabled(can_paste))
                 .item(
                     popup_item(CTX_PASTE_MOVE, move_here_title, Some("alt+cmd+v"))
-                        .enabled(can_paste),
+                        .enabled(can_paste_move),
                 )
                 .separator()
                 .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
@@ -581,7 +618,10 @@ impl AppState {
             )
             .separator()
             .item(popup_item(CTX_PASTE_COPY, paste_title, Some("cmd+v")).enabled(can_paste))
-            .item(popup_item(CTX_PASTE_MOVE, move_here_title, Some("alt+cmd+v")).enabled(can_paste))
+            .item(
+                popup_item(CTX_PASTE_MOVE, move_here_title, Some("alt+cmd+v"))
+                    .enabled(can_paste_move),
+            )
             .separator()
             .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
             .item(
@@ -644,15 +684,18 @@ impl AppState {
 
         tx.read_clipboard(
             move |state: &mut AppState, content: &ClipboardContent, tx: &mut Tx| {
-                let clipboard_file_count = if !content.files().is_empty() {
-                    content.files().len()
+                let (clipboard_file_count, clipboard_allows_move) = if !content.files().is_empty() {
+                    (content.files().len(), true)
+                } else if let Some(clip) = state.internal_clipboard.as_ref() {
+                    (clip.len(), clip.supports_move())
                 } else {
-                    state
-                        .remote_clipboard
-                        .as_ref()
-                        .map_or(0, |clip| clip.items.len())
+                    (0, false)
                 };
-                let menu = state.build_pane_context_menu(side, clipboard_file_count);
+                let menu = state.build_pane_context_menu_with_clipboard(
+                    side,
+                    clipboard_file_count,
+                    clipboard_allows_move,
+                );
                 tx.popup_menu(menu, press, move |s: &mut AppState, picked, tx: &mut Tx| {
                     if let Some(action_id) = picked {
                         s.handle_context_menu_action(side, action_id, tx);

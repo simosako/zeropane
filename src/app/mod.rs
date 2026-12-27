@@ -32,12 +32,15 @@ pub use external::TerminalPickerState;
 #[cfg(test)]
 pub use operations::PROGRESS_SHOW_DELAY;
 pub use operations::{
-    ActiveOp, BatchProgress, ConflictPrompt, LiveOpProgress, OpProgressKind, QueuedTransfer,
-    RemoteClipboardState, RemoteDeletePrompt,
+    ActiveOp, BatchProgress, ConflictPrompt, InternalClipboard, LiveOpProgress, OpProgressKind,
+    QueuedTransfer, RemoteDeletePrompt,
 };
 #[cfg(test)]
 pub use preview::ThumbnailOutcome;
-pub use preview::{ActivePreviewThumbnailJob, ActiveRemotePreviewJob, PendingRemotePreview};
+pub use preview::{
+    ActivePreviewThumbnailJob, ActiveRemotePreviewJob, ActiveZipPreviewJob, PendingRemotePreview,
+    PendingZipPreview,
+};
 pub use ssh::{CONNECT_SERVER_INPUT_KEY, ConnectServerPopoverState};
 
 use std::collections::VecDeque;
@@ -179,6 +182,7 @@ pub struct AppState {
     /// Optional path to persist lightweight session state (`None` in headless scenes/tests).
     pub persistence_path: Option<PathBuf>,
     last_saved_state: Option<PersistedState>,
+    state_writer: state_store::AsyncStateWriter,
     /// Active opposite-pane Quick Look preview (if open). Shadowed `PaneState` stays intact.
     pub preview: Option<PreviewState>,
     /// Independent per-pane on-demand directory size calculation jobs (`[Left, Right]`).
@@ -194,6 +198,11 @@ pub struct AppState {
     /// Active off-thread cancellable remote Quick Look fetch job (if any).
     pub active_remote_preview: Option<ActiveRemotePreviewJob>,
     remote_preview_gen: u64,
+    /// Pending debounced virtual `.zip` Quick Look decompression waiting for cursor settle (`35 ms`).
+    pub pending_zip_preview: Option<PendingZipPreview>,
+    /// Active off-thread cancellable virtual `.zip` Quick Look decompression job (if any).
+    pub active_zip_preview: Option<ActiveZipPreviewJob>,
+    zip_preview_gen: u64,
     /// Currently running background file operation (if any).
     pub active_op: Option<ActiveOp>,
     next_op_id: u64,
@@ -201,8 +210,8 @@ pub struct AppState {
     pub pending_conflict: Option<ConflictPrompt>,
     /// Pending permanent deletion confirmation prompt for remote SSH entries (if any).
     pub pending_remote_delete: Option<RemoteDeletePrompt>,
-    /// In-memory clipboard slot for entries copied from remote SSH panes (`⌘C`).
-    pub remote_clipboard: Option<RemoteClipboardState>,
+    /// In-memory clipboard slot for entries copied from remote SSH or virtual `.zip` panes (`⌘C`).
+    pub internal_clipboard: Option<InternalClipboard>,
     /// Bounded in-memory undo stack for recent reversible file operations (`MAX_UNDO_HISTORY`).
     pub undo_stack: VecDeque<UndoEntry>,
     /// In-memory redo stack populated by undo and cleared on any new mutating file operation.
@@ -334,6 +343,7 @@ impl AppState {
             window_size: persisted.window_size,
             persistence_path,
             last_saved_state,
+            state_writer: state_store::AsyncStateWriter::default(),
             preview: None,
             pane_size_jobs: [None, None],
             next_dir_size_job_id: 1,
@@ -343,11 +353,14 @@ impl AppState {
             pending_remote_preview: None,
             active_remote_preview: None,
             remote_preview_gen: 0,
+            pending_zip_preview: None,
+            active_zip_preview: None,
+            zip_preview_gen: 0,
             active_op: None,
             next_op_id: 1,
             pending_conflict: None,
             pending_remote_delete: None,
-            remote_clipboard: None,
+            internal_clipboard: None,
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             active_drag: None,
@@ -450,7 +463,7 @@ impl AppState {
         self.active_op = None;
         self.pending_conflict = None;
         self.pending_remote_delete = None;
-        self.remote_clipboard = None;
+        self.internal_clipboard = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.active_drag = None;
@@ -498,6 +511,10 @@ impl AppState {
         }
 
         if self.poll_remote_preview(tx) {
+            changed = true;
+        }
+
+        if self.poll_zip_preview(tx) {
             changed = true;
         }
 
@@ -669,7 +686,7 @@ impl AppState {
         self.active_drag = None;
         self.external_drop = None;
         self.pending_remote_delete = None;
-        self.remote_clipboard = None;
+        self.internal_clipboard = None;
         self.cancel_all_dir_size_jobs();
         self.cancel_all_pane_loads();
         self.disconnect_all_ssh_sessions();
@@ -862,6 +879,11 @@ impl AppState {
 
     /// Persists the current lightweight state atomically when persistence is enabled and state
     /// differs from the last saved snapshot.
+    ///
+    /// When running with a live `AppHandle`, disk I/O (including `file.sync_all()`) runs on a
+    /// serialized on-demand background thread so the UI thread never blocks during `on_close`,
+    /// `on_quit`, or preference toggles. In headless/unit tests (`app_handle.is_none()`), writes
+    /// run synchronously so test assertions observe the saved file immediately.
     pub fn flush_persisted_state(&mut self) {
         let Some(path) = self.persistence_path.as_deref() else {
             return;
@@ -870,9 +892,19 @@ impl AppState {
         if self.last_saved_state.as_ref() == Some(&snapshot) {
             return;
         }
-        if state_store::save_to_path(path, &snapshot).is_ok() {
+        if self.app_handle.is_some() {
+            self.last_saved_state = Some(snapshot.clone());
+            self.state_writer.enqueue(path.to_path_buf(), snapshot);
+        } else if state_store::save_to_path(path, &snapshot).is_ok() {
             self.last_saved_state = Some(snapshot);
         }
+    }
+
+    /// Hands Rune's `QuitCleanup` token to the background persistence writer so interactive quit
+    /// waits (bounded by the hook timeout) for any in-flight `state.conf` save to complete without
+    /// blocking the main thread.
+    pub fn handle_quit_cleanup(&mut self, cleanup: rune::QuitCleanup) {
+        self.state_writer.when_idle(move || cleanup.finish());
     }
 
     /// Passively records the native window's logical size from `App::on_window_geometry`.

@@ -649,9 +649,10 @@ fn pane_content(p: &'static Palette, state: &AppState, side: PaneSide, is_active
 
     let mut drop_container = content
         .accepts_payload(move |s: &AppState, payload: &DragPayload| {
-            payload
-                .downcast_ref::<FileDragPayload>()
-                .is_some_and(|p| s.accepts_file_drop_target(p, &DropTarget::Pane(side)))
+            payload.downcast_ref::<FileDragPayload>().is_some_and(|p| {
+                s.accepts_file_drop_target(p, &DropTarget::Pane(side))
+                    || s.is_read_only_zip_drop_target(p, side)
+            })
         })
         .on_payload_hover(
             move |s: &mut AppState, hover: &PayloadHover, tx: &mut rune::Tx| {

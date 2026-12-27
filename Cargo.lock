@@ -1401,6 +1401,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-quick-look-thumbnailing",
  "rune",
+ "rune-deflate",
  "rune-highlights",
  "rune-kit-core",
  "trash",

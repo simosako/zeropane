@@ -493,19 +493,14 @@ fn phase1_read_only_guards_refuse_all_mutations_local_actions_drops_and_persiste
         assert!(s.pending_remote_delete.is_none());
     });
 
-    // 2. Cross-pane Copy (F5) and Move (F6) FROM `.zip` pane.
+    // 2. Cross-pane Move (F6) FROM `.zip` pane is refused (Copy F5 is tested separately).
     rt.update(|s, tx| {
-        s.trigger_cross_pane_transfer(TransferKind::Copy, tx);
-        assert!(s.active_op.is_none());
         s.trigger_cross_pane_transfer(TransferKind::Move, tx);
         assert!(s.active_op.is_none());
     });
 
-    // 3. Clipboard Copy (Cmd+C), Paste (Cmd+V / Option+Cmd+V), Compress, Extract.
+    // 3. Paste (Cmd+V / Option+Cmd+V) into `.zip` pane, Compress, and Extract are refused.
     rt.update(|s, tx| {
-        s.copy_selected_to_clipboard(tx);
-        assert!(s.status_notice.is_some());
-
         s.paste_from_clipboard(TransferKind::Copy, tx);
         assert!(s.active_op.is_none());
 
@@ -535,12 +530,8 @@ fn phase1_read_only_guards_refuse_all_mutations_local_actions_drops_and_persiste
         assert!(s.pane_size_job(PaneSide::Left).is_none());
     });
 
-    // 5. Drag initiation from `.zip` pane is refused; in-app and external drops onto `.zip` pane (including `..`) are refused.
-    assert!(
-        rt.state
-            .build_row_drag_payload(PaneSide::Left, sub_idx)
-            .is_none()
-    );
+    // 5. Synthetic `..` row cannot be dragged; in-app and external drops onto `.zip` pane (including `..`) are refused.
+    assert!(rt.state.build_row_drag_payload(PaneSide::Left, 0).is_none());
 
     let right_idx = entry_index(&rt.state.right, "local.txt");
     let right_payload = rt
@@ -578,14 +569,22 @@ fn phase1_read_only_guards_refuse_all_mutations_local_actions_drops_and_persiste
         }
     ));
 
-    // 6. Cross-pane Copy/Move FROM local right pane TO `.zip` left pane is refused.
+    // 6. Cross-pane Copy/Move FROM local right pane TO `.zip` left pane is refused with status notice.
     rt.update(|s, tx| {
         s.set_active_pane(PaneSide::Right);
         s.right.select_index(right_idx);
         s.trigger_cross_pane_transfer(TransferKind::Copy, tx);
         assert!(s.active_op.is_none());
+        assert_eq!(
+            s.status_notice.as_deref(),
+            Some("Cannot copy into ZIP archive — ZIP archives are read-only")
+        );
         s.trigger_cross_pane_transfer(TransferKind::Move, tx);
         assert!(s.active_op.is_none());
+        assert_eq!(
+            s.status_notice.as_deref(),
+            Some("Cannot move into ZIP archive — ZIP archives are read-only")
+        );
     });
 
     // 7. Startup persistence saves `last_local_dirs` (`left`), never `.zip` interior.
@@ -640,7 +639,24 @@ fn context_menus_expose_default_app_on_local_zip_and_read_only_actions_inside_zi
     send_key(&mut rt, Key::Enter, Mods::default());
     assert_eq!(rt.state.left.cwd, Location::zip_root(&archive));
 
-    let forbidden = [
+    let forbidden_entry = [
+        "rename",
+        "new-folder",
+        "move-opposite",
+        "paste-copy",
+        "paste-move",
+        "trash",
+        "compress",
+        "extract",
+        "open-terminal-entry",
+        "open-terminal-pane",
+        "reveal-in-finder",
+        "open-finder-pane",
+        "calculate-size",
+        "calculate-sizes",
+        "calculate-folder-size",
+    ];
+    let forbidden_bg = [
         "rename",
         "new-folder",
         "copy-opposite",
@@ -660,42 +676,72 @@ fn context_menus_expose_default_app_on_local_zip_and_read_only_actions_inside_zi
         "calculate-folder-size",
     ];
 
-    // 2. Virtual folder inside `.zip` includes Open, Quick Look, Copy Path, Refresh, Exit Archive.
+    // 2. Virtual folder inside `.zip` includes Open, Quick Look, Copy to Opposite Pane, Copy, Copy Path, Refresh, Exit Archive.
     let src_idx = entry_index(&rt.state.left, "src");
     let src_menu = rt
         .state
         .build_entry_context_menu(&rt.state.left.entries[src_idx]);
     assert!(src_menu.find("open").is_some());
     assert!(src_menu.find("quick-look").is_some());
+    assert_eq!(
+        src_menu
+            .find("copy-opposite")
+            .map(|i| (i.title(), i.is_enabled())),
+        Some(("Copy to Opposite Pane", true))
+    );
+    assert_eq!(
+        src_menu.find("copy-clipboard").map(|i| i.title()),
+        Some("Copy")
+    );
     assert!(src_menu.find("copy-path").is_some());
     assert!(src_menu.find("refresh").is_some());
     assert!(src_menu.find("exit-archive").is_some());
-    for id in forbidden {
+    for id in forbidden_entry {
         assert!(
             src_menu.find(id).is_none(),
             "unexpected item {id} in zip folder menu"
         );
     }
 
-    // 3. Regular file inside `.zip` omits Open, keeps Quick Look, Copy Path, Refresh, Exit Archive.
+    // 3. Regular file inside `.zip` omits Open, keeps Quick Look, Copy to Opposite Pane, Copy, Copy Path, Refresh, Exit Archive.
     let readme_idx = entry_index(&rt.state.left, "README.md");
     let file_menu = rt
         .state
         .build_entry_context_menu(&rt.state.left.entries[readme_idx]);
     assert!(file_menu.find("open").is_none());
     assert!(file_menu.find("quick-look").is_some());
+    assert_eq!(
+        file_menu
+            .find("copy-opposite")
+            .map(|i| (i.title(), i.is_enabled())),
+        Some(("Copy to Opposite Pane", true))
+    );
+    assert_eq!(
+        file_menu.find("copy-clipboard").map(|i| i.title()),
+        Some("Copy")
+    );
     assert!(file_menu.find("copy-path").is_some());
     assert!(file_menu.find("refresh").is_some());
     assert!(file_menu.find("exit-archive").is_some());
-    for id in forbidden {
+    for id in forbidden_entry {
         assert!(
             file_menu.find(id).is_none(),
             "unexpected item {id} in zip file menu"
         );
     }
 
-    // 4. Multi-selection batch menu inside `.zip` exposes Copy N Paths, Clear Selection, Refresh, Exit Archive.
+    // 4. Multi-selection batch menu inside `.zip` exposes Copy N Items to Opposite Pane, Copy N Items, Copy N Paths, Clear Selection, Refresh, Exit Archive.
     let batch_menu = rt.state.build_batch_context_menu(2);
+    assert_eq!(
+        batch_menu
+            .find("copy-opposite")
+            .map(|i| (i.title(), i.is_enabled())),
+        Some(("Copy 2 Items to Opposite Pane", true))
+    );
+    assert_eq!(
+        batch_menu.find("copy-clipboard").map(|i| i.title()),
+        Some("Copy 2 Items")
+    );
     assert_eq!(
         batch_menu.find("copy-path").map(|i| i.title()),
         Some("Copy 2 Paths")
@@ -703,12 +749,32 @@ fn context_menus_expose_default_app_on_local_zip_and_read_only_actions_inside_zi
     assert!(batch_menu.find("clear-selection").is_some());
     assert!(batch_menu.find("refresh").is_some());
     assert!(batch_menu.find("exit-archive").is_some());
-    for id in forbidden {
+    for id in forbidden_entry {
         assert!(
             batch_menu.find(id).is_none(),
             "unexpected item {id} in zip batch menu"
         );
     }
+
+    // 4b. Background pane context menu on local right pane enables Paste and disables Move Items Here when `.zip` clipboard is populated.
+    rt.state.internal_clipboard = Some(crate::app::InternalClipboard::Zip(vec![ZipPath::new(
+        &archive,
+        "README.md",
+    )]));
+    let local_bg_zip_clip = rt.state.build_pane_context_menu(PaneSide::Right, 1);
+    assert_eq!(
+        local_bg_zip_clip
+            .find("paste-copy")
+            .map(|i| (i.title(), i.is_enabled())),
+        Some(("Paste Item", true))
+    );
+    assert_eq!(
+        local_bg_zip_clip
+            .find("paste-move")
+            .map(|i| (i.title(), i.is_enabled())),
+        Some(("Move Item Here", false))
+    );
+    rt.state.internal_clipboard = None;
 
     // 5. `..` row at archive root offers Exit Archive + Refresh (no New Folder).
     let root_parent_menu = rt.state.build_parent_context_menu(PaneSide::Left);
@@ -727,7 +793,7 @@ fn context_menus_expose_default_app_on_local_zip_and_read_only_actions_inside_zi
     assert!(bg_menu.find("toggle-hidden").is_some());
     assert!(bg_menu.find("sort-name").is_some());
     assert!(bg_menu.find("exit-archive").is_some());
-    for id in forbidden {
+    for id in forbidden_bg {
         assert!(
             bg_menu.find(id).is_none(),
             "unexpected item {id} in zip background menu"
@@ -847,4 +913,495 @@ fn quick_look_inside_zip_renders_zero_decompression_metadata_without_size_or_thu
     assert_eq!(parent_meta.kind_label, "Enclosing Folder");
     assert!(!parent_meta.thumbnail_eligible);
     assert!(rt.state.preview_size_job.is_none());
+}
+
+#[test]
+fn zip_quick_look_debounces_loads_code_markdown_image_cancels_and_settles_with_zero_idle_redraws() {
+    use crate::preview::{MarkdownViewMode, PreviewContent};
+    use crate::zip_extract::test_helpers::{ZipBuilderEntry, write_real_zip};
+
+    let (_ws, left, right) = temp_workspace("zip-ql-live");
+    let archive = left.join("project.zip");
+    write_real_zip(
+        &archive,
+        &[
+            ZipBuilderEntry::deflated("README.md", b"# Hello ZIP\n\nRendered cleanly.\n"),
+            ZipBuilderEntry::deflated("main.rs", b"fn main() {\n    println!(\"zip\");\n}\n"),
+            ZipBuilderEntry::deflated("icon.png", crate::branding::APP_ICON_PNG),
+        ],
+    );
+
+    let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+    let zip_idx = entry_index(&rt.state.left, "project.zip");
+    rt.state.left.select_index(zip_idx);
+    send_key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.left.cwd, Location::zip_root(&archive));
+
+    // 1. Opening Quick Look on `main.rs` schedules a debounced `.zip` preview job.
+    let rs_idx = entry_index(&rt.state.left, "main.rs");
+    rt.state.left.select_index(rs_idx);
+    send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+    assert!(rt.state.pending_zip_preview.is_some());
+    assert!(matches!(
+        rt.state.preview.as_ref().map(|p| &p.content),
+        Some(PreviewContent::Loading)
+    ));
+
+    // 2. Rapidly moving cursor to `README.md` before debounce expires supersedes `main.rs`.
+    let md_idx = entry_index(&rt.state.left, "README.md");
+    rt.update(|s, tx| {
+        s.left.select_index(md_idx);
+        s.refresh_preview_for_active(tx);
+    });
+    assert_eq!(
+        rt.state
+            .pending_zip_preview
+            .as_ref()
+            .map(|p| p.entry.name.as_str()),
+        Some("README.md")
+    );
+
+    // Force debounce due and poll until the background worker delivers the Markdown preview.
+    if let Some(pending) = rt.state.pending_zip_preview.as_mut() {
+        pending.due_at = Instant::now() - std::time::Duration::from_millis(1);
+    }
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let mut changed = false;
+        rt.update(|s, tx| {
+            changed = s.poll(0.0, tx);
+        });
+        if matches!(
+            rt.state.preview.as_ref().map(|p| &p.content),
+            Some(PreviewContent::Markdown(_))
+        ) {
+            break;
+        }
+        if !changed {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    match rt.state.preview.as_ref().map(|p| &p.content) {
+        Some(PreviewContent::Markdown(md)) => {
+            assert_eq!(md.mode, MarkdownViewMode::Rendered);
+            assert!(md.images.is_empty());
+        }
+        other => panic!("expected Markdown preview, got {other:?}"),
+    }
+
+    // Toggle Source mode on in-archive Markdown works cleanly.
+    rt.update(|s, tx| s.toggle_markdown_view_mode(tx));
+    assert!(matches!(
+        rt.state.preview.as_ref().map(|p| &p.content),
+        Some(PreviewContent::Markdown(md)) if md.mode == MarkdownViewMode::Source
+    ));
+
+    // Settled preview produces zero idle redraws on subsequent polls.
+    assert!(rt.state.pending_zip_preview.is_none());
+    assert!(rt.state.active_zip_preview.is_none());
+    let mut idle_changed = true;
+    rt.update(|s, tx| {
+        idle_changed = s.poll(0.0, tx);
+    });
+    assert!(
+        !idle_changed,
+        "settled zip preview must not trigger idle redraws"
+    );
+
+    // 3. In-archive PNG image decodes in memory via `StartImageBytes`.
+    let png_idx = entry_index(&rt.state.left, "icon.png");
+    rt.update(|s, tx| {
+        s.left.select_index(png_idx);
+        s.refresh_preview_for_active(tx);
+    });
+    if let Some(pending) = rt.state.pending_zip_preview.as_mut() {
+        pending.due_at = Instant::now() - std::time::Duration::from_millis(1);
+    }
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    while Instant::now() < deadline {
+        rt.update(|s, tx| {
+            let _ = s.poll(0.0, tx);
+        });
+        if matches!(
+            rt.state.preview.as_ref().map(|p| &p.content),
+            Some(PreviewContent::Image(_))
+        ) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(matches!(
+        rt.state.preview.as_ref().map(|p| &p.content),
+        Some(PreviewContent::Image(_))
+    ));
+
+    // 4. Standby (`handle_window_close`) cancels any pending/active `.zip` preview job immediately.
+    rt.update(|s, tx| {
+        s.left.select_index(rs_idx);
+        s.refresh_preview_for_active(tx);
+    });
+    assert!(rt.state.pending_zip_preview.is_some());
+    rt.update(|s, _| s.handle_window_close());
+    assert!(rt.state.pending_zip_preview.is_none());
+    assert!(rt.state.active_zip_preview.is_none());
+}
+
+#[test]
+fn zip_f5_and_clipboard_extract_to_local_and_ssh_while_refusing_move_parent_and_zip_target() {
+    use crate::app::InternalClipboard;
+    use crate::location::{RemotePath, SshTarget, parse_ssh_uri};
+    use crate::remote_ops::test_virtual_fs::VirtualRemoteFs;
+    use crate::zip_extract::test_helpers::{ZipBuilderEntry, write_real_zip};
+
+    let (_ws, left, right) = temp_workspace("zip-f5-clip");
+    let archive = left.join("bundle.zip");
+    let other_archive = right.join("other.zip");
+    write_real_zip(
+        &archive,
+        &[
+            ZipBuilderEntry::dir("docs/"),
+            ZipBuilderEntry::deflated("docs/guide.md", b"# Guide\n"),
+            ZipBuilderEntry::deflated("hello.txt", b"hello zip"),
+        ],
+    );
+    write_real_zip(&other_archive, &[ZipBuilderEntry::deflated("x.txt", b"x")]);
+    let archive_before = fs::read(&archive).expect("read archive before");
+
+    let vfs = VirtualRemoteFs::new();
+    let host = SshTarget::new("prod-web");
+    vfs.add_host(host.clone(), "/srv/out");
+    let remote_dir = RemotePath::new(host.clone(), "/srv/out");
+
+    let mut state = real_dir_state(&left, &right);
+    state.set_remote_backend(Arc::new(vfs.clone()));
+    let mem = rune::clipboard::memory();
+    let mut rt = runtime_with_keys(state);
+    rt.use_clipboard(&mem);
+
+    let zip_idx = entry_index(&rt.state.left, "bundle.zip");
+    rt.state.left.select_index(zip_idx);
+    send_key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.left.cwd, Location::zip_root(&archive));
+
+    // 1. F5 on `..` row inside `.zip` refuses cleanly.
+    rt.state.left.select_index(0);
+    rt.update(|s, tx| s.trigger_cross_pane_transfer(TransferKind::Copy, tx));
+    assert!(
+        rt.state
+            .status_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("parent"))
+    );
+
+    // 2. F5 from `.zip` into another `.zip` pane is refused cleanly.
+    let other_idx = entry_index(&rt.state.right, "other.zip");
+    rt.update(|s, tx| {
+        s.right.select_index(other_idx);
+        s.activate_selected(PaneSide::Right, tx);
+    });
+    assert!(rt.state.right.is_zip());
+    let hello_idx = entry_index(&rt.state.left, "hello.txt");
+    rt.state.left.select_index(hello_idx);
+    rt.update(|s, tx| s.trigger_cross_pane_transfer(TransferKind::Copy, tx));
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Cannot copy into ZIP archive — ZIP archives are read-only")
+    );
+    assert!(rt.state.active_op.is_none());
+
+    // Exit right `.zip` pane back to local `right`.
+    rt.update(|s, tx| {
+        s.set_active_pane(PaneSide::Right);
+        let _ = s.navigate_parent(PaneSide::Right);
+        s.set_active_pane(PaneSide::Left);
+        let _ = tx;
+    });
+    assert_eq!(rt.state.right.cwd, Location::Local(right.clone()));
+
+    // 3. F5 copies multi-selected file + virtual folder from `.zip` to local opposite pane.
+    let docs_idx = entry_index(&rt.state.left, "docs");
+    let hello_idx = entry_index(&rt.state.left, "hello.txt");
+    rt.state.left.select_index(docs_idx);
+    rt.state.left.toggle_selection_at(docs_idx);
+    rt.state.left.toggle_selection_at(hello_idx);
+    rt.update(|s, tx| s.trigger_cross_pane_transfer(TransferKind::Copy, tx));
+    assert_eq!(
+        fs::read(right.join("docs/guide.md")).expect("extracted guide"),
+        b"# Guide\n"
+    );
+    assert_eq!(
+        fs::read(right.join("hello.txt")).expect("extracted hello"),
+        b"hello zip"
+    );
+
+    // 4. Cmd+C inside `.zip` populates InternalClipboard::Zip and clears local macOS file URLs.
+    mem.set_content(rune::ClipboardContent::new("hello.txt").with_files([right.join("hello.txt")]));
+    rt.state.left.clear_selection();
+    rt.state.left.select_index(hello_idx);
+    send_key(&mut rt, Key::Command('c'), Mods::CMD);
+    assert_eq!(
+        rt.state.internal_clipboard,
+        Some(InternalClipboard::Zip(vec![ZipPath::new(
+            &archive,
+            "hello.txt"
+        )]))
+    );
+    assert!(mem.content().expect("clip").files().is_empty());
+
+    // 5. Option+Cmd+V (Paste-Move) in local or remote pane refuses `.zip` clipboard cleanly.
+    send_key(&mut rt, Key::Tab, Mods::default());
+    fs::remove_file(right.join("hello.txt")).expect("remove prior hello.txt");
+    send_key(&mut rt, Key::Command('v'), Mods::CMD | Mods::ALT);
+    rt.frame(0.0);
+    assert!(!right.join("hello.txt").exists());
+    assert!(
+        rt.state
+            .status_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("read-only") && m.contains("⌘V")),
+        "unexpected paste-move notice: {:?}",
+        rt.state.status_notice
+    );
+
+    // 6. Cmd+V (Paste-Copy) extracts into local pane cleanly.
+    send_key(&mut rt, Key::Command('v'), Mods::CMD);
+    rt.frame(0.0);
+    assert_eq!(
+        fs::read(right.join("hello.txt")).expect("pasted hello"),
+        b"hello zip"
+    );
+
+    // 7. Connect right pane to remote SSH; F5 and Cmd+V stream directly from `.zip` to SSH.
+    let parsed = parse_ssh_uri("ssh://prod-web/srv/out").expect("parse ssh");
+    rt.update(|s, tx| s.connect_ssh_pane(PaneSide::Right, parsed, tx));
+    assert!(rt.state.right.is_remote());
+
+    // Cmd+V in SSH pane pastes `hello.txt` from `.zip` clipboard directly over SFTP!
+    send_key(&mut rt, Key::Command('v'), Mods::CMD);
+    rt.frame(0.0);
+    assert_eq!(
+        vfs.read_file(&remote_dir.join("hello.txt")).as_deref(),
+        Some(b"hello zip".as_slice())
+    );
+
+    // Switch back to `.zip` left pane and F5 copy `docs` folder to remote SSH opposite pane.
+    send_key(&mut rt, Key::Tab, Mods::default());
+    rt.state.left.select_index(docs_idx);
+    rt.update(|s, tx| s.trigger_cross_pane_transfer(TransferKind::Copy, tx));
+    assert_eq!(
+        vfs.read_file(&remote_dir.join("docs/guide.md")).as_deref(),
+        Some(b"# Guide\n".as_slice())
+    );
+
+    // 8. Newer local macOS clipboard file URLs take precedence over `.zip` clipboard.
+    fs::write(left.join("fresh.txt"), b"fresh local").expect("fresh");
+    mem.set_content(rune::ClipboardContent::new("fresh.txt").with_files([left.join("fresh.txt")]));
+    send_key(&mut rt, Key::Tab, Mods::default());
+    send_key(&mut rt, Key::Command('v'), Mods::CMD);
+    rt.frame(0.0);
+    assert_eq!(
+        vfs.read_file(&remote_dir.join("fresh.txt")).as_deref(),
+        Some(b"fresh local".as_slice())
+    );
+    assert!(rt.state.internal_clipboard.is_none());
+
+    // Source `.zip` archive remains completely untouched on disk.
+    assert_eq!(fs::read(&archive).expect("archive after"), archive_before);
+}
+
+#[test]
+fn zip_in_app_drag_is_copy_only_supports_multiselection_ignores_cmd_never_hands_off_and_rejects_zip_targets()
+ {
+    use rune::PayloadDragOutcome;
+
+    use crate::location::{RemotePath, SshTarget, parse_ssh_uri};
+    use crate::remote_ops::test_virtual_fs::VirtualRemoteFs;
+    use crate::zip_extract::test_helpers::{ZipBuilderEntry, write_real_zip};
+
+    let (_ws, left, right) = temp_workspace("zip-dnd");
+    let archive = left.join("bundle.zip");
+    write_real_zip(
+        &archive,
+        &[
+            ZipBuilderEntry::dir("sub/"),
+            ZipBuilderEntry::deflated("sub/a.txt", b"alpha"),
+            ZipBuilderEntry::deflated("b.txt", b"beta"),
+        ],
+    );
+    let archive_before = fs::read(&archive).expect("archive before");
+
+    let vfs = VirtualRemoteFs::new();
+    let host = SshTarget::new("prod");
+    vfs.add_host(host.clone(), "/srv");
+    let srv = RemotePath::new(host.clone(), "/srv");
+
+    let mut state = real_dir_state(&left, &right);
+    state.set_remote_backend(Arc::new(vfs.clone()));
+    let mut rt = runtime_with_keys(state);
+
+    let zip_idx = entry_index(&rt.state.left, "bundle.zip");
+    rt.state.left.select_index(zip_idx);
+    send_key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.left.cwd, Location::zip_root(&archive));
+
+    let sub_idx = entry_index(&rt.state.left, "sub");
+    let b_idx = entry_index(&rt.state.left, "b.txt");
+
+    // 1. Multi-selection drag builds payload carrying both entries in display order, never hands off externally.
+    rt.state.left.select_index(sub_idx);
+    rt.state.left.toggle_selection_at(sub_idx);
+    rt.state.left.toggle_selection_at(b_idx);
+    let payload = rt
+        .state
+        .build_row_drag_payload(PaneSide::Left, b_idx)
+        .expect("zip multi drag payload");
+    assert!(payload.is_zip());
+    assert_eq!(
+        payload
+            .items
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sub", "b.txt"]
+    );
+    assert!(
+        rt.state
+            .build_row_drag_out_item(PaneSide::Left, b_idx)
+            .is_none()
+    );
+
+    // 2. Active `.zip` drag unconditionally resolves to Copy even when ⌘ Command is held.
+    rt.update(|s, tx| {
+        s.begin_file_drag(PaneSide::Left, b_idx, &payload, tx);
+        s.active_mods = Mods::CMD;
+    });
+    assert_eq!(
+        rt.state.resolved_active_drag_kind(),
+        Some(TransferKind::Copy)
+    );
+    assert!(
+        rt.state
+            .build_row_drag_out_item(PaneSide::Left, b_idx)
+            .is_none()
+    );
+
+    // `.zip` pane itself rejects drop targets (including virtual folder row).
+    assert!(
+        !rt.state
+            .accepts_file_drop_target(&payload, &DropTarget::Pane(PaneSide::Left))
+    );
+    assert!(!rt.state.accepts_file_drop_target(
+        &payload,
+        &DropTarget::DirectoryRow {
+            side: PaneSide::Left,
+            index: sub_idx,
+            path: Location::zip(&archive, "sub"),
+        }
+    ));
+
+    // HandedOff outcome on `.zip` drag must NOT populate `external_drag_out`.
+    rt.state.end_file_drag(PayloadDragOutcome::HandedOff);
+    assert!(rt.state.external_drag_out.is_none());
+
+    // 3. Dropping onto local opposite pane (even with ⌘ held) extracts both items cleanly.
+    rt.update(|s, tx| {
+        s.begin_file_drag(PaneSide::Left, b_idx, &payload, tx);
+        s.active_mods = Mods::CMD;
+        s.handle_file_drop(
+            &payload,
+            &DropTarget::Pane(PaneSide::Right),
+            &Location::Local(right.clone()),
+            s.right.dev_id,
+            tx,
+        );
+    });
+    assert_eq!(fs::read(right.join("sub/a.txt")).expect("a.txt"), b"alpha");
+    assert_eq!(fs::read(right.join("b.txt")).expect("b.txt"), b"beta");
+
+    // 4. Dropping onto remote SSH opposite pane extracts over SFTP cleanly.
+    let parsed = parse_ssh_uri("ssh://prod/srv").expect("parse");
+    rt.update(|s, tx| s.connect_ssh_pane(PaneSide::Right, parsed, tx));
+    let single_payload = rt
+        .state
+        .build_row_drag_payload(PaneSide::Left, b_idx)
+        .expect("single zip drag");
+    rt.update(|s, tx| {
+        s.begin_file_drag(PaneSide::Left, b_idx, &single_payload, tx);
+        s.handle_file_drop(
+            &single_payload,
+            &DropTarget::Pane(PaneSide::Right),
+            &Location::Ssh(srv.clone()),
+            None,
+            tx,
+        );
+    });
+    assert_eq!(
+        vfs.read_file(&srv.join("b.txt")).as_deref(),
+        Some(b"beta".as_slice())
+    );
+
+    // 5. Dragging from a normal local pane onto a `.zip` pane surfaces live hover refusal and
+    // sets a clear status-bar notice on drop without mutating the archive.
+    let local_file = right.join("local.txt");
+    fs::write(&local_file, b"local").expect("write local.txt");
+    let mut rt_refuse = runtime_with_keys(real_dir_state(&left, &right));
+    let zip_idx2 = entry_index(&rt_refuse.state.left, "bundle.zip");
+    rt_refuse.state.left.select_index(zip_idx2);
+    send_key(&mut rt_refuse, Key::Enter, Mods::default());
+    assert!(rt_refuse.state.left.is_zip());
+    let local_idx = entry_index(&rt_refuse.state.right, "local.txt");
+    let local_payload = rt_refuse
+        .state
+        .build_row_drag_payload(PaneSide::Right, local_idx)
+        .expect("local drag payload");
+    assert!(
+        !rt_refuse
+            .state
+            .accepts_file_drop_target(&local_payload, &DropTarget::Pane(PaneSide::Left))
+    );
+    assert!(
+        rt_refuse
+            .state
+            .is_read_only_zip_drop_target(&local_payload, PaneSide::Left)
+    );
+    rt_refuse.update(|s, tx| {
+        s.begin_file_drag(PaneSide::Right, local_idx, &local_payload, tx);
+        s.update_drag_hover(
+            DropTarget::Pane(PaneSide::Left),
+            s.left.cwd.clone(),
+            None,
+            rune::PayloadHoverPhase::Enter,
+            tx,
+        );
+    });
+    assert_eq!(
+        rt_refuse
+            .state
+            .active_drag
+            .as_ref()
+            .and_then(|d| d.hovered_read_only_zip),
+        Some(PaneSide::Left)
+    );
+    assert!(rt_refuse.state.hovered_drop_target().is_none());
+    rt_refuse.update(|s, tx| {
+        let zip_cwd = s.left.cwd.clone();
+        s.handle_file_drop(
+            &local_payload,
+            &DropTarget::Pane(PaneSide::Left),
+            &zip_cwd,
+            None,
+            tx,
+        );
+    });
+    assert!(rt_refuse.state.active_drag.is_none());
+    assert!(rt_refuse.state.active_op.is_none());
+    assert_eq!(
+        rt_refuse.state.status_notice.as_deref(),
+        Some("Cannot copy into ZIP archive — ZIP archives are read-only")
+    );
+    assert_eq!(
+        fs::read(&archive).expect("archive untouched"),
+        archive_before
+    );
 }

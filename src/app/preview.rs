@@ -18,7 +18,24 @@ use crate::preview::{
     PreviewOutcome, PreviewPayload, PreviewState, ThumbnailPreview,
 };
 
-use super::{AppState, IMAGE_DECODE_SCALE, MEDIA_PROGRESS_POLL_INTERVAL, REMOTE_PREVIEW_DEBOUNCE};
+use super::{
+    AppState, IMAGE_DECODE_SCALE, MEDIA_PROGRESS_POLL_INTERVAL, PREVIEW_DEBOUNCE,
+    REMOTE_PREVIEW_DEBOUNCE,
+};
+
+/// Pending debounced virtual `.zip` Quick Look decompression waiting for cursor settle (`35 ms`).
+pub struct PendingZipPreview {
+    pub generation: u64,
+    pub due_at: Instant,
+    pub entry: DirEntry,
+}
+
+/// Active off-thread cancellable virtual `.zip` Quick Look decompression job owned by `AppState`.
+pub struct ActiveZipPreviewJob {
+    pub generation: u64,
+    pub cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<(u64, Option<PreviewOutcome>)>,
+}
 
 /// Pending debounced remote Quick Look SFTP fetch waiting for cursor settle (`150 ms`).
 pub struct PendingRemotePreview {
@@ -61,10 +78,123 @@ impl AppState {
         self.preview_loader.cancel();
         self.pdf_page_loader.cancel();
         let _ = self.cancel_remote_preview_job();
+        let _ = self.cancel_zip_preview_job();
         let _ = self.cancel_preview_size_job();
         let _ = self.cancel_preview_thumbnail_job();
         self.stop_active_media();
         self.clear_aux_preview_states();
+    }
+
+    /// Cancels any pending `.zip` Quick Look debounce timer or running decompression job.
+    pub fn cancel_zip_preview_job(&mut self) -> bool {
+        self.zip_preview_gen = self.zip_preview_gen.wrapping_add(1).max(1);
+        let had_pending = self.pending_zip_preview.take().is_some();
+        let had_active = if let Some(job) = self.active_zip_preview.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        };
+        had_pending || had_active
+    }
+
+    fn schedule_zip_preview(&mut self, entry: DirEntry, delay: Duration, tx: &mut Tx) {
+        let generation = self.zip_preview_gen;
+        if delay.is_zero() {
+            self.spawn_zip_preview_now(generation, entry, tx);
+            return;
+        }
+        self.pending_zip_preview = Some(PendingZipPreview {
+            generation,
+            due_at: Instant::now() + delay,
+            entry,
+        });
+        tx.wake_after(delay);
+    }
+
+    fn spawn_zip_preview_now(&mut self, generation: u64, entry: DirEntry, tx: &mut Tx) {
+        if generation != self.zip_preview_gen {
+            return;
+        }
+        if let Some(waker) = self.waker.clone() {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = Arc::clone(&cancel);
+            let zip_cache = Arc::clone(&self.zip_cache);
+            let home_dir = self.home_dir.clone();
+            let (out_tx, out_rx) = mpsc::sync_channel(1);
+            let _ = rune::task::spawn("zeropane-zip-preview", move || {
+                let outcome = preview::load_zip_entry_preview(
+                    zip_cache.as_ref(),
+                    &entry,
+                    home_dir.as_deref(),
+                    &|| worker_cancel.load(Ordering::Relaxed),
+                );
+                if !worker_cancel.load(Ordering::Relaxed) {
+                    let _ = out_tx.send((generation, outcome));
+                    waker();
+                }
+            });
+            self.active_zip_preview = Some(ActiveZipPreviewJob {
+                generation,
+                cancel,
+                rx: out_rx,
+            });
+            return;
+        }
+
+        #[cfg(test)]
+        {
+            let outcome = preview::load_zip_entry_preview(
+                self.zip_cache.as_ref(),
+                &entry,
+                self.home_dir.as_deref(),
+                &|| false,
+            );
+            if let Some(outcome) = outcome {
+                let _ = self.apply_preview_outcome(outcome, tx);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = tx;
+    }
+
+    /// Fires a settled `.zip` Quick Look debounce timer and drains completed off-thread results.
+    pub(super) fn poll_zip_preview(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+
+        if let Some(pending) = self.pending_zip_preview.as_ref() {
+            let now = Instant::now();
+            if now >= pending.due_at {
+                if let Some(pending) = self.pending_zip_preview.take() {
+                    self.spawn_zip_preview_now(pending.generation, pending.entry, tx);
+                    changed = true;
+                }
+            } else {
+                tx.wake_after(pending.due_at.saturating_duration_since(now));
+            }
+        }
+
+        let received = match self.active_zip_preview.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(msg) => Some(Ok((job.generation, msg))),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+
+        if let Some(res) = received {
+            self.active_zip_preview = None;
+            if let Ok((job_gen, (generation, Some(outcome)))) = res
+                && job_gen == self.zip_preview_gen
+                && generation == self.zip_preview_gen
+                && self.apply_preview_outcome(outcome, tx)
+            {
+                changed = true;
+            }
+        }
+
+        changed
     }
 
     /// Cancels any pending remote Quick Look debounce timer or running SFTP preview fetch.
@@ -827,20 +957,31 @@ impl AppState {
                 ),
                 _ => (None, None),
             };
-            let preview_state = PreviewState::zip_metadata(
-                target,
-                &entry,
-                node,
-                child_count,
-                self.home_dir.as_deref(),
-                rev,
-            );
-            let scroll_key = preview_state.scroll_key();
-            self.preview = Some(preview_state);
-            if was_markdown {
-                rune_kit_core::markdown::trim_unused();
+            if preview::is_zip_preview_decompressible(&entry, node) {
+                let preview_state = PreviewState::loading_for_entry(target, &entry, rev);
+                let scroll_key = preview_state.scroll_key();
+                self.preview = Some(preview_state);
+                if was_markdown {
+                    rune_kit_core::markdown::trim_unused();
+                }
+                tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+                self.schedule_zip_preview(entry, PREVIEW_DEBOUNCE, tx);
+            } else {
+                let preview_state = PreviewState::zip_metadata(
+                    target,
+                    &entry,
+                    node,
+                    child_count,
+                    self.home_dir.as_deref(),
+                    rev,
+                );
+                let scroll_key = preview_state.scroll_key();
+                self.preview = Some(preview_state);
+                if was_markdown {
+                    rune_kit_core::markdown::trim_unused();
+                }
+                tx.scroll_to_instant(scroll_key, 0.0, 0.0);
             }
-            tx.scroll_to_instant(scroll_key, 0.0, 0.0);
             return;
         }
 

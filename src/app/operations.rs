@@ -9,7 +9,7 @@ use rune::{AppHandle, ClipboardContent, StandardUndoItem, StandardUndoState, Tx}
 
 use crate::archive;
 use crate::fs::{self, DirEntry, EntryKind, entry_display_name};
-use crate::location::{Location, RemotePath};
+use crate::location::{Location, RemotePath, ZipPath};
 use crate::ops::{
     self, ConflictInfo, ConflictResolution, HistoryFailure, HistoryFailureKind, HistoryOutcome,
     MoveRecord, OpOutcome, TransferControl, TransferItem, TransferKind, TransferProgress,
@@ -441,12 +441,37 @@ impl RemoteDeletePrompt {
     }
 }
 
-/// In-memory clipboard slot holding entries copied from a remote SSH pane (`⌘C`).
+/// In-memory clipboard slot holding entries copied from a remote SSH pane or read-only virtual
+/// `.zip` pane (`⌘C`).
 ///
 /// Automatically yields to the macOS system clipboard whenever local file URLs are present.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteClipboardState {
-    pub items: Vec<RemotePath>,
+pub enum InternalClipboard {
+    Remote(Vec<RemotePath>),
+    Zip(Vec<ZipPath>),
+}
+
+impl InternalClipboard {
+    /// Returns the number of clipboard items stored.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Remote(items) => items.len(),
+            Self::Zip(items) => items.len(),
+        }
+    }
+
+    /// Returns `true` when no items are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns `true` when paste-move (`⌥⌘V` / `Move Items Here`) is permitted for these entries.
+    #[must_use]
+    pub const fn supports_move(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
 }
 
 impl AppState {
@@ -513,17 +538,14 @@ impl AppState {
 
     /// Initiates a cross-pane copy (`F5`) or move (`F6`) from the active pane to the opposite pane,
     /// operating on all multi-selected entries (or the focused entry) in display order across any
-    /// combination of local and remote SSH panes.
+    /// combination of local, remote SSH, and read-only virtual `.zip` (Copy-only) source panes.
     pub fn trigger_cross_pane_transfer(&mut self, kind: TransferKind, tx: &mut Tx) {
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
         }
-        if self.active_pane().is_zip() {
-            self.status_notice = Some(match kind {
-                TransferKind::Copy => "Extracting from .zip panes is not yet supported".to_owned(),
-                TransferKind::Move => "ZIP archives are read-only".to_owned(),
-            });
+        if self.active_pane().is_zip() && kind == TransferKind::Move {
+            self.status_notice = Some("ZIP archives are read-only".to_owned());
             return;
         }
         let Some(targets) =
@@ -533,7 +555,11 @@ impl AppState {
         };
         let opposite = self.pane(self.active.opposite());
         if opposite.is_zip() {
-            self.status_notice = Some("ZIP archives are read-only".to_owned());
+            self.status_notice = Some(format!(
+                "Cannot {} into ZIP archive — ZIP archives are read-only",
+                kind.infinitive()
+            ));
+            tx.instant();
             return;
         }
         if matches!(opposite.load_state, PaneLoadState::Error(_)) {
@@ -566,6 +592,7 @@ impl AppState {
         }
         if self.active_pane().is_zip() {
             self.status_notice = Some("ZIP archives are read-only".to_owned());
+            tx.instant();
             return;
         }
         if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
@@ -734,6 +761,7 @@ impl AppState {
         }
         if self.active_pane().is_zip() {
             self.status_notice = Some("ZIP archives are read-only".to_owned());
+            tx.instant();
             return;
         }
         let targets = self.active_pane().action_targets();
@@ -909,20 +937,42 @@ impl AppState {
     }
 
     /// Copies the active pane's selected entry (or all multi-selected entries) to the clipboard
-    /// (`⌘C`): macOS file URLs for local panes (clearing any remote clipboard), or zeropane's
-    /// in-memory remote clipboard for remote SSH panes (clearing stale macOS file URLs via plain
-    /// text copy so precedence stays deterministic with zero polling).
+    /// (`⌘C`): macOS file URLs for local panes (clearing any internal clipboard), or zeropane's
+    /// in-memory clipboard for remote SSH and virtual `.zip` panes (clearing stale macOS file URLs
+    /// via plain text copy so precedence stays deterministic with zero polling).
     pub fn copy_selected_to_clipboard(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
-        if self.active_pane().is_zip() {
-            self.status_notice = Some(
-                "Copying files from .zip panes is not yet supported (use ⌥⌘C for path)".to_owned(),
-            );
-            return;
-        }
         let Some(targets) = self.active_action_targets_or_notice("copy", "No item selected") else {
             return;
         };
+
+        if self.active_pane().is_zip() {
+            let label = targets
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let single_name = (targets.len() == 1).then(|| targets[0].name.clone());
+            let items: Vec<ZipPath> = targets
+                .into_iter()
+                .filter_map(|entry| entry.path.as_zip().cloned())
+                .collect();
+            if items.is_empty() {
+                return;
+            }
+            let count = items.len();
+            self.internal_clipboard = Some(InternalClipboard::Zip(items));
+            // Writing plain text without `.with_files(...)` clears any stale local file URLs from
+            // the macOS pasteboard so subsequent `⌘V` deterministically prefers these `.zip` items
+            // until the user copies local files again.
+            tx.copy_rich(ClipboardContent::new(label));
+            self.status_notice = Some(if let Some(name) = single_name {
+                format!("Copied \"{name}\" to clipboard")
+            } else {
+                format!("Copied {count} items to clipboard")
+            });
+            return;
+        }
 
         if self.active_pane().is_remote() {
             let label = targets
@@ -939,7 +989,7 @@ impl AppState {
                 return;
             }
             let count = items.len();
-            self.remote_clipboard = Some(RemoteClipboardState { items });
+            self.internal_clipboard = Some(InternalClipboard::Remote(items));
             // Writing plain text without `.with_files(...)` clears any stale local file URLs from
             // the macOS pasteboard so subsequent `⌘V` deterministically prefers these remote items
             // until the user copies local files again.
@@ -952,7 +1002,7 @@ impl AppState {
             return;
         }
 
-        self.remote_clipboard = None;
+        self.internal_clipboard = None;
         if targets.len() == 1 {
             let entry = &targets[0];
             let Some(path) = entry.as_local_path().map(Path::to_path_buf) else {
@@ -988,7 +1038,9 @@ impl AppState {
             return;
         }
         if self.active_pane().is_zip() {
-            self.status_notice = Some("ZIP archives are read-only".to_owned());
+            self.status_notice =
+                Some("Cannot paste into ZIP archive — ZIP archives are read-only".to_owned());
+            tx.instant();
             return;
         }
         if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
@@ -1013,9 +1065,13 @@ impl AppState {
             return;
         }
         let dst_dir = self.active_pane().cwd.clone();
+        if dst_dir.is_zip() {
+            self.status_notice = Some("ZIP archives are read-only".to_owned());
+            return;
+        }
         if !files.is_empty() {
-            // Newer local files on the macOS clipboard take precedence over any older remote copy.
-            self.remote_clipboard = None;
+            // Newer local files on the macOS clipboard take precedence over any older virtual copy.
+            self.internal_clipboard = None;
             let queue: VecDeque<QueuedTransfer> = files
                 .iter()
                 .cloned()
@@ -1031,21 +1087,42 @@ impl AppState {
             return;
         }
 
-        if let Some(remote_clip) = self.remote_clipboard.clone()
-            && !remote_clip.items.is_empty()
+        if let Some(clip) = self.internal_clipboard.clone()
+            && !clip.is_empty()
         {
-            let queue: VecDeque<QueuedTransfer> = remote_clip
-                .items
-                .into_iter()
-                .map(|src| QueuedTransfer {
-                    kind,
-                    item: TransferItem {
-                        src: Location::Ssh(src),
-                        dst_dir: dst_dir.clone(),
-                    },
-                })
-                .collect();
-            self.start_transfer_queue(queue, None, tx);
+            match clip {
+                InternalClipboard::Remote(items) => {
+                    let queue: VecDeque<QueuedTransfer> = items
+                        .into_iter()
+                        .map(|src| QueuedTransfer {
+                            kind,
+                            item: TransferItem {
+                                src: Location::Ssh(src),
+                                dst_dir: dst_dir.clone(),
+                            },
+                        })
+                        .collect();
+                    self.start_transfer_queue(queue, None, tx);
+                }
+                InternalClipboard::Zip(items) => {
+                    if kind == TransferKind::Move {
+                        self.status_notice =
+                            Some("ZIP archives are read-only — press ⌘V to copy".to_owned());
+                        return;
+                    }
+                    let queue: VecDeque<QueuedTransfer> = items
+                        .into_iter()
+                        .map(|src| QueuedTransfer {
+                            kind: TransferKind::Copy,
+                            item: TransferItem {
+                                src: Location::Zip(src),
+                                dst_dir: dst_dir.clone(),
+                            },
+                        })
+                        .collect();
+                    self.start_transfer_queue(queue, None, tx);
+                }
+            }
             return;
         }
 
@@ -1508,8 +1585,7 @@ impl AppState {
                 dst,
                 overwritten,
             } => {
-                let both_local = src.is_local() && dst.is_local();
-                if both_local {
+                if dst.is_local() && (src.is_local() || src.is_zip()) {
                     self.clear_redo_history();
                 }
                 let dst_name = dst.display_name();
@@ -1812,6 +1888,7 @@ impl AppState {
         let src = step.item.src;
         let dst_dir = step.item.dst_dir;
         let backend = Arc::clone(&self.ssh_backend);
+        let zip_cache = Arc::clone(&self.zip_cache);
 
         let run_sync = self.app_handle.is_none() || {
             #[cfg(test)]
@@ -1827,6 +1904,7 @@ impl AppState {
         if run_sync {
             let outcome = remote_ops::execute_location_transfer_with_progress(
                 backend.as_ref(),
+                zip_cache.as_ref(),
                 kind,
                 &src,
                 &dst_dir,
@@ -1850,6 +1928,7 @@ impl AppState {
             let mut emit = make_progress_emitter(&handle, op_id, &worker_control, batch_started_at);
             let outcome = remote_ops::execute_location_transfer_with_progress(
                 backend.as_ref(),
+                zip_cache.as_ref(),
                 kind,
                 &src,
                 &dst_dir,

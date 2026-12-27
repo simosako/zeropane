@@ -14,10 +14,10 @@ pub use media::{rasterize_pdf_page, synth_pcm_wav_bytes};
 pub use rich::{count_diff_lines, highlight_text_source};
 
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use rune::{Image, PageImage, PdfPreview, Player, PlayerState, Span};
@@ -33,8 +33,8 @@ use crate::ssh::session::{RemoteFsBackend, RemoteFsError};
 
 use media::{load_image_handoff, load_media_preview, load_pdf_preview};
 use rich::{
-    build_remote_text_outcome, load_ansi_log_preview, load_diff_preview, load_markdown_preview,
-    load_mermaid_preview, load_text_or_binary_preview, write_diff_summary,
+    build_remote_text_outcome, build_zip_text_outcome, load_ansi_log_preview, load_diff_preview,
+    load_markdown_preview, load_mermaid_preview, load_text_or_binary_preview, write_diff_summary,
 };
 use zip::load_zip_preview;
 
@@ -711,9 +711,10 @@ impl PreviewState {
     /// Creates a new loading Quick Look state targeting `target_pane` for `entry`.
     #[must_use]
     pub fn loading_for_entry(target_pane: PaneSide, entry: &DirEntry, revision: u64) -> Self {
-        let kind_label = match entry.as_local_path() {
-            Some(path) => classify_path(path, entry.kind).label().to_owned(),
-            None => remote_entry_kind_label(entry),
+        let kind_label = match &entry.path {
+            Location::Local(path) => classify_path(path, entry.kind).label().to_owned(),
+            Location::Ssh(_) => remote_entry_kind_label(entry),
+            Location::Zip(_) => zip_entry_kind_label(entry, false),
         };
         Self {
             target_pane,
@@ -1087,6 +1088,33 @@ pub fn build_zip_metadata(
     child_count: Option<usize>,
     home_dir: Option<&Path>,
 ) -> MetadataPreview {
+    let note = if node.is_some_and(|n| n.encrypted) {
+        Some("Encrypted ZIP entry (metadata only; no archive payload decompressed).".to_owned())
+    } else if let Some(n) = node.filter(|n| !n.is_dir && !matches!(n.compression_method, 0 | 8)) {
+        let method = crate::zip_fs::compression_method_label(n.compression_method);
+        Some(format!(
+            "Unsupported ZIP compression method ({method}) — metadata only."
+        ))
+    } else if is_zip_oversized_image(entry, node) {
+        Some(zip_oversized_image_note())
+    } else {
+        Some(
+            "Read-only ZIP entry preview (metadata only; no archive payload decompressed)."
+                .to_owned(),
+        )
+    };
+    build_zip_metadata_with_note(entry, node, child_count, home_dir, note)
+}
+
+/// Builds a structured [`MetadataPreview`] for a virtual `.zip` entry with a caller-supplied note.
+#[must_use]
+pub(crate) fn build_zip_metadata_with_note(
+    entry: &DirEntry,
+    node: Option<&crate::zip_fs::ZipVirtualNode>,
+    child_count: Option<usize>,
+    home_dir: Option<&Path>,
+    note: Option<String>,
+) -> MetadataPreview {
     let encrypted = node.is_some_and(|n| n.encrypted);
     let kind_label = zip_entry_kind_label(entry, encrypted);
     let uncompressed_size = node
@@ -1135,11 +1163,6 @@ pub fn build_zip_metadata(
         Location::Local(path) => zfs::abbreviate_home(path, home_dir),
         Location::Ssh(remote) => remote.to_uri(),
     };
-    let note = Some(if encrypted {
-        "Encrypted ZIP entry (metadata only; no archive payload decompressed).".to_owned()
-    } else {
-        "Read-only ZIP entry preview (metadata only; no archive payload decompressed).".to_owned()
-    });
     MetadataPreview {
         kind_label,
         size_label,
@@ -1152,6 +1175,297 @@ pub fn build_zip_metadata(
         note,
         thumbnail_eligible: false,
         thumbnail: None,
+    }
+}
+
+/// Concise notice displayed when an automatic `.zip` image preview exceeds the `4 MiB` cap.
+#[must_use]
+pub fn zip_oversized_image_note() -> String {
+    "Archived image exceeds the 4 MiB quick preview limit — automatic preview decompression skipped."
+        .to_owned()
+}
+
+/// Returns `true` when `entry` is an unencrypted `Store`/`Deflate` image inside a `.zip` pane
+/// whose Central Directory uncompressed size exceeds `4 MiB`.
+#[must_use]
+pub(crate) fn is_zip_oversized_image(
+    entry: &DirEntry,
+    node: Option<&crate::zip_fs::ZipVirtualNode>,
+) -> bool {
+    let Some(node) = node else {
+        return false;
+    };
+    entry.is_zip()
+        && entry.kind == EntryKind::File
+        && !entry.is_symlink
+        && !node.is_dir
+        && !node.encrypted
+        && matches!(node.compression_method, 0 | 8)
+        && matches!(
+            classify_path(Path::new(&entry.name), EntryKind::File),
+            PreviewKind::Image { .. }
+        )
+        && node.uncompressed_size > crate::zip_extract::ZIP_IMAGE_PREVIEW_MAX_BYTES
+}
+
+/// Returns `true` when `entry` inside a virtual `.zip` pane is eligible for bounded on-demand
+/// in-memory Quick Look decompression.
+///
+/// Virtual directories, `..`, symbolic links, encrypted entries, unsupported compression methods,
+/// PDF, video, audio, nested `.zip` archives, binaries/unsupported files, and images exceeding
+/// `4 MiB` return `false` so they render immediately as zero-decompression archive metadata cards.
+#[must_use]
+pub(crate) fn is_zip_preview_decompressible(
+    entry: &DirEntry,
+    node: Option<&crate::zip_fs::ZipVirtualNode>,
+) -> bool {
+    let Some(node) = node else {
+        return false;
+    };
+    if !entry.is_zip()
+        || entry.kind != EntryKind::File
+        || entry.is_symlink
+        || node.is_dir
+        || node.encrypted
+        || !matches!(node.compression_method, 0 | 8)
+    {
+        return false;
+    }
+    match classify_path(Path::new(&entry.name), EntryKind::File) {
+        PreviewKind::Code { .. }
+        | PreviewKind::Markdown { .. }
+        | PreviewKind::Mermaid { .. }
+        | PreviewKind::Diff { .. }
+        | PreviewKind::AnsiLog { .. }
+        | PreviewKind::PlainText { .. } => true,
+        PreviewKind::Image { .. } => {
+            node.uncompressed_size <= crate::zip_extract::ZIP_IMAGE_PREVIEW_MAX_BYTES
+        }
+        PreviewKind::Pdf { .. }
+        | PreviewKind::Video { .. }
+        | PreviewKind::Audio { .. }
+        | PreviewKind::Archive { .. }
+        | PreviewKind::Metadata { .. } => false,
+    }
+}
+
+/// Runs off the UI thread to decompress and prepare a strictly size-capped in-memory Quick Look
+/// preview for a virtual `.zip` entry, revalidating archive `(len, mtime)` via `zip_cache`.
+///
+/// Returns `None` if decompression was cancelled cooperatively before completing.
+#[must_use]
+pub(crate) fn load_zip_entry_preview(
+    zip_cache: &Mutex<crate::zip_fs::ZipIndexCache>,
+    entry: &DirEntry,
+    home_dir: Option<&Path>,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> Option<PreviewOutcome> {
+    if is_cancelled() {
+        return None;
+    }
+    let Location::Zip(zip_path) = &entry.path else {
+        return None;
+    };
+
+    let index = match crate::zip_fs::load_or_get_archive_index(zip_cache, &zip_path.archive) {
+        Ok(index) => index,
+        Err(err) => {
+            let label = zip_entry_kind_label(entry, false);
+            return Some(PreviewOutcome::error_for_location(
+                entry.path.clone(),
+                &label,
+                entry.size_bytes,
+                err,
+            ));
+        }
+    };
+    if is_cancelled() {
+        return None;
+    }
+
+    let Some(node) = index.lookup_node(&zip_path.inner_path) else {
+        let label = zip_entry_kind_label(entry, false);
+        let meta = build_zip_metadata_with_note(
+            entry,
+            None,
+            None,
+            home_dir,
+            Some("Entry no longer exists in ZIP archive.".to_owned()),
+        );
+        return Some(PreviewOutcome::for_location(
+            entry.path.clone(),
+            &label,
+            entry.size_bytes,
+            PreviewPayload::Metadata(meta),
+        ));
+    };
+
+    let zip_label = zip_entry_kind_label(entry, node.encrypted);
+    if !is_zip_preview_decompressible(entry, Some(node)) {
+        let child_count = (entry.kind == EntryKind::Directory)
+            .then(|| index.direct_child_count(&zip_path.inner_path))
+            .flatten();
+        let meta = build_zip_metadata(entry, Some(node), child_count, home_dir);
+        return Some(PreviewOutcome::for_location(
+            entry.path.clone(),
+            &zip_label,
+            (!node.is_dir).then_some(node.uncompressed_size),
+            PreviewPayload::Metadata(meta),
+        ));
+    }
+
+    let mut file = match File::open(&zip_path.archive) {
+        Ok(file) => file,
+        Err(err) => {
+            let meta = build_zip_metadata_with_note(
+                entry,
+                Some(node),
+                None,
+                home_dir,
+                Some(format!("Could not open ZIP archive: {err}")),
+            );
+            return Some(PreviewOutcome::for_location(
+                entry.path.clone(),
+                &zip_label,
+                Some(node.uncompressed_size),
+                PreviewPayload::Metadata(meta),
+            ));
+        }
+    };
+    let file_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            let meta = build_zip_metadata_with_note(
+                entry,
+                Some(node),
+                None,
+                home_dir,
+                Some(format!("Could not stat ZIP archive: {err}")),
+            );
+            return Some(PreviewOutcome::for_location(
+                entry.path.clone(),
+                &zip_label,
+                Some(node.uncompressed_size),
+                PreviewPayload::Metadata(meta),
+            ));
+        }
+    };
+    let file_len = file_meta.len();
+    let file_modified = file_meta.modified().ok();
+    if file_len != index.fingerprint.len || file_modified != index.fingerprint.modified {
+        if let Ok(mut guard) = zip_cache.lock() {
+            guard.invalidate_archive(&zip_path.archive);
+        }
+        let meta = build_zip_metadata_with_note(
+            entry,
+            Some(node),
+            None,
+            home_dir,
+            Some("ZIP archive changed on disk — press ⌘R to refresh.".to_owned()),
+        );
+        return Some(PreviewOutcome::for_location(
+            entry.path.clone(),
+            &zip_label,
+            Some(node.uncompressed_size),
+            PreviewPayload::Metadata(meta),
+        ));
+    }
+
+    let classified = classify_path(Path::new(&entry.name), EntryKind::File);
+    match classified {
+        PreviewKind::Code { .. }
+        | PreviewKind::Markdown { .. }
+        | PreviewKind::Mermaid { .. }
+        | PreviewKind::Diff { .. }
+        | PreviewKind::AnsiLog { .. }
+        | PreviewKind::PlainText { .. } => {
+            match crate::zip_extract::read_entry_prefix(
+                &mut file,
+                file_len,
+                node,
+                TEXT_PREVIEW_MAX_BYTES,
+                is_cancelled,
+            ) {
+                Ok(prefix) => Some(build_zip_text_outcome(
+                    entry,
+                    node,
+                    home_dir,
+                    classified,
+                    &zip_label,
+                    prefix.bytes,
+                    prefix.truncated,
+                )),
+                Err(crate::zip_extract::ZipPayloadError::Cancelled) => None,
+                Err(err) => {
+                    let meta = build_zip_metadata_with_note(
+                        entry,
+                        Some(node),
+                        None,
+                        home_dir,
+                        Some(format!("Could not preview ZIP entry: {err}")),
+                    );
+                    Some(PreviewOutcome::for_location(
+                        entry.path.clone(),
+                        &zip_label,
+                        Some(node.uncompressed_size),
+                        PreviewPayload::Metadata(meta),
+                    ))
+                }
+            }
+        }
+        PreviewKind::Image { .. } => {
+            match crate::zip_extract::read_entry_bytes_bounded(
+                &mut file,
+                file_len,
+                node,
+                crate::zip_extract::ZIP_IMAGE_PREVIEW_MAX_BYTES,
+                is_cancelled,
+            ) {
+                Ok(bytes) => {
+                    let fallback_meta =
+                        build_zip_metadata_with_note(entry, Some(node), None, home_dir, None);
+                    Some(PreviewOutcome::for_location(
+                        entry.path.clone(),
+                        &zip_label,
+                        Some(node.uncompressed_size),
+                        PreviewPayload::StartImageBytes {
+                            bytes: Arc::from(bytes),
+                            is_svg: is_svg_filename(&entry.name),
+                            fallback_meta,
+                        },
+                    ))
+                }
+                Err(crate::zip_extract::ZipPayloadError::Cancelled) => None,
+                Err(err) => {
+                    let meta = build_zip_metadata_with_note(
+                        entry,
+                        Some(node),
+                        None,
+                        home_dir,
+                        Some(format!("Could not preview ZIP image: {err}")),
+                    );
+                    Some(PreviewOutcome::for_location(
+                        entry.path.clone(),
+                        &zip_label,
+                        Some(node.uncompressed_size),
+                        PreviewPayload::Metadata(meta),
+                    ))
+                }
+            }
+        }
+        PreviewKind::Pdf { .. }
+        | PreviewKind::Video { .. }
+        | PreviewKind::Audio { .. }
+        | PreviewKind::Archive { .. }
+        | PreviewKind::Metadata { .. } => {
+            let meta = build_zip_metadata(entry, Some(node), None, home_dir);
+            Some(PreviewOutcome::for_location(
+                entry.path.clone(),
+                &zip_label,
+                Some(node.uncompressed_size),
+                PreviewPayload::Metadata(meta),
+            ))
+        }
     }
 }
 
