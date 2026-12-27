@@ -325,6 +325,24 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 
 ## Planned Roadmap (In Priority Order)
 
-1. **SSH Follow-ups (As Needed)**
+1. **External Editor Integration & New Empty File Creation**
+   - **Open in Configured Editor (`F4`)**: Mirror the existing `zeropane -> Terminal App…` architecture (`zeropane -> Editor App…`, zero startup scanning, on-demand detection of popular macOS editors such as VS Code, Zed, Cursor, Sublime Text, BBEdit, plus custom `.app` selection via `Choose Other…` and `state.conf` persistence) to open the selected file(s) from `F4`, the `File` menu, and row context menus. Also consider clean handling for terminal-based editors such as Neovim (e.g., launching inside the configured Terminal App).
+   - **New Empty File Creation**: Complement `New Folder` (`⇧⌘N` / `F7`) with an inline `New File` flow (e.g., for creating `.env`, `notes.md`, or config files on the spot) with filename validation, off-UI-thread creation, and automatic selection of the newly created file.
+   - **End-to-End Workflow**: Enable creating an empty file and immediately opening it in the preferred external editor (`New File` → `F4`) without leaving zeropane.
+
+2. **Dual-Pane Layout Shortcuts (Match Opposite Pane & Swap Panes)**
+   - **Match Opposite Pane** *(e.g., `⌘=`)*: Navigate the opposite pane to the active pane's current directory/location so users can quickly duplicate, organize, or branch into nearby subfolders within the same tree.
+   - **Swap Panes** *(e.g., `⌘U`)*: Swap the left and right panes (locations, selections, scroll/sort/history state) in place — useful for both layout organization and mouse ergonomics (such as moving a source pane closer to an adjacent macOS window for external drag-and-drop).
+   - Expose both actions via keyboard shortcuts and the native macOS menu bar, ensuring clean interaction with active Quick Look previews and non-local `Location` types (SSH / `.zip`).
+
+3. **Metadata-Based Directory Comparison (`Compare Directories`)**
+   - **Zero-Extra-I/O Comparison**: Compare the already-loaded file listings of the left and right panes purely by **filename, size, and modified timestamp** — avoiding file reads or hash calculations so comparisons remain instant even across Local ↔ SSH/SFTP panes.
+   - **Auto-Selection for Fast Sync (`F5`)**: Automatically highlight/select entries that exist only on one side or are newer, enabling users to review differences and immediately transfer them with `F5`.
+   - **Open Design & UX Questions (To Be Resolved in OpenSpec)**:
+     - **Directionality & Selection Model**: Decide whether comparison selects differences in the active pane only, selects/highlights both sides simultaneously, or offers a clear way to pick transfer direction (`Left → Right` vs. `Right → Left`) before pressing `F5`.
+     - **Comparison Rules & Edge Cases**: Define timestamp granularity / clock-skew tolerance (especially across local APFS vs. remote SSH/SFTP servers), directory and symlink treatment, and behavior with hidden-files toggle or active quick filters.
+     - **UI Feedback**: Determine whether standard multi-selection plus a status-bar summary is sufficient or whether lightweight visual diff indicators / a dismissible comparison banner are needed.
+
+4. **SSH Follow-ups (As Needed)**
    - **Interactive Authentication Prompts**: Optional `SSH_ASKPASS` support for passwords/passphrases and first-time host-key verification if needed beyond pre-configured non-interactive `~/.ssh/config` setups.
    - **SSH Open in Terminal**: Optional support for opening a remote SSH pane's host and directory directly in the user's configured macOS terminal app.
