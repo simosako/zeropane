@@ -11,9 +11,9 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::fs::DirListing;
 use crate::location::{ParsedSshLocation, RemotePath, SshTarget, normalize_posix_path};
@@ -55,6 +55,12 @@ const SYSTEM_SSH_BIN: &str = "/usr/bin/ssh";
 
 /// Maximum bytes retained in memory from a session's `stderr` stream (8 KiB).
 const MAX_STDERR_BYTES: usize = 8 * 1024;
+
+/// Maximum time to wait for the `stderr` drain thread to reach EOF after `ssh` exits on startup.
+///
+/// Bounded so background helpers (such as `ControlPersist` or `ProxyCommand` children) that keep
+/// the `stderr` pipe open cannot stall startup error reporting indefinitely.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Classification returned by on-demand remote symlink `STAT` resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,45 +282,108 @@ pub fn build_ssh_args(target: &SshTarget) -> Vec<String> {
     args
 }
 
+struct StderrState {
+    bytes: Vec<u8>,
+    finished: bool,
+}
+
+struct StderrDrainFinishGuard {
+    inner: Arc<(Mutex<StderrState>, Condvar)>,
+}
+
+impl Drop for StderrDrainFinishGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.finished = true;
+        cvar.notify_all();
+    }
+}
+
 /// Rolling bounded 8 KiB buffer drained continuously from `ssh`'s `stderr` pipe.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct StderrBuffer {
-    bytes: Arc<Mutex<Vec<u8>>>,
+    inner: Arc<(Mutex<StderrState>, Condvar)>,
 }
 
 impl StderrBuffer {
+    fn empty() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(StderrState {
+                    bytes: Vec::new(),
+                    finished: true,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
     fn spawn_drain(mut stderr: impl Read + Send + 'static) -> Self {
-        let buf = Self::default();
-        let target = Arc::clone(&buf.bytes);
-        let _ = thread::Builder::new()
+        let inner = Arc::new((
+            Mutex::new(StderrState {
+                bytes: Vec::new(),
+                finished: false,
+            }),
+            Condvar::new(),
+        ));
+        let target = Arc::clone(&inner);
+        let spawn_result = thread::Builder::new()
             .name("zeropane-ssh-stderr".to_owned())
             .spawn(move || {
+                let _finish = StderrDrainFinishGuard {
+                    inner: Arc::clone(&target),
+                };
+                let (lock, _) = &*target;
                 let mut chunk = [0u8; 1024];
                 loop {
                     match stderr.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                         Ok(n) => {
-                            if let Ok(mut guard) = target.lock() {
-                                let slice = &chunk[..n];
-                                if guard.len() + slice.len() > MAX_STDERR_BYTES {
-                                    let overflow = (guard.len() + slice.len())
-                                        .saturating_sub(MAX_STDERR_BYTES);
-                                    let drain_len = overflow.min(guard.len());
-                                    guard.drain(..drain_len);
-                                }
-                                let keep = slice.len().min(MAX_STDERR_BYTES);
-                                guard.extend_from_slice(&slice[slice.len() - keep..]);
+                            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                            let slice = &chunk[..n];
+                            if state.bytes.len() + slice.len() > MAX_STDERR_BYTES {
+                                let overflow = (state.bytes.len() + slice.len())
+                                    .saturating_sub(MAX_STDERR_BYTES);
+                                let drain_len = overflow.min(state.bytes.len());
+                                state.bytes.drain(..drain_len);
                             }
+                            let keep = slice.len().min(MAX_STDERR_BYTES);
+                            state.bytes.extend_from_slice(&slice[slice.len() - keep..]);
                         }
                     }
                 }
             });
-        buf
+        if spawn_result.is_err() {
+            let (lock, cvar) = &*inner;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.finished = true;
+            cvar.notify_all();
+        }
+        Self { inner }
+    }
+
+    /// Waits up to `timeout` for the `stderr` drain thread to reach EOF.
+    ///
+    /// Returns `true` if draining finished before `timeout`, or `false` if the pipe stayed open.
+    fn wait_for_drain(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.finished {
+            return true;
+        }
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |state| !state.finished)
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.finished
     }
 
     fn concise_message(&self) -> Option<String> {
-        let guard = self.bytes.lock().ok()?;
-        let text = String::from_utf8_lossy(&guard);
+        let (lock, _) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let text = String::from_utf8_lossy(&guard.bytes);
         extract_concise_ssh_error(&text)
     }
 }
@@ -450,8 +519,7 @@ impl LiveSshSession {
         let stderr = child
             .stderr
             .take()
-            .map(StderrBuffer::spawn_drain)
-            .unwrap_or_default();
+            .map_or_else(StderrBuffer::empty, StderrBuffer::spawn_drain);
 
         let reader = BufReader::new(stdout);
         let writer = BufWriter::new(stdin);
@@ -461,8 +529,7 @@ impl LiveSshSession {
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                // Allow stderr drain thread a brief moment to collect final diagnostics if ssh exited.
-                thread::sleep(std::time::Duration::from_millis(15));
+                let _ = stderr.wait_for_drain(STDERR_DRAIN_TIMEOUT);
                 let reason = stderr
                     .concise_message()
                     .unwrap_or_else(|| err.display_message());
@@ -473,8 +540,10 @@ impl LiveSshSession {
         let remote_home = match client.realpath(".") {
             Ok(home) => normalize_posix_path(&home),
             Err(err) => {
+                drop(client);
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stderr.wait_for_drain(STDERR_DRAIN_TIMEOUT);
                 let reason = stderr
                     .concise_message()
                     .unwrap_or_else(|| err.display_message());
@@ -2257,5 +2326,115 @@ mod tests {
                 SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL,
             )]
         );
+    }
+
+    #[test]
+    fn stderr_buffer_empty_wait_returns_immediately() {
+        let buf = StderrBuffer::empty();
+        assert!(buf.wait_for_drain(Duration::from_secs(5)));
+        assert_eq!(buf.concise_message(), None);
+    }
+
+    #[test]
+    fn stderr_buffer_wait_for_drain_captures_delayed_output_before_eof() {
+        struct GatedReader {
+            gate: std::sync::mpsc::Receiver<()>,
+            payload: &'static [u8],
+            sent: bool,
+        }
+
+        impl Read for GatedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.sent {
+                    return Ok(0);
+                }
+                let _ = self.gate.recv();
+                let len = self.payload.len().min(buf.len());
+                buf[..len].copy_from_slice(&self.payload[..len]);
+                self.sent = true;
+                Ok(len)
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let buf = StderrBuffer::spawn_drain(GatedReader {
+            gate: rx,
+            payload: b"Banner line\nPermission denied (publickey).\n",
+            sent: false,
+        });
+
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            let _ = tx.send(());
+        });
+
+        assert!(buf.wait_for_drain(Duration::from_millis(500)));
+        assert_eq!(
+            buf.concise_message().as_deref(),
+            Some("Permission denied (publickey).")
+        );
+        releaser.join().expect("releaser joined");
+    }
+
+    #[test]
+    fn stderr_buffer_wait_for_drain_times_out_when_pipe_stays_open() {
+        struct HangingAfterChunkReader {
+            first_chunk: Option<&'static [u8]>,
+            release: std::sync::mpsc::Receiver<()>,
+            first_chunk_delivered: Option<std::sync::mpsc::Sender<()>>,
+        }
+
+        impl Read for HangingAfterChunkReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(chunk) = self.first_chunk.take() {
+                    let len = chunk.len().min(buf.len());
+                    buf[..len].copy_from_slice(&chunk[..len]);
+                    return Ok(len);
+                }
+                if let Some(notify) = self.first_chunk_delivered.take() {
+                    let _ = notify.send(());
+                }
+                let _ = self.release.recv();
+                Ok(0)
+            }
+        }
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (delivered_tx, delivered_rx) = std::sync::mpsc::channel();
+        let buf = StderrBuffer::spawn_drain(HangingAfterChunkReader {
+            first_chunk: Some(b"Connection closed by remote host\n"),
+            release: release_rx,
+            first_chunk_delivered: Some(delivered_tx),
+        });
+
+        delivered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first stderr chunk should be read");
+
+        assert!(!buf.wait_for_drain(Duration::from_millis(25)));
+        assert_eq!(
+            buf.concise_message().as_deref(),
+            Some("Connection closed by remote host")
+        );
+
+        let _ = release_tx.send(());
+        assert!(buf.wait_for_drain(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn stderr_buffer_retains_rolling_tail_within_max_bytes() {
+        let mut data = vec![b'x'; MAX_STDERR_BYTES + 128];
+        let tail = b"\nPermission denied (publickey).\n";
+        data.extend_from_slice(tail);
+
+        let buf = StderrBuffer::spawn_drain(std::io::Cursor::new(data));
+        assert!(buf.wait_for_drain(Duration::from_secs(2)));
+        assert_eq!(
+            buf.concise_message().as_deref(),
+            Some("Permission denied (publickey).")
+        );
+        let (lock, _) = &*buf.inner;
+        let state = lock.lock().expect("stderr state");
+        assert!(state.bytes.len() <= MAX_STDERR_BYTES);
     }
 }
