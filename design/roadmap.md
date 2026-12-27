@@ -15,6 +15,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
   - Opposite-pane Quick Look toggle: `Space` (with `⌥Z` line wrap toggle, `←`/`→` PDF paging & media seek, `⇧Space` media play/pause)
   - Remote SSH/SFTP connection: `⌘K` (Connect to Server popover) and `ssh://` inline path navigation
   - Cross-pane operations: `F5` (Copy to opposite pane), `F6` (Move to opposite pane), `F8` / `⌘⌫` (Move to macOS Trash locally; confirmed permanent delete on SSH remotes), standard macOS clipboard workflow (`⌘C` / `⌘V` / `⌥⌘V`), plus native in-app and external macOS drag-and-drop.
+  - Dual-pane layout & creation: `⌘U` (Swap Panes in place with zero I/O), `⇧⌘U` (Match Opposite Pane to active location), `F4` (Open in configured Editor), and `⌥⌘N` / `⇧F4` (New File).
 - **Lightweight First**:
   - Enforce `#![deny(unsafe_code)]` across the crate (confining required macOS FFI such as Darwin `clonefile(2)` / `renamex_np(2)` syscalls and `QLThumbnailGenerator` to small, well-tested FFI boundary modules) and keep dependencies minimal.
   - Use `El::virtual_rows` for directory lists and large previews so large folders and files remain fast and low-memory.
@@ -323,19 +324,45 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 
 ---
 
+## Completed Changes (v0.5.2)
+
+### Change 41: `harden-remote-entry-names` *(v0.5.2 — Completed & Archived)*
+**Goal**: Treat remote SFTP directory listings as untrusted input to prevent path traversal and symlink-overwrite attacks during remote browsing and transfers.
+- Validated every SFTP directory entry name as a single non-empty POSIX path component (rejecting `.`, `..`, `/`, and NUL bytes) across pane listings, recursive downloads, recursive remote-to-remote copies, and recursive remote deletion, failing closed while keeping the SSH session cached.
+- Added defense-in-depth child-name checks in recursive transfer workers and switched local downloads (`O_CREAT | O_EXCL`) and remote-to-remote destinations (`SSH_FXF_CREAT | SSH_FXF_EXCL`) to exclusive file creation.
+
+### Maintenance: Rune Bump, Devtools Gating, and Ops Hardening *(v0.5.2 — Completed)*
+- Bumped pinned `simosako/rune` onto upstream `611e6fb189` (`0e22b731c6`), retiring fork patches for `#11989` and `#11902` (leaving only `#12117` in [`design/rune-patches.md`](rune-patches.md)).
+- Gated devtools scenes and headless CLI detection, replaced the fixed SSH stderr drain sleep with a bounded condvar wait, shared `TempPathGuard` across staging overwrite paths, and added OGP images.
+
+---
+
+## Completed Changes (v0.5.3)
+
+*(Note: `v0.5.3` also optimized GitHub Actions CI/release workflows by skipping non-code paths, fixing `actionlint` warnings, parallelizing `arm64`/`x86_64` builds, and removing the duplicate test job.)*
+
+### Change 42: `external-editor-and-new-file` *(v0.5.3 — Completed & Archived)*
+**Goal**: Complete everyday editing workflows by creating empty files in place and opening local files or folders directly in a configured macOS editor without leaving zeropane.
+- Added `src/editor.rs` mirroring the zero-startup-scan `Terminal App…` architecture (`zeropane -> Editor App…`, curated GUI editor catalog covering `Visual Studio Code`, `Cursor`, `Zed`, `Sublime Text`, `BBEdit`, `CotEditor`, `Nova`, `Xcode`, `Windsurf`, and `TextEdit`, custom `.app` selection via `Choose Other…`, and atomic `editor_app=` persistence in `state.conf`).
+- Wired `F4` (`File -> Open in <Editor>` / `Open in Editor…`, context menus, and `[F4] Edit` status-bar hint) to launch selected local files or regular directories off the UI thread via `/usr/bin/open -a`, auto-opening the picker when unconfigured and launching pending targets immediately upon selection.
+- Added inline `New File` creation (`⌥⌘N` / `⇧F4`, `File -> New File`, and writable pane background context menus) across local panes (`O_CREAT | O_EXCL` with non-destructive `UndoEntry::CreateFile` allowing `⌘Z` removal only for still-empty 0-byte regular files) and remote SSH panes (SFTP exclusive upload, no local undo), auto-selecting the new file and refusing read-only `.zip` panes.
+
+---
+
+## Completed Changes (Unreleased / Post-v0.5.3)
+
+### Change 43: `dual-pane-layout-shortcuts` *(Unreleased — Completed & Archived)*
+**Goal**: Fast, JIS/US-friendly dual-pane layout alignment and swapping with zero extra I/O or background polling.
+- Added **Swap Panes** (`⌘U`, `View -> Swap Panes`) to exchange the left and right panes instantaneously in memory (zero disk/network I/O for already-loaded panes) across `Local`, `SSH`, and virtual `.zip` locations — preserving entries, selection, scroll offset, sort order, quick filter state, history stacks, and completed directory sizes while keeping active keyboard focus on the same physical side and closing any open Quick Look preview first.
+- Handled in-flight background work safely during swaps by cancelling pane size jobs without discarding completed sizes, re-dispatching in-flight directory loads/refreshes and mid-handshake SSH connects onto their swapped side with `load_gen` fencing on both panes, flipping active batch-transfer `source_pane` references, synchronizing FSEvents watchers, and keeping persisted local fallback paths and per-pane sort settings aligned.
+- Added **Match Opposite Pane** (`⇧⌘U`, `View -> Match Opposite Pane`) to navigate the opposite pane to the active pane's location (`Local`, `SSH`, or `.zip`) off the UI thread — closing Quick Look first, preserving active focus and opposite-pane sort order, recording Back history, clearing opposite-pane quick filter, selecting the active non-parent entry when present, reusing active SSH sessions / cached `.zip` indexes, and no-oping cleanly when already matched or when the active pane is in an error state.
+- Exposed both actions in the native macOS `View` menu with `keys_first` shortcuts (identical ergonomics on JIS and US layouts), yielding cleanly to focused inline text inputs and modal confirmation banners.
+
+---
+
 ## Planned Roadmap (In Priority Order)
 
-1. **External Editor Integration & New Empty File Creation**
-   - **Open in Configured Editor (`F4`)**: Mirror the existing `zeropane -> Terminal App…` architecture (`zeropane -> Editor App…`, zero startup scanning, on-demand detection of popular macOS editors such as VS Code, Zed, Cursor, Sublime Text, BBEdit, plus custom `.app` selection via `Choose Other…` and `state.conf` persistence) to open the selected file(s) from `F4`, the `File` menu, and row context menus. Also consider clean handling for terminal-based editors such as Neovim (e.g., launching inside the configured Terminal App).
-   - **New Empty File Creation**: Complement `New Folder` (`⇧⌘N` / `F7`) with an inline `New File` flow (e.g., for creating `.env`, `notes.md`, or config files on the spot) with filename validation, off-UI-thread creation, and automatic selection of the newly created file.
-   - **End-to-End Workflow**: Enable creating an empty file and immediately opening it in the preferred external editor (`New File` → `F4`) without leaving zeropane.
-
-2. **Dual-Pane Layout Shortcuts (Match Opposite Pane & Swap Panes)**
-   - **Match Opposite Pane** *(e.g., `⌘=`)*: Navigate the opposite pane to the active pane's current directory/location so users can quickly duplicate, organize, or branch into nearby subfolders within the same tree.
-   - **Swap Panes** *(e.g., `⌘U`)*: Swap the left and right panes (locations, selections, scroll/sort/history state) in place — useful for both layout organization and mouse ergonomics (such as moving a source pane closer to an adjacent macOS window for external drag-and-drop).
-   - Expose both actions via keyboard shortcuts and the native macOS menu bar, ensuring clean interaction with active Quick Look previews and non-local `Location` types (SSH / `.zip`).
-
-3. **Metadata-Based Directory Comparison (`Compare Directories`)**
+1. **Metadata-Based Directory Comparison (`Compare Directories`)**
    - **Zero-Extra-I/O Comparison**: Compare the already-loaded file listings of the left and right panes purely by **filename, size, and modified timestamp** — avoiding file reads or hash calculations so comparisons remain instant even across Local ↔ SSH/SFTP panes.
    - **Auto-Selection for Fast Sync (`F5`)**: Automatically highlight/select entries that exist only on one side or are newer, enabling users to review differences and immediately transfer them with `F5`.
    - **Open Design & UX Questions (To Be Resolved in OpenSpec)**:
@@ -343,6 +370,6 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
      - **Comparison Rules & Edge Cases**: Define timestamp granularity / clock-skew tolerance (especially across local APFS vs. remote SSH/SFTP servers), directory and symlink treatment, and behavior with hidden-files toggle or active quick filters.
      - **UI Feedback**: Determine whether standard multi-selection plus a status-bar summary is sufficient or whether lightweight visual diff indicators / a dismissible comparison banner are needed.
 
-4. **SSH Follow-ups (As Needed)**
+2. **SSH Follow-ups (As Needed)**
    - **Interactive Authentication Prompts**: Optional `SSH_ASKPASS` support for passwords/passphrases and first-time host-key verification if needed beyond pre-configured non-interactive `~/.ssh/config` setups.
    - **SSH Open in Terminal**: Optional support for opening a remote SSH pane's host and directory directly in the user's configured macOS terminal app.
