@@ -32,7 +32,7 @@ jobs:
       sha256_x86_64: ${{ steps.release-meta.outputs.sha256_x86_64 }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable toolchain with macOS targets
         uses: dtolnay/rust-toolchain@stable
@@ -139,7 +139,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
@@ -150,7 +150,7 @@ jobs:
 
       - name: Upload dry-run workflow artifacts
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zeropane-macos-${{ inputs.arch || 'all' }}
           path: |
@@ -175,12 +175,12 @@ jobs:
           fi
 
       - name: Checkout zeropane (for Cask renderer)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: zeropane
 
       - name: Checkout simosako/homebrew-tap
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: simosako/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
