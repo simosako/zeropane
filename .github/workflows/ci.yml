@@ -31,7 +31,8 @@ env:
 jobs:
   check:
     name: Format, Clippy, and Test (macOS)
-    runs-on: macos-15
+    # Use macos-15-intel to avoid macos-15 arm64 capacity timeouts (deprecated Aug 2027).
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
