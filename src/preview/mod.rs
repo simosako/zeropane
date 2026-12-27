@@ -29,16 +29,20 @@ use crate::dir_size::DirSizeResult;
 use crate::fs::{self as zfs, DirEntry, EntryKind};
 use crate::location::Location;
 use crate::pane::PaneSide;
+use crate::ssh::session::{RemoteFsBackend, RemoteFsError};
 
 use media::{load_image_handoff, load_media_preview, load_pdf_preview};
 use rich::{
-    load_ansi_log_preview, load_diff_preview, load_markdown_preview, load_mermaid_preview,
-    load_text_or_binary_preview, write_diff_summary,
+    build_remote_text_outcome, load_ansi_log_preview, load_diff_preview, load_markdown_preview,
+    load_mermaid_preview, load_text_or_binary_preview, write_diff_summary,
 };
 use zip::load_zip_preview;
 
 /// Maximum bytes read from a text or source code file for Quick Look preview (256 KiB).
-const TEXT_PREVIEW_MAX_BYTES: usize = 256 * 1024;
+pub const TEXT_PREVIEW_MAX_BYTES: usize = 256 * 1024;
+
+/// Maximum remote image size downloaded into memory for Quick Look preview (4 MiB).
+pub const REMOTE_IMAGE_PREVIEW_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum UTF-8 bytes rendered on a single code line before truncating with `…`.
 const MAX_LINE_BYTES: usize = 1024;
@@ -707,9 +711,7 @@ impl PreviewState {
     pub fn loading_for_entry(target_pane: PaneSide, entry: &DirEntry, revision: u64) -> Self {
         let kind_label = match entry.as_local_path() {
             Some(path) => classify_path(path, entry.kind).label().to_owned(),
-            None => classify_path(Path::new(&entry.name), entry.kind)
-                .label()
-                .to_owned(),
+            None => remote_entry_kind_label(entry),
         };
         Self {
             target_pane,
@@ -728,57 +730,35 @@ impl PreviewState {
     /// macOS `QLThumbnailGenerator` requests).
     #[must_use]
     pub fn remote_metadata(target_pane: PaneSide, entry: &DirEntry, revision: u64) -> Self {
-        let kind_label = if entry.kind == EntryKind::Parent {
-            "Parent Folder".to_owned()
-        } else if entry.is_symlink {
-            "Remote Symbolic Link".to_owned()
-        } else if entry.kind == EntryKind::Directory {
-            "Remote Folder".to_owned()
+        let note = if is_remote_oversized_image(entry) {
+            Some(remote_oversized_image_note())
         } else {
-            let base = classify_path(Path::new(&entry.name), EntryKind::File).label();
-            format!("Remote {base}")
+            Some(
+                "Remote SSH preview is metadata-only for this entry (no remote file bytes downloaded)."
+                    .to_owned(),
+            )
         };
-        let size_label = match entry.size_bytes {
-            Some(bytes) => format!(
-                "{} ({} bytes)",
-                zfs::format_bytes(bytes),
-                format_thousands(bytes)
-            ),
-            None => "--".to_owned(),
-        };
-        let permissions_label = entry
-            .mode
-            .map(zfs::format_posix_permissions)
-            .unwrap_or_else(|| "--".to_owned());
-        let modified_label = if entry.modified_label.is_empty() {
-            "--".to_owned()
-        } else {
-            entry.modified_label.clone()
-        };
-        let display_path = entry.path.to_editor_string();
-        let note = Some(
-            "Remote SSH preview is metadata-only in read-only mode (no remote file bytes downloaded)."
-                .to_owned(),
-        );
+        Self::remote_metadata_with_note(target_pane, entry, revision, note)
+    }
+
+    /// Builds a zero-download remote metadata Quick Look state with a caller-supplied notice.
+    #[must_use]
+    pub fn remote_metadata_with_note(
+        target_pane: PaneSide,
+        entry: &DirEntry,
+        revision: u64,
+        note: Option<String>,
+    ) -> Self {
+        let meta = build_remote_metadata(entry, None, entry.size_bytes, note);
+        let kind_label = meta.kind_label.clone();
         Self {
             target_pane,
             source_path: entry.path.clone(),
             entry_name: entry.name.clone(),
             entry_kind: entry.kind,
             file_size: entry.size_bytes,
-            kind_label: kind_label.clone(),
-            content: PreviewContent::Metadata(MetadataPreview {
-                kind_label,
-                size_label,
-                dir_size: DirSizeDisplay::None,
-                modified_label,
-                permissions_label,
-                item_count_label: None,
-                display_path,
-                note,
-                thumbnail_eligible: false,
-                thumbnail: None,
-            }),
+            kind_label,
+            content: PreviewContent::Metadata(meta),
             revision,
         }
     }
@@ -902,10 +882,10 @@ impl PreviewState {
     }
 }
 
-/// Off-thread preview work result delivered via `rune::Latest<PreviewOutcome>`.
+/// Off-thread preview work result delivered to the UI thread for both local and remote entries.
 #[derive(Clone, Debug)]
 pub struct PreviewOutcome {
-    pub path: PathBuf,
+    pub path: Location,
     pub kind_label: String,
     pub file_size: Option<u64>,
     pub payload: PreviewPayload,
@@ -913,8 +893,22 @@ pub struct PreviewOutcome {
 
 impl PreviewOutcome {
     fn new(path: &Path, kind_label: &str, file_size: Option<u64>, payload: PreviewPayload) -> Self {
+        Self::for_location(
+            Location::Local(path.to_path_buf()),
+            kind_label,
+            file_size,
+            payload,
+        )
+    }
+
+    pub(crate) fn for_location(
+        path: Location,
+        kind_label: &str,
+        file_size: Option<u64>,
+        payload: PreviewPayload,
+    ) -> Self {
         Self {
-            path: path.to_path_buf(),
+            path,
             kind_label: kind_label.to_owned(),
             file_size,
             payload,
@@ -923,6 +917,15 @@ impl PreviewOutcome {
 
     fn error(path: &Path, kind_label: &str, file_size: Option<u64>, message: String) -> Self {
         Self::new(path, kind_label, file_size, PreviewPayload::Error(message))
+    }
+
+    pub(crate) fn error_for_location(
+        path: Location,
+        kind_label: &str,
+        file_size: Option<u64>,
+        message: String,
+    ) -> Self {
+        Self::for_location(path, kind_label, file_size, PreviewPayload::Error(message))
     }
 
     fn metadata_fallback(
@@ -951,11 +954,287 @@ pub enum PreviewPayload {
     StartImage {
         fallback_meta: MetadataPreview,
     },
+    /// Signals the UI thread to decode bounded remote image bytes directly in memory via
+    /// `ImageCache` without writing any temporary files to local disk.
+    StartImageBytes {
+        bytes: Arc<[u8]>,
+        is_svg: bool,
+        fallback_meta: MetadataPreview,
+    },
     Pdf(Box<PdfLoaded>),
     Media(Box<MediaLoaded>),
     Archive(ArchivePreview),
     Metadata(MetadataPreview),
     Error(String),
+}
+
+/// Human-readable kind label for a remote SSH entry derived purely from `DirEntry` fields.
+#[must_use]
+pub fn remote_entry_kind_label(entry: &DirEntry) -> String {
+    if entry.kind == EntryKind::Parent {
+        "Parent Folder".to_owned()
+    } else if entry.is_symlink {
+        "Remote Symbolic Link".to_owned()
+    } else if entry.kind == EntryKind::Directory {
+        "Remote Folder".to_owned()
+    } else {
+        let base = classify_path(Path::new(&entry.name), EntryKind::File).label();
+        format!("Remote {base}")
+    }
+}
+
+/// Builds a structured [`MetadataPreview`] for a remote SSH entry using only in-memory fields
+/// (never triggering local disk I/O, recursive remote size traversal, or `QLThumbnailGenerator`).
+#[must_use]
+pub fn build_remote_metadata(
+    entry: &DirEntry,
+    kind_label_override: Option<&str>,
+    file_size_override: Option<u64>,
+    note: Option<String>,
+) -> MetadataPreview {
+    let kind_label = kind_label_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| remote_entry_kind_label(entry));
+    let size_label = match file_size_override {
+        Some(bytes) => format!(
+            "{} ({} bytes)",
+            zfs::format_bytes(bytes),
+            format_thousands(bytes)
+        ),
+        None => "--".to_owned(),
+    };
+    let permissions_label = entry
+        .mode
+        .map(zfs::format_posix_permissions)
+        .unwrap_or_else(|| "--".to_owned());
+    let modified_label = if entry.modified_label.is_empty() {
+        "--".to_owned()
+    } else {
+        entry.modified_label.clone()
+    };
+    MetadataPreview {
+        kind_label,
+        size_label,
+        dir_size: DirSizeDisplay::None,
+        modified_label,
+        permissions_label,
+        item_count_label: None,
+        display_path: entry.path.to_editor_string(),
+        note,
+        thumbnail_eligible: false,
+        thumbnail: None,
+    }
+}
+
+/// Concise notice displayed when an automatic remote image preview exceeds the `4 MiB` cap.
+#[must_use]
+pub fn remote_oversized_image_note() -> String {
+    "Remote image exceeds the 4 MiB quick preview limit — automatic preview download skipped."
+        .to_owned()
+}
+
+/// Returns `true` when `entry` is a remote image whose already-known size exceeds `4 MiB`.
+#[must_use]
+pub fn is_remote_oversized_image(entry: &DirEntry) -> bool {
+    entry.is_remote()
+        && entry.kind == EntryKind::File
+        && !entry.is_symlink
+        && matches!(
+            classify_path(Path::new(&entry.name), EntryKind::File),
+            PreviewKind::Image { .. }
+        )
+        && entry
+            .size_bytes
+            .is_some_and(|sz| sz > REMOTE_IMAGE_PREVIEW_MAX_BYTES as u64)
+}
+
+/// Returns `true` when `entry` is eligible for a bounded on-demand SFTP Quick Look content fetch.
+///
+/// Remote directories, `..`, unactivated symlinks, video, audio, PDF, ZIP archives, unsupported
+/// binaries, and images already known to exceed `4 MiB` return `false` so they render immediately
+/// as zero-download metadata cards without debounce or SFTP RPCs.
+#[must_use]
+pub fn is_remote_preview_fetchable(entry: &DirEntry) -> bool {
+    if !entry.is_remote() || entry.kind != EntryKind::File || entry.is_symlink {
+        return false;
+    }
+    match classify_path(Path::new(&entry.name), EntryKind::File) {
+        PreviewKind::Code { .. }
+        | PreviewKind::Markdown { .. }
+        | PreviewKind::Mermaid { .. }
+        | PreviewKind::Diff { .. }
+        | PreviewKind::AnsiLog { .. }
+        | PreviewKind::PlainText { .. } => true,
+        PreviewKind::Image { .. } => entry
+            .size_bytes
+            .is_none_or(|sz| sz <= REMOTE_IMAGE_PREVIEW_MAX_BYTES as u64),
+        PreviewKind::Pdf { .. }
+        | PreviewKind::Video { .. }
+        | PreviewKind::Audio { .. }
+        | PreviewKind::Archive { .. }
+        | PreviewKind::Metadata { .. } => false,
+    }
+}
+
+fn is_svg_filename(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
+}
+
+/// Runs off the UI thread to fetch and prepare a strictly size-capped Quick Look preview for a
+/// remote SSH entry via [`RemoteFsBackend::read_file_prefix`].
+///
+/// Returns `None` if the read was cancelled cooperatively before completing.
+#[must_use]
+pub fn load_remote_preview(
+    backend: &dyn RemoteFsBackend,
+    entry: &DirEntry,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> Option<PreviewOutcome> {
+    if is_cancelled() {
+        return None;
+    }
+    let Location::Ssh(remote_path) = &entry.path else {
+        return None;
+    };
+    let classified = classify_path(Path::new(&entry.name), entry.kind);
+    let remote_label = remote_entry_kind_label(entry);
+
+    if entry.kind != EntryKind::File || entry.is_symlink {
+        let meta = build_remote_metadata(
+            entry,
+            Some(&remote_label),
+            entry.size_bytes,
+            Some(
+                "Remote SSH preview is metadata-only for this entry (no remote file bytes downloaded)."
+                    .to_owned(),
+            ),
+        );
+        return Some(PreviewOutcome::for_location(
+            entry.path.clone(),
+            &remote_label,
+            entry.size_bytes,
+            PreviewPayload::Metadata(meta),
+        ));
+    }
+
+    match classified {
+        PreviewKind::Code { .. }
+        | PreviewKind::Markdown { .. }
+        | PreviewKind::Mermaid { .. }
+        | PreviewKind::Diff { .. }
+        | PreviewKind::AnsiLog { .. }
+        | PreviewKind::PlainText { .. } => {
+            match backend.read_file_prefix(remote_path, TEXT_PREVIEW_MAX_BYTES, false, is_cancelled)
+            {
+                Ok(read) => Some(build_remote_text_outcome(
+                    entry,
+                    classified,
+                    &remote_label,
+                    read.bytes,
+                    read.total_size,
+                    read.truncated,
+                )),
+                Err(RemoteFsError::Cancelled) => None,
+                Err(RemoteFsError::Message(err)) => Some(PreviewOutcome::error_for_location(
+                    entry.path.clone(),
+                    &remote_label,
+                    entry.size_bytes,
+                    err,
+                )),
+            }
+        }
+        PreviewKind::Image { .. } => {
+            if entry
+                .size_bytes
+                .is_some_and(|sz| sz > REMOTE_IMAGE_PREVIEW_MAX_BYTES as u64)
+            {
+                let meta = build_remote_metadata(
+                    entry,
+                    Some(&remote_label),
+                    entry.size_bytes,
+                    Some(remote_oversized_image_note()),
+                );
+                return Some(PreviewOutcome::for_location(
+                    entry.path.clone(),
+                    &remote_label,
+                    entry.size_bytes,
+                    PreviewPayload::Metadata(meta),
+                ));
+            }
+
+            match backend.read_file_prefix(
+                remote_path,
+                REMOTE_IMAGE_PREVIEW_MAX_BYTES,
+                true,
+                is_cancelled,
+            ) {
+                Ok(read) if read.truncated => {
+                    let size = read.total_size.or(entry.size_bytes);
+                    let meta = build_remote_metadata(
+                        entry,
+                        Some(&remote_label),
+                        size,
+                        Some(remote_oversized_image_note()),
+                    );
+                    Some(PreviewOutcome::for_location(
+                        entry.path.clone(),
+                        &remote_label,
+                        size,
+                        PreviewPayload::Metadata(meta),
+                    ))
+                }
+                Ok(read) => {
+                    let size = read
+                        .total_size
+                        .or(entry.size_bytes)
+                        .or(Some(read.bytes.len() as u64));
+                    let fallback_meta =
+                        build_remote_metadata(entry, Some(&remote_label), size, None);
+                    Some(PreviewOutcome::for_location(
+                        entry.path.clone(),
+                        &remote_label,
+                        size,
+                        PreviewPayload::StartImageBytes {
+                            bytes: Arc::from(read.bytes),
+                            is_svg: is_svg_filename(&entry.name),
+                            fallback_meta,
+                        },
+                    ))
+                }
+                Err(RemoteFsError::Cancelled) => None,
+                Err(RemoteFsError::Message(err)) => Some(PreviewOutcome::error_for_location(
+                    entry.path.clone(),
+                    &remote_label,
+                    entry.size_bytes,
+                    err,
+                )),
+            }
+        }
+        PreviewKind::Pdf { .. }
+        | PreviewKind::Video { .. }
+        | PreviewKind::Audio { .. }
+        | PreviewKind::Archive { .. }
+        | PreviewKind::Metadata { .. } => {
+            let meta = build_remote_metadata(
+                entry,
+                Some(&remote_label),
+                entry.size_bytes,
+                Some(
+                    "Remote SSH preview is metadata-only for this entry (no remote file bytes downloaded)."
+                        .to_owned(),
+                ),
+            );
+            Some(PreviewOutcome::for_location(
+                entry.path.clone(),
+                &remote_label,
+                entry.size_bytes,
+                PreviewPayload::Metadata(meta),
+            ))
+        }
+    }
 }
 
 /// Runs off the UI thread to build the preview outcome for a selected entry.

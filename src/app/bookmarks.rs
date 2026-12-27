@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use rune::Tx;
 
 use crate::fs;
-use crate::pane::PaneSide;
+use crate::location::Location;
+use crate::pane::{PaneLoadState, PaneSide};
 use crate::state_store::MAX_BOOKMARKS;
 
 use super::{AppState, same_directory};
@@ -122,10 +123,12 @@ pub struct BookmarksPopoverState {
 }
 
 impl AppState {
-    /// Opens a directory selected from the macOS Dock right-click menu in the left pane,
-    /// bringing the window to the front (or reopening it from closed standby) while preserving
-    /// the right pane and deferring navigation during an active transfer or conflict prompt.
-    pub fn open_dock_bookmark(&mut self, path: PathBuf, tx: &mut Tx) -> bool {
+    /// Opens a local or remote SSH directory selected from the macOS Dock right-click menu in the
+    /// left pane, bringing the window to the front (or reopening it from closed standby) while
+    /// preserving the right pane and deferring navigation during an active transfer or conflict
+    /// prompt.
+    pub fn open_dock_bookmark(&mut self, target: impl Into<Location>, tx: &mut Tx) -> bool {
+        let target = target.into();
         let was_closed = self.window_closed;
         if was_closed {
             self.window_closed = false;
@@ -156,37 +159,44 @@ impl AppState {
         }
         tx.blur();
 
-        if !path.is_dir() {
+        if let Some(path) = target.as_local_path()
+            && !path.is_dir()
+        {
             if was_closed {
                 self.refresh_pane_quietly(PaneSide::Left, tx);
             }
-            let display = fs::abbreviate_home(&path, self.home_dir.as_deref());
+            let display = fs::abbreviate_home(path, self.home_dir.as_deref());
             self.status_notice = Some(format!("Folder not found: {display}"));
             return false;
         }
 
         self.set_active_pane(PaneSide::Left);
-        self.navigate_pane(PaneSide::Left, path, None);
+        self.navigate_pane(PaneSide::Left, target, None);
         true
     }
 
-    /// Returns `true` if the active pane's current directory is bookmarked without touching the
-    /// filesystem on the UI thread.
+    /// Returns `true` if the active pane's current local or remote SSH directory is bookmarked
+    /// without touching the filesystem or network on the UI thread.
     #[must_use]
     pub fn is_active_dir_bookmarked(&self) -> bool {
         let pane = self.active_pane();
-        let Some(cwd) = pane.local_cwd() else {
-            return false;
-        };
-        if self.bookmarks.iter().any(|saved| saved == cwd) {
-            return true;
+        match &pane.cwd {
+            Location::Local(cwd) => {
+                if self.bookmarks.iter().any(|saved| saved == cwd) {
+                    return true;
+                }
+                let Some(canon_cwd) = pane.canonical_cwd.as_deref() else {
+                    return false;
+                };
+                self.canonical_bookmarks
+                    .iter()
+                    .any(|canon| canon.as_deref() == Some(canon_cwd))
+            }
+            Location::Ssh(remote) => self
+                .bookmarks
+                .iter()
+                .any(|saved| saved.as_ssh() == Some(remote)),
         }
-        let Some(canon_cwd) = pane.canonical_cwd.as_deref() else {
-            return false;
-        };
-        self.canonical_bookmarks
-            .iter()
-            .any(|canon| canon.as_deref() == Some(canon_cwd))
     }
 
     /// Resolves currently available macOS Quick Access directories.
@@ -285,44 +295,57 @@ impl AppState {
                 return false;
             };
             if let Some(qa) = pop.quick_access.get(index) {
-                Some(qa.path.clone())
+                Some(Location::Local(qa.path.clone()))
             } else {
                 let bm_idx = index.saturating_sub(pop.quick_access.len());
                 self.bookmarks.get(bm_idx).cloned()
             }
         };
-        let Some(path) = target else {
+        let Some(location) = target else {
             return false;
         };
         self.dismiss_transient_ui(tx);
         tx.blur();
         let side = self.active;
-        self.navigate_pane(side, path, None);
+        self.navigate_pane(side, location, None);
         true
     }
 
-    /// Adds or removes the active pane's current directory from user bookmarks (`⌘D`).
+    /// Adds or removes the active pane's current local or readable remote SSH directory from user
+    /// bookmarks (`⌘D`).
     pub fn toggle_bookmark_active(&mut self, _tx: &mut Tx) -> bool {
         if self.window_closed || self.has_modal_banner() {
             return false;
         }
-        let Some(cwd) = self.active_pane().local_cwd().map(Path::to_path_buf) else {
-            self.status_notice = Some("Bookmarks are only available for local folders".to_owned());
-            return false;
+        let pane = self.active_pane();
+        let cwd = pane.cwd.clone();
+        let canon_cwd = pane.canonical_cwd.clone();
+        let is_ready = pane.load_state == PaneLoadState::Ready;
+        let label = cwd.bookmark_title();
+
+        let existing_pos = match &cwd {
+            Location::Local(local_cwd) => self
+                .bookmarks
+                .iter()
+                .position(|b| b == local_cwd)
+                .or_else(|| {
+                    let target_canon = canon_cwd.as_deref()?;
+                    self.canonical_bookmarks
+                        .iter()
+                        .position(|saved| saved.as_deref() == Some(target_canon))
+                })
+                .or_else(|| {
+                    self.bookmarks.iter().position(|b| {
+                        b.as_local_path()
+                            .is_some_and(|saved_local| same_directory(saved_local, local_cwd))
+                    })
+                }),
+            Location::Ssh(remote) => self
+                .bookmarks
+                .iter()
+                .position(|b| b.as_ssh() == Some(remote)),
         };
-        let canon_cwd = self.active_pane().canonical_cwd.clone();
-        let label = fs::dir_title(&cwd);
-        let existing_pos = self
-            .bookmarks
-            .iter()
-            .position(|b| b == &cwd)
-            .or_else(|| {
-                let target_canon = canon_cwd.as_deref()?;
-                self.canonical_bookmarks
-                    .iter()
-                    .position(|saved| saved.as_deref() == Some(target_canon))
-            })
-            .or_else(|| self.bookmarks.iter().position(|b| same_directory(b, &cwd)));
+
         if let Some(pos) = existing_pos {
             self.bookmarks.remove(pos);
             if pos < self.canonical_bookmarks.len() {
@@ -334,11 +357,23 @@ impl AppState {
             self.sync_native_menus();
             return true;
         }
+
+        if !is_ready {
+            self.status_notice = Some("Cannot bookmark an unreadable directory".to_owned());
+            return false;
+        }
+
         if self.bookmarks.len() >= MAX_BOOKMARKS {
             self.status_notice = Some(format!("Bookmark limit reached ({MAX_BOOKMARKS})"));
             return false;
         }
-        let canon = canon_cwd.or_else(|| std::fs::canonicalize(&cwd).ok());
+
+        let canon = match &cwd {
+            Location::Local(local_cwd) => {
+                canon_cwd.or_else(|| std::fs::canonicalize(local_cwd).ok())
+            }
+            Location::Ssh(_) => None,
+        };
         self.bookmarks.push(cwd);
         self.canonical_bookmarks.push(canon);
         self.clamp_popover_selection();
@@ -357,7 +392,7 @@ impl AppState {
         if bookmark_index < self.canonical_bookmarks.len() {
             self.canonical_bookmarks.remove(bookmark_index);
         }
-        let label = fs::dir_title(&removed);
+        let label = removed.bookmark_title();
         self.clamp_popover_selection();
         self.status_notice = Some(format!("Removed bookmark \"{label}\""));
         self.flush_persisted_state();

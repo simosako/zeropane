@@ -81,7 +81,7 @@ fn apply_preview_outcome_updates_matching_path_and_ignores_stale_outcome() {
     send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
 
     let stale = PreviewOutcome {
-        path: PathBuf::from("/Users/demo/Projects/zeropane/other.rs"),
+        path: Location::Local(PathBuf::from("/Users/demo/Projects/zeropane/other.rs")),
         kind_label: "Rust source file".to_owned(),
         file_size: Some(10),
         payload: PreviewPayload::Text(preview::highlight_text_source(
@@ -99,7 +99,7 @@ fn apply_preview_outcome_updates_matching_path_and_ignores_stale_outcome() {
     assert!(!applied_stale);
 
     let fresh = PreviewOutcome {
-        path: PathBuf::from("/Users/demo/Projects/zeropane/Cargo.toml"),
+        path: Location::Local(PathBuf::from("/Users/demo/Projects/zeropane/Cargo.toml")),
         kind_label: "TOML configuration".to_owned(),
         file_size: Some(342),
         payload: PreviewPayload::Text(preview::highlight_text_source(
@@ -181,7 +181,7 @@ fn apply_archive_preview_outcome_updates_subtitle_and_releases_on_switch_or_clos
     };
 
     let outcome = PreviewOutcome {
-        path: zip_path,
+        path: Location::Local(zip_path),
         kind_label: "ZIP archive".to_owned(),
         file_size: Some(4_096),
         payload: PreviewPayload::Archive(archive),
@@ -244,7 +244,7 @@ fn markdown_preview_mode_toggle_lazy_source_and_unsafe_link_blocking() {
     send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
 
     let outcome = PreviewOutcome {
-        path: md_path,
+        path: Location::Local(md_path),
         kind_label: "Markdown document".to_owned(),
         file_size: Some(26),
         payload: PreviewPayload::Markdown(MarkdownLoaded {
@@ -762,7 +762,7 @@ fn ql_thumbnail_progressive_upgrade_stale_discard_and_none_retention() {
 
     let make_docx_outcome = || {
         PreviewOutcome {
-        path: docx_path.clone(),
+        path: Location::Local(docx_path.clone()),
         kind_label: "Word document".to_owned(),
         file_size: Some(24_000),
         payload: PreviewPayload::Metadata(MetadataPreview {
@@ -887,7 +887,7 @@ fn ql_thumbnail_progressive_upgrade_stale_discard_and_none_retention() {
     // 5. Ineligible (skip-listed) metadata files never spawn a thumbnail job.
     send_key(&mut rt, Key::Down, Mods::default()); // select installer.dmg
     let dmg_outcome = PreviewOutcome {
-        path: dmg_path,
+        path: Location::Local(dmg_path),
         kind_label: "macOS Disk Image".to_owned(),
         file_size: Some(4_800_000),
         payload: PreviewPayload::Metadata(MetadataPreview {
@@ -962,7 +962,7 @@ fn ql_thumbnail_cancellation_across_cursor_pane_nav_refresh_close_and_standby() 
             rt.update(|s, tx| s.refresh_preview_for_active(tx));
         }
         let outcome = PreviewOutcome {
-            path: docx_path.clone(),
+            path: Location::Local(docx_path.clone()),
             kind_label: "Word document".to_owned(),
             file_size: Some(12_000),
             payload: PreviewPayload::Metadata(MetadataPreview {
@@ -1058,4 +1058,126 @@ fn ql_thumbnail_cancellation_across_cursor_pane_nav_refresh_close_and_standby() 
         standby_changed = s.poll(0.0, tx);
     });
     assert!(!standby_changed);
+}
+
+#[test]
+fn remote_in_memory_image_bytes_decode_raster_svg_and_fallback_on_corrupt_bytes() {
+    use crate::location::SshTarget;
+    use crate::preview::{ImageStatus, build_remote_metadata};
+    use std::sync::Arc;
+
+    let host = SshTarget::new("img-host");
+    let png_loc = Location::ssh(host.clone(), "/srv/icon.png");
+    let svg_loc = Location::ssh(host.clone(), "/srv/logo.svg");
+    let bad_loc = Location::ssh(host.clone(), "/srv/corrupt.png");
+
+    let png_entry = DirEntry::from_parts(
+        "icon.png".to_owned(),
+        png_loc.clone(),
+        EntryKind::File,
+        Some(crate::branding::APP_ICON_PNG.len() as u64),
+        "1m ago".to_owned(),
+    );
+    let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#0af"/></svg>"##;
+    let svg_entry = DirEntry::from_parts(
+        "logo.svg".to_owned(),
+        svg_loc.clone(),
+        EntryKind::File,
+        Some(svg_bytes.len() as u64),
+        "1m ago".to_owned(),
+    );
+    let bad_entry = DirEntry::from_parts(
+        "corrupt.png".to_owned(),
+        bad_loc.clone(),
+        EntryKind::File,
+        Some(12),
+        "1m ago".to_owned(),
+    );
+
+    let mut state = fixture_state();
+    state.left = PaneState::with_entries(
+        crate::location::RemotePath::new(host, "/srv"),
+        vec![png_entry.clone(), svg_entry.clone(), bad_entry.clone()],
+        0,
+    );
+    let mut rt = runtime_with_keys(state);
+
+    // 1. Valid PNG bytes decode in memory with zero temp files and settle to zero idle redraws.
+    send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+    let png_outcome = PreviewOutcome {
+        path: png_loc,
+        kind_label: "Remote PNG image".to_owned(),
+        file_size: png_entry.size_bytes,
+        payload: PreviewPayload::StartImageBytes {
+            bytes: Arc::from(crate::branding::APP_ICON_PNG),
+            is_svg: false,
+            fallback_meta: build_remote_metadata(&png_entry, None, png_entry.size_bytes, None),
+        },
+    };
+    rt.update(|s, tx| assert!(s.apply_preview_outcome(png_outcome, tx)));
+    if let Some(PreviewContent::Image(img)) = rt.state.preview.as_ref().map(|p| &p.content) {
+        wait_for_image_ready(&img.image);
+    } else {
+        panic!("expected Image preview for remote PNG");
+    }
+    let _ = rt.state.poll_image_readiness();
+    assert!(matches!(
+        rt.state.preview.as_ref().map(|p| &p.content),
+        Some(PreviewContent::Image(img)) if matches!(img.status, ImageStatus::Ready([w, h]) if w > 0 && h > 0)
+    ));
+    assert!(!rt.state.poll_image_readiness());
+
+    // 2. Valid SVG bytes decode in memory cleanly.
+    rt.state.left.select_index(1);
+    rt.update(|s, tx| s.refresh_preview_for_active(tx));
+    let svg_outcome = PreviewOutcome {
+        path: svg_loc,
+        kind_label: "Remote SVG vector image".to_owned(),
+        file_size: svg_entry.size_bytes,
+        payload: PreviewPayload::StartImageBytes {
+            bytes: Arc::from(&svg_bytes[..]),
+            is_svg: true,
+            fallback_meta: build_remote_metadata(&svg_entry, None, svg_entry.size_bytes, None),
+        },
+    };
+    rt.update(|s, tx| assert!(s.apply_preview_outcome(svg_outcome, tx)));
+    if let Some(PreviewContent::Image(img)) = rt.state.preview.as_ref().map(|p| &p.content) {
+        wait_for_image_ready(&img.image);
+    } else {
+        panic!("expected Image preview for remote SVG");
+    }
+    let _ = rt.state.poll_image_readiness();
+    assert!(matches!(
+        rt.state.preview.as_ref().map(|p| &p.content),
+        Some(PreviewContent::Image(img)) if matches!(img.status, ImageStatus::Ready([w, h]) if w > 0 && h > 0)
+    ));
+
+    // 3. Corrupt image bytes transition cleanly to ImageStatus::Error (metadata fallback).
+    rt.state.left.select_index(2);
+    rt.update(|s, tx| s.refresh_preview_for_active(tx));
+    let bad_outcome = PreviewOutcome {
+        path: bad_loc,
+        kind_label: "Remote PNG image".to_owned(),
+        file_size: bad_entry.size_bytes,
+        payload: PreviewPayload::StartImageBytes {
+            bytes: Arc::from(&b"not-a-valid-png"[..]),
+            is_svg: false,
+            fallback_meta: build_remote_metadata(&bad_entry, None, bad_entry.size_bytes, None),
+        },
+    };
+    rt.update(|s, tx| assert!(s.apply_preview_outcome(bad_outcome, tx)));
+    if let Some(PreviewContent::Image(img)) = rt.state.preview.as_ref().map(|p| &p.content) {
+        let start = std::time::Instant::now();
+        while !img.image.is_ready()
+            && img.image.error().is_none()
+            && start.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let _ = rt.state.poll_image_readiness();
+    assert!(matches!(
+        rt.state.preview.as_ref().map(|p| &p.content),
+        Some(PreviewContent::Image(img)) if matches!(img.status, ImageStatus::Error(_))
+    ));
 }

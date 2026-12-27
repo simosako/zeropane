@@ -1,8 +1,9 @@
 //! Opposite-pane Quick Look preview lifecycle, media/PDF controls, and image cache polling.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use rune::{ImageCache, ImageLimits, Player, PlayerState, Tx};
 use rune_kit_core::diff::DiffMode;
@@ -17,7 +18,21 @@ use crate::preview::{
     PreviewOutcome, PreviewPayload, PreviewState, ThumbnailPreview,
 };
 
-use super::{AppState, IMAGE_DECODE_SCALE, MEDIA_PROGRESS_POLL_INTERVAL};
+use super::{AppState, IMAGE_DECODE_SCALE, MEDIA_PROGRESS_POLL_INTERVAL, REMOTE_PREVIEW_DEBOUNCE};
+
+/// Pending debounced remote Quick Look SFTP fetch waiting for cursor settle (`150 ms`).
+pub struct PendingRemotePreview {
+    pub generation: u64,
+    pub due_at: Instant,
+    pub entry: DirEntry,
+}
+
+/// Active off-thread cancellable remote Quick Look fetch job owned by `AppState`.
+pub struct ActiveRemotePreviewJob {
+    pub generation: u64,
+    pub cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<(u64, Option<PreviewOutcome>)>,
+}
 
 /// Off-thread macOS Quick Look thumbnail completion payload delivered to the UI thread.
 #[derive(Clone, Debug)]
@@ -45,10 +60,115 @@ impl AppState {
     pub(super) fn teardown_preview_resources(&mut self) {
         self.preview_loader.cancel();
         self.pdf_page_loader.cancel();
+        let _ = self.cancel_remote_preview_job();
         let _ = self.cancel_preview_size_job();
         let _ = self.cancel_preview_thumbnail_job();
         self.stop_active_media();
         self.clear_aux_preview_states();
+    }
+
+    /// Cancels any pending remote Quick Look debounce timer or running SFTP preview fetch.
+    pub fn cancel_remote_preview_job(&mut self) -> bool {
+        self.remote_preview_gen = self.remote_preview_gen.wrapping_add(1).max(1);
+        let had_pending = self.pending_remote_preview.take().is_some();
+        let had_active = if let Some(job) = self.active_remote_preview.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        };
+        had_pending || had_active
+    }
+
+    fn schedule_remote_preview(&mut self, entry: DirEntry, delay: Duration, tx: &mut Tx) {
+        let generation = self.remote_preview_gen;
+        if delay.is_zero() {
+            self.spawn_remote_preview_now(generation, entry, tx);
+            return;
+        }
+        self.pending_remote_preview = Some(PendingRemotePreview {
+            generation,
+            due_at: Instant::now() + delay,
+            entry,
+        });
+        tx.wake_after(delay);
+    }
+
+    fn spawn_remote_preview_now(&mut self, generation: u64, entry: DirEntry, tx: &mut Tx) {
+        if generation != self.remote_preview_gen {
+            return;
+        }
+        if let Some(waker) = self.waker.clone() {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = Arc::clone(&cancel);
+            let backend = Arc::clone(&self.ssh_backend);
+            let (out_tx, out_rx) = mpsc::sync_channel(1);
+            let _ = rune::task::spawn("zeropane-remote-preview", move || {
+                let outcome = preview::load_remote_preview(backend.as_ref(), &entry, &|| {
+                    worker_cancel.load(Ordering::Relaxed)
+                });
+                if !worker_cancel.load(Ordering::Relaxed) {
+                    let _ = out_tx.send((generation, outcome));
+                    waker();
+                }
+            });
+            self.active_remote_preview = Some(ActiveRemotePreviewJob {
+                generation,
+                cancel,
+                rx: out_rx,
+            });
+            return;
+        }
+
+        #[cfg(test)]
+        if self.sync_remote_backend {
+            let outcome =
+                preview::load_remote_preview(self.ssh_backend.as_ref(), &entry, &|| false);
+            if let Some(outcome) = outcome {
+                let _ = self.apply_preview_outcome(outcome, tx);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = tx;
+    }
+
+    /// Fires a settled remote Quick Look debounce timer and drains completed off-thread results.
+    pub(super) fn poll_remote_preview(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+
+        if let Some(pending) = self.pending_remote_preview.as_ref() {
+            let now = Instant::now();
+            if now >= pending.due_at {
+                if let Some(pending) = self.pending_remote_preview.take() {
+                    self.spawn_remote_preview_now(pending.generation, pending.entry, tx);
+                    changed = true;
+                }
+            } else {
+                tx.wake_after(pending.due_at.saturating_duration_since(now));
+            }
+        }
+
+        let received = match self.active_remote_preview.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(msg) => Some(Ok((job.generation, msg))),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+
+        if let Some(res) = received {
+            self.active_remote_preview = None;
+            if let Ok((job_gen, (generation, Some(outcome)))) = res
+                && job_gen == self.remote_preview_gen
+                && generation == self.remote_preview_gen
+                && self.apply_preview_outcome(outcome, tx)
+            {
+                changed = true;
+            }
+        }
+
+        changed
     }
 
     /// Cooperatively cancels any running Quick Look thumbnail generation job (`cancelRequest:`).
@@ -636,9 +756,11 @@ impl AppState {
         changed
     }
 
-    /// Opens immediate zero-download metadata-only Quick Look for a specific remote entry
-    /// (used after on-demand remote symlink `STAT` resolves to a regular file).
-    pub(super) fn open_remote_metadata_preview_for_entry(&mut self, entry: &DirEntry, tx: &mut Tx) {
+    /// Opens Quick Look immediately for a specific remote entry (used after on-demand remote
+    /// symlink `STAT` resolves to a regular file). Eligible text/code/image files launch bounded
+    /// SFTP preview immediately without cursor debounce; unsupported or oversized entries render
+    /// zero-download metadata cards.
+    pub(super) fn open_remote_preview_for_resolved_entry(&mut self, entry: &DirEntry, tx: &mut Tx) {
         let target = self.active.opposite();
         self.teardown_preview_resources();
         let was_markdown = self
@@ -646,13 +768,21 @@ impl AppState {
             .as_ref()
             .is_some_and(|p| matches!(p.content, PreviewContent::Markdown(_)));
         let rev = self.next_preview_rev();
-        let preview_state = PreviewState::remote_metadata(target, entry, rev);
+
+        let (preview_state, should_fetch) = if preview::is_remote_preview_fetchable(entry) {
+            (PreviewState::loading_for_entry(target, entry, rev), true)
+        } else {
+            (PreviewState::remote_metadata(target, entry, rev), false)
+        };
         let scroll_key = preview_state.scroll_key();
         self.preview = Some(preview_state);
         if was_markdown {
             rune_kit_core::markdown::trim_unused();
         }
         tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+        if should_fetch {
+            self.schedule_remote_preview(entry.clone(), Duration::ZERO, tx);
+        }
         tx.instant();
     }
 
@@ -678,13 +808,24 @@ impl AppState {
         };
 
         if entry.is_remote() {
-            let preview_state = PreviewState::remote_metadata(target, &entry, rev);
-            let scroll_key = preview_state.scroll_key();
-            self.preview = Some(preview_state);
-            if was_markdown {
-                rune_kit_core::markdown::trim_unused();
+            if preview::is_remote_preview_fetchable(&entry) {
+                let preview_state = PreviewState::loading_for_entry(target, &entry, rev);
+                let scroll_key = preview_state.scroll_key();
+                self.preview = Some(preview_state);
+                if was_markdown {
+                    rune_kit_core::markdown::trim_unused();
+                }
+                tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+                self.schedule_remote_preview(entry, REMOTE_PREVIEW_DEBOUNCE, tx);
+            } else {
+                let preview_state = PreviewState::remote_metadata(target, &entry, rev);
+                let scroll_key = preview_state.scroll_key();
+                self.preview = Some(preview_state);
+                if was_markdown {
+                    rune_kit_core::markdown::trim_unused();
+                }
+                tx.scroll_to_instant(scroll_key, 0.0, 0.0);
             }
-            tx.scroll_to_instant(scroll_key, 0.0, 0.0);
             return;
         }
 
@@ -722,8 +863,11 @@ impl AppState {
         let scroll_key = preview.scroll_key();
         let entry_kind = preview.entry_kind;
         let outcome_path = outcome.path.clone();
+        let local_path = outcome_path.as_local_path().map(Path::to_path_buf);
         let cached_dir_size = if matches!(entry_kind, EntryKind::Directory | EntryKind::AppBundle) {
-            self.active_pane().calculated_dir_size(&outcome_path)
+            local_path
+                .as_deref()
+                .and_then(|p| self.active_pane().calculated_dir_size(p))
         } else {
             None
         };
@@ -802,24 +946,30 @@ impl AppState {
                     })
                 }
                 PreviewPayload::Media(loaded) => {
-                    let player = match loaded.kind {
-                        MediaKind::Video => {
-                            let player = Player::file(&outcome.path);
-                            // Videos start paused on their poster frame; unmute when audio exists
-                            // so clicking Play behaves naturally like Finder Quick Look.
-                            player.set_muted(!loaded.has_sound);
-                            player
+                    if let Some(media_path) = outcome.path.as_local_path() {
+                        let player = match loaded.kind {
+                            MediaKind::Video => {
+                                let player = Player::file(media_path);
+                                // Videos start paused on their poster frame; unmute when audio exists
+                                // so clicking Play behaves naturally like Finder Quick Look.
+                                player.set_muted(!loaded.has_sound);
+                                player
+                            }
+                            MediaKind::Audio => Player::audio(media_path),
+                        };
+                        if let Some(waker) = self.waker.clone() {
+                            player.set_waker(waker);
                         }
-                        MediaKind::Audio => Player::audio(outcome.path.as_path()),
-                    };
-                    if let Some(waker) = self.waker.clone() {
-                        player.set_waker(waker);
+                        PreviewContent::Media(Box::new(MediaPreview::from_player(*loaded, player)))
+                    } else {
+                        PreviewContent::Metadata(loaded.fallback_meta)
                     }
-                    PreviewContent::Media(Box::new(MediaPreview::from_player(*loaded, player)))
                 }
                 PreviewPayload::Archive(archive) => PreviewContent::Archive(archive),
                 PreviewPayload::Metadata(mut meta) => {
-                    if matches!(entry_kind, EntryKind::Directory | EntryKind::AppBundle) {
+                    if local_path.is_some()
+                        && matches!(entry_kind, EntryKind::Directory | EntryKind::AppBundle)
+                    {
                         if let Some(cached) = cached_dir_size {
                             meta.dir_size = DirSizeDisplay::Ready(cached);
                             resolved_file_size = Some(cached.bytes);
@@ -830,21 +980,59 @@ impl AppState {
                             };
                             start_dir_size_calc = true;
                         }
-                    } else if entry_kind == EntryKind::File && meta.thumbnail_eligible {
+                    } else if local_path.is_some()
+                        && entry_kind == EntryKind::File
+                        && meta.thumbnail_eligible
+                    {
                         start_thumbnail_job = true;
                     }
                     PreviewContent::Metadata(meta)
                 }
                 PreviewPayload::Error(msg) => PreviewContent::Error(msg),
                 PreviewPayload::StartImage { fallback_meta } => {
+                    if let Some(img_path) = outcome.path.as_local_path() {
+                        let cache = self.ensure_image_cache();
+                        let limits = ImageLimits::new().with_first_frame_only(true);
+                        let image = cache.file_scaled_with_limits(
+                            img_path,
+                            IMAGE_PREVIEW_MAX_PT,
+                            IMAGE_DECODE_SCALE,
+                            limits,
+                        );
+                        let status = if let Some(err) = image.error() {
+                            ImageStatus::Error(err.to_string())
+                        } else if image.is_ready() {
+                            ImageStatus::Ready(image.size().unwrap_or([0, 0]))
+                        } else {
+                            ImageStatus::Pending
+                        };
+                        PreviewContent::Image(ImagePreview {
+                            image,
+                            status,
+                            fallback_meta,
+                        })
+                    } else {
+                        PreviewContent::Metadata(fallback_meta)
+                    }
+                }
+                PreviewPayload::StartImageBytes {
+                    bytes,
+                    is_svg,
+                    fallback_meta,
+                } => {
+                    // Decode remote image bytes purely in memory (zero local temp files).
                     let cache = self.ensure_image_cache();
-                    let limits = ImageLimits::new().with_first_frame_only(true);
-                    let image = cache.file_scaled_with_limits(
-                        &outcome.path,
-                        IMAGE_PREVIEW_MAX_PT,
-                        IMAGE_DECODE_SCALE,
-                        limits,
-                    );
+                    let image = if is_svg {
+                        cache.svg(bytes, IMAGE_PREVIEW_MAX_PT, IMAGE_DECODE_SCALE)
+                    } else {
+                        let limits = ImageLimits::new().with_first_frame_only(true);
+                        cache.load_scaled_with_limits(
+                            bytes,
+                            IMAGE_PREVIEW_MAX_PT,
+                            IMAGE_DECODE_SCALE,
+                            limits,
+                        )
+                    };
                     let status = if let Some(err) = image.error() {
                         ImageStatus::Error(err.to_string())
                     } else if image.is_ready() {
@@ -870,12 +1058,14 @@ impl AppState {
             preview_mut.revision = rev;
         }
         tx.scroll_to_instant(scroll_key, 0.0, 0.0);
-        if start_dir_size_calc {
-            let active_side = self.active;
-            let active_load_gen = self.pane(active_side).load_gen;
-            self.start_preview_dir_size(active_side, active_load_gen, outcome_path, tx);
-        } else if start_thumbnail_job {
-            self.start_preview_thumbnail(outcome_path);
+        if let Some(local_path) = local_path {
+            if start_dir_size_calc {
+                let active_side = self.active;
+                let active_load_gen = self.pane(active_side).load_gen;
+                self.start_preview_dir_size(active_side, active_load_gen, local_path, tx);
+            } else if start_thumbnail_job {
+                self.start_preview_thumbnail(local_path);
+            }
         }
         true
     }

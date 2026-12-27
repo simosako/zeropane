@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fs::{SortColumn, SortDirection, SortSpec};
+use crate::location::{
+    Location, RemotePath, is_ssh_uri, normalize_posix_path, parse_ssh_authority,
+};
 use crate::terminal::TerminalPreference;
 
 /// Maximum number of user bookmarks persisted and managed in memory.
@@ -36,7 +39,7 @@ pub struct PersistedState {
     pub left_sort: SortSpec,
     pub right_sort: SortSpec,
     pub window_size: Option<(u32, u32)>,
-    pub bookmarks: Vec<PathBuf>,
+    pub bookmarks: Vec<Location>,
 }
 
 impl Default for PersistedState {
@@ -155,10 +158,14 @@ fn serialize_state(state: &PersistedState) -> String {
         if written >= MAX_BOOKMARKS {
             break;
         }
-        if let Some(raw) = bookmark.to_str()
+        let serialized = match bookmark {
+            Location::Local(path) => path.to_str().map(str::to_owned),
+            Location::Ssh(remote) => Some(remote.to_uri()),
+        };
+        if let Some(raw) = serialized
             && !raw.is_empty()
         {
-            let _ = writeln!(out, "bookmark={}", escape_value(raw));
+            let _ = writeln!(out, "bookmark={}", escape_value(&raw));
             written += 1;
         }
     }
@@ -231,10 +238,10 @@ fn parse_state(contents: &str) -> PersistedState {
             }
             "bookmark" => {
                 if state.bookmarks.len() < MAX_BOOKMARKS
-                    && let Some(path) = parse_non_empty_path(raw_value)
-                    && !state.bookmarks.iter().any(|existing| existing == &path)
+                    && let Some(location) = parse_bookmark_location(raw_value)
+                    && !state.bookmarks.iter().any(|existing| existing == &location)
                 {
-                    state.bookmarks.push(path);
+                    state.bookmarks.push(location);
                 }
             }
             _ => {}
@@ -290,6 +297,31 @@ fn parse_non_empty_path(raw: &str) -> Option<PathBuf> {
     }
     let path = PathBuf::from(unescaped);
     path.is_absolute().then_some(path)
+}
+
+/// Parses a persisted `bookmark=` value into either a local absolute directory path or an explicit
+/// `ssh://[user@]host[:port]/path` remote directory location.
+///
+/// Malformed `ssh://` URIs, relative local paths, and unexpanded home-only `ssh://host` targets
+/// are ignored safely so startup never crashes or issues automatic SSH lookups.
+fn parse_bookmark_location(raw: &str) -> Option<Location> {
+    let unescaped = unescape_value(raw)?;
+    if unescaped.is_empty() {
+        return None;
+    }
+    if is_ssh_uri(&unescaped) {
+        let rest = unescaped.get(6..)?;
+        let (authority, path_part) = rest.split_once('/')?;
+        let target = parse_ssh_authority(authority).ok()?;
+        let raw_path = format!("/{path_part}");
+        if raw_path == "/~" || raw_path == "/~/" || raw_path.starts_with("/~/") {
+            return None;
+        }
+        let normalized = normalize_posix_path(&raw_path);
+        return Some(Location::Ssh(RemotePath::new(target, normalized)));
+    }
+    let path = PathBuf::from(unescaped);
+    path.is_absolute().then_some(Location::Local(path))
 }
 
 fn escape_value(raw: &str) -> String {
@@ -356,12 +388,21 @@ mod tests {
             right_sort: SortSpec::new(SortColumn::Size, SortDirection::Ascending),
             window_size: Some((1440, 900)),
             bookmarks: vec![
-                PathBuf::from("/Users/demo/Projects/zeropane"),
-                PathBuf::from("/Users/demo/日本語 フォルダ"),
+                Location::local("/Users/demo/Projects/zeropane"),
+                Location::local("/Users/demo/日本語 フォルダ"),
+                Location::ssh(
+                    crate::location::SshTarget::new("prod-web")
+                        .with_user(Some("deploy".to_owned()))
+                        .with_port(Some(2222)),
+                    "/var/www/app",
+                ),
+                Location::ssh(crate::location::SshTarget::new("gc-ts"), "/"),
             ],
         };
 
         let serialized = serialize_state(&original);
+        assert!(serialized.contains("bookmark=ssh://deploy@prod-web:2222/var/www/app\n"));
+        assert!(serialized.contains("bookmark=ssh://gc-ts/\n"));
         let parsed = parse_state(&serialized);
         assert_eq!(parsed, original);
 
@@ -371,15 +412,43 @@ mod tests {
                 "/Users/demo/アプリ/My Terminal.app",
             )),
             left_dir: Some(PathBuf::from("/Users/demo/Trailing Space ")),
-            bookmarks: vec![PathBuf::from("/Users/demo/Folder With Trailing Space ")],
+            bookmarks: vec![
+                Location::local("/Users/demo/Folder With Trailing Space "),
+                Location::ssh(
+                    crate::location::SshTarget::new("gc-ts"),
+                    "/home/sim/Work Space ",
+                ),
+            ],
             ..original
         };
         assert_eq!(parse_state(&serialize_state(&custom)), custom);
 
-        // Relative paths in persisted state are rejected safely.
-        let relative = parse_state("left_dir=relative/dir\nbookmark=rel/bm\n");
-        assert_eq!(relative.left_dir, None);
-        assert!(relative.bookmarks.is_empty());
+        // Relative paths and malformed/unexpanded ssh:// bookmark URIs are rejected safely, and
+        // `left_dir`/`right_dir` remain strictly local-only.
+        let malformed = parse_state(
+            "\
+left_dir=relative/dir
+right_dir=ssh://prod-web/var/log
+bookmark=rel/bm
+bookmark=ssh://
+bookmark=ssh://-bad-host/var/log
+bookmark=ssh://prod-web
+bookmark=ssh://prod-web/~
+bookmark=ssh://prod-web/~/sub
+bookmark=ssh://prod-web:99999/var/log
+bookmark=ssh://prod-web/var/log/../log/
+bookmark=ssh://prod-web/var/log
+",
+        );
+        assert_eq!(malformed.left_dir, None);
+        assert_eq!(malformed.right_dir, None);
+        assert_eq!(
+            malformed.bookmarks,
+            vec![Location::ssh(
+                crate::location::SshTarget::new("prod-web"),
+                "/var/log"
+            )]
+        );
     }
 
     #[test]
@@ -421,8 +490,8 @@ bookmark=/Users/demo/B
             SortSpec::new(SortColumn::Size, SortDirection::Descending)
         );
         assert_eq!(parsed.bookmarks.len(), MAX_BOOKMARKS);
-        assert_eq!(parsed.bookmarks[0], PathBuf::from("/Users/demo/A"));
-        assert_eq!(parsed.bookmarks[1], PathBuf::from("/Users/demo/B"));
+        assert_eq!(parsed.bookmarks[0], Location::local("/Users/demo/A"));
+        assert_eq!(parsed.bookmarks[1], Location::local("/Users/demo/B"));
     }
 
     #[test]
@@ -444,7 +513,7 @@ bookmark=/Users/demo/B
             left_sort: SortSpec::new(SortColumn::Name, SortDirection::Descending),
             right_sort: SortSpec::new(SortColumn::Modified, SortDirection::Descending),
             window_size: Some((1360, 820)),
-            bookmarks: vec![PathBuf::from("/Users/demo/Projects")],
+            bookmarks: vec![Location::local("/Users/demo/Projects")],
         };
         save_to_path(&path, &first).expect("save first state");
         assert_eq!(load_from_path(&path), first);
@@ -452,7 +521,7 @@ bookmark=/Users/demo/B
         // Second atomic overwrite replaces cleanly without leaving `.tmp.` files behind.
         let mut second = first;
         second.show_hidden = true;
-        second.bookmarks.push(PathBuf::from("/Volumes"));
+        second.bookmarks.push(Location::local("/Volumes"));
         save_to_path(&path, &second).expect("save second state");
         assert_eq!(load_from_path(&path), second);
 

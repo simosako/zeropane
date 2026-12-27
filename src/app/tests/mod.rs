@@ -1228,7 +1228,7 @@ fn bookmarks_toggle_and_finder_quick_access_shortcuts() {
 
     // Cmd+D adds active pane directory to bookmarks, second Cmd+D removes it (no duplicates).
     assert_key_captured(&mut rt, Key::Command('d'), Mods::CMD);
-    assert_eq!(rt.state.bookmarks, vec![left]);
+    assert_eq!(rt.state.bookmarks, vec![Location::Local(left)]);
     assert!(rt.state.is_active_dir_bookmarked());
 
     assert_key_captured(&mut rt, Key::Command('d'), Mods::CMD);
@@ -1288,8 +1288,8 @@ fn bookmarks_popover_keyboard_jump_delete_and_escape() {
 
     let mut state = real_dir_state(&left, &right);
     state.home_dir = Some(fake_home.clone());
-    state.bookmarks.push(left);
-    state.bookmarks.push(proj.clone());
+    state.bookmarks.push(Location::Local(left));
+    state.bookmarks.push(Location::Local(proj.clone()));
     let mut rt = runtime_with_keys(state);
 
     // Cmd+B opens Bookmarks popover; digit '2' jumps immediately to 2nd item (Desktop) and closes.
@@ -1313,7 +1313,7 @@ fn bookmarks_popover_keyboard_jump_delete_and_escape() {
     assert_key_captured(&mut rt, Key::Down, Mods::NONE);
     assert_key_captured(&mut rt, Key::Down, Mods::NONE);
     assert_key_captured(&mut rt, Key::Backspace, Mods::NONE);
-    assert_eq!(rt.state.bookmarks, vec![proj.clone()]);
+    assert_eq!(rt.state.bookmarks, vec![Location::Local(proj.clone())]);
     assert_eq!(
         rt.state.bookmarks_popover.as_ref().map(|p| p.selected),
         Some(2)
@@ -1346,7 +1346,7 @@ fn persisted_state_restores_valid_dirs_falls_back_missing_and_flushes_cleanly() 
         left_sort: SortSpec::new(SortColumn::Size, SortDirection::Descending),
         right_sort: SortSpec::new(SortColumn::Modified, SortDirection::Ascending),
         window_size: Some((1340, 820)),
-        bookmarks: vec![left.clone()],
+        bookmarks: vec![Location::Local(left.clone())],
     };
     state_store::save_to_path(&state_file, &seeded).expect("save seeded state");
 
@@ -1372,7 +1372,7 @@ fn persisted_state_restores_valid_dirs_falls_back_missing_and_flushes_cleanly() 
         SortSpec::new(SortColumn::Modified, SortDirection::Ascending)
     );
     assert_eq!(rt.state.window_size, Some((1340, 820)));
-    assert_eq!(rt.state.bookmarks, vec![left.clone()]);
+    assert_eq!(rt.state.bookmarks, vec![Location::Local(left.clone())]);
 
     // Toggling hidden files and computing logical window size flushes cleanly.
     rt.update(|s, tx| {
@@ -1518,10 +1518,11 @@ fn dock_bookmark_opens_left_pane_preserves_right_dismisses_left_preview_and_guar
 
     // Invoking a Dock MenuItem built by `menu::build_native_menu_items_with_quick_access`
     // routes through the exact same left-pane navigation path.
+    let second_target_loc = Location::Local(second_target.clone());
     let items = crate::menu::build_native_menu_items_with_quick_access(
         rt.state.home_dir.as_deref(),
         &[],
-        std::slice::from_ref(&second_target),
+        std::slice::from_ref(&second_target_loc),
         &rt.state.terminal_app,
     );
     let dock_item = items
@@ -1588,7 +1589,7 @@ fn standby_close_and_reopen_lifecycle_flushes_state_and_refreshes_panes() {
     let state_file = root.join("state.conf");
     let mut state = real_dir_state(&left, &right);
     state.persistence_path = Some(state_file.clone());
-    state.bookmarks.push(dock_target.clone());
+    state.bookmarks.push(Location::Local(dock_target.clone()));
     let mut rt = runtime_with_keys(state);
 
     // Closing the window enters standby and flushes persisted state.
@@ -1596,7 +1597,7 @@ fn standby_close_and_reopen_lifecycle_flushes_state_and_refreshes_panes() {
     assert!(rt.state.window_closed);
     assert!(state_file.is_file());
     let saved = state_store::load_from_path(&state_file);
-    assert_eq!(saved.bookmarks, vec![dock_target.clone()]);
+    assert_eq!(saved.bookmarks, vec![Location::Local(dock_target.clone())]);
 
     // Files created while closed are picked up when Dock icon reopen runs.
     std::fs::write(left.join("l2.txt"), "2\n").expect("write l2");

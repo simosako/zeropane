@@ -35,9 +35,9 @@ pub use operations::{
     ActiveOp, BatchProgress, ConflictPrompt, LiveOpProgress, OpProgressKind, QueuedTransfer,
     RemoteClipboardState, RemoteDeletePrompt,
 };
-pub use preview::ActivePreviewThumbnailJob;
 #[cfg(test)]
 pub use preview::ThumbnailOutcome;
+pub use preview::{ActivePreviewThumbnailJob, ActiveRemotePreviewJob, PendingRemotePreview};
 pub use ssh::{CONNECT_SERVER_INPUT_KEY, ConnectServerPopoverState};
 
 use std::collections::VecDeque;
@@ -63,8 +63,11 @@ use crate::watcher::DirWatcher;
 /// Maximum interval between two clicks on the same row to treat them as a double-click.
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
-/// Debounce window for cursor-following Quick Look preview requests.
+/// Debounce window for cursor-following local Quick Look preview requests.
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(35);
+
+/// Debounce window before launching an SFTP prefix read for remote Quick Look previews.
+pub const REMOTE_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// Active progress refresh interval while a Quick Look media clip is playing or seeking (~20 Hz).
 const MEDIA_PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -141,8 +144,8 @@ pub struct AppState {
     pub home_dir: Option<PathBuf>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub status_notice: Option<String>,
-    /// User-saved bookmarked directories (ordered, deduplicated, capped at `MAX_BOOKMARKS`).
-    pub bookmarks: Vec<PathBuf>,
+    /// User-saved bookmarked directories (local paths and remote SSH locations, capped at `MAX_BOOKMARKS`).
+    pub bookmarks: Vec<Location>,
     /// Canonicalized paths corresponding to `bookmarks` so per-frame UI checks avoid disk I/O.
     canonical_bookmarks: Vec<Option<PathBuf>>,
     /// Active Bookmarks popover state (when open via `⌘B` or titlebar button).
@@ -183,6 +186,11 @@ pub struct AppState {
     /// Active Quick Look macOS thumbnail generation job (if any).
     pub preview_thumbnail_job: Option<ActivePreviewThumbnailJob>,
     preview_thumbnail_gen: u64,
+    /// Pending debounced remote Quick Look SFTP fetch waiting for cursor settle (`150 ms`).
+    pub pending_remote_preview: Option<PendingRemotePreview>,
+    /// Active off-thread cancellable remote Quick Look fetch job (if any).
+    pub active_remote_preview: Option<ActiveRemotePreviewJob>,
+    remote_preview_gen: u64,
     /// Currently running background file operation (if any).
     pub active_op: Option<ActiveOp>,
     next_op_id: u64,
@@ -286,7 +294,10 @@ impl AppState {
         let canonical_bookmarks = persisted
             .bookmarks
             .iter()
-            .map(|path| std::fs::canonicalize(path).ok())
+            .map(|loc| {
+                loc.as_local_path()
+                    .and_then(|path| std::fs::canonicalize(path).ok())
+            })
             .collect();
 
         Self {
@@ -325,6 +336,9 @@ impl AppState {
             preview_size_job: None,
             preview_thumbnail_job: None,
             preview_thumbnail_gen: 0,
+            pending_remote_preview: None,
+            active_remote_preview: None,
+            remote_preview_gen: 0,
             active_op: None,
             next_op_id: 1,
             pending_conflict: None,
@@ -475,6 +489,10 @@ impl AppState {
         if let Some(outcome) = self.preview_loader.take()
             && self.apply_preview_outcome(outcome, tx)
         {
+            changed = true;
+        }
+
+        if self.poll_remote_preview(tx) {
             changed = true;
         }
 

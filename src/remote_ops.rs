@@ -1343,6 +1343,7 @@ pub(crate) mod test_virtual_fs {
         same_host_copy_calls: usize,
         cross_host_copy_calls: usize,
         rename_calls: usize,
+        prefix_read_calls: Vec<RemotePath>,
     }
 
     /// Fully functional in-memory multi-host remote filesystem implementing [`RemoteFsBackend`]
@@ -1490,6 +1491,14 @@ pub(crate) mod test_virtual_fs {
 
         pub(crate) fn rename_calls(&self) -> usize {
             self.inner.lock().expect("lock vfs").rename_calls
+        }
+
+        pub(crate) fn prefix_read_calls(&self) -> Vec<RemotePath> {
+            self.inner
+                .lock()
+                .expect("lock vfs")
+                .prefix_read_calls
+                .clone()
         }
     }
 
@@ -1883,6 +1892,92 @@ pub(crate) mod test_virtual_fs {
                 }
             }
             Ok(data.len() as u64)
+        }
+
+        fn read_file_prefix(
+            &self,
+            remote_src: &RemotePath,
+            max_bytes: usize,
+            strict_max_size: bool,
+            is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        ) -> Result<crate::ssh::sftp::RemotePrefixRead, RemoteFsError> {
+            if is_cancelled() {
+                return Err(RemoteFsError::Cancelled);
+            }
+            let data = {
+                let mut guard = self.inner.lock().expect("lock vfs");
+                guard.active.insert(remote_src.target.clone());
+                guard.prefix_read_calls.push(remote_src.clone());
+                if let Some(pat) = &guard.fail_download_path_contains
+                    && remote_src.path.contains(pat)
+                {
+                    return Err(RemoteFsError::Message(
+                        "Simulated remote read error".to_owned(),
+                    ));
+                }
+                let tree = guard
+                    .hosts
+                    .get(&remote_src.target)
+                    .ok_or_else(|| RemoteFsError::Message("Host not found".to_owned()))?;
+                // Follow symlinks just like SFTP OPEN does on POSIX servers.
+                let mut cur = remote_src.path.clone();
+                let mut resolved_data = None;
+                for _ in 0..8 {
+                    match tree.nodes.get(&cur) {
+                        Some(VirtualNode::Symlink { target }) => {
+                            if target.starts_with('/') {
+                                cur = normalize_posix_path(target);
+                            } else {
+                                let parent = RemotePath::new(remote_src.target.clone(), &cur)
+                                    .parent()
+                                    .map_or_else(|| "/".to_owned(), |p| p.path);
+                                cur = crate::location::posix_join(&parent, target);
+                            }
+                        }
+                        Some(VirtualNode::File { data, .. }) => {
+                            resolved_data = Some(data.clone());
+                            break;
+                        }
+                        Some(VirtualNode::Dir { .. }) => {
+                            return Err(RemoteFsError::Message("Is a directory".to_owned()));
+                        }
+                        Some(VirtualNode::Fifo) => {
+                            return Err(RemoteFsError::Message(
+                                "Unsupported special file".to_owned(),
+                            ));
+                        }
+                        None => {
+                            return Err(RemoteFsError::Message(
+                                "No such file or directory".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                resolved_data.ok_or_else(|| {
+                    RemoteFsError::Message("Too many levels of symbolic links".to_owned())
+                })?
+            };
+
+            if is_cancelled() {
+                return Err(RemoteFsError::Cancelled);
+            }
+
+            let total_size = Some(data.len() as u64);
+            let truncated = data.len() > max_bytes;
+            let bytes = if truncated {
+                if strict_max_size {
+                    Vec::new()
+                } else {
+                    data[..max_bytes].to_vec()
+                }
+            } else {
+                data
+            };
+            Ok(crate::ssh::sftp::RemotePrefixRead {
+                bytes,
+                total_size,
+                truncated,
+            })
         }
 
         fn copy_remote_file_same_host(
@@ -2465,5 +2560,43 @@ mod tests {
             vfs.read_symlink(&dir_b.join("pkg/sym")).as_deref(),
             Some("../report.txt")
         );
+    }
+
+    #[test]
+    fn virtual_remote_fs_read_file_prefix_supports_truncation_strict_cap_symlinks_and_cancel() {
+        let vfs = VirtualRemoteFs::new();
+        let host = SshTarget::new("preview");
+        vfs.add_host(host.clone(), "/home/deploy");
+        let file = RemotePath::new(host.clone(), "/home/deploy/readme.md");
+        let link = RemotePath::new(host.clone(), "/home/deploy/current.md");
+        vfs.put_file(&file, b"# Title\n0123456789", 0o644, Some(1_700_000_000));
+        vfs.put_symlink(&link, "readme.md");
+
+        let full = vfs
+            .read_file_prefix(&link, 64, false, &|| false)
+            .expect("read through symlink");
+        assert_eq!(full.bytes, b"# Title\n0123456789");
+        assert_eq!(full.total_size, Some(18));
+        assert!(!full.truncated);
+
+        let trunc = vfs
+            .read_file_prefix(&file, 7, false, &|| false)
+            .expect("truncated prefix");
+        assert_eq!(trunc.bytes, b"# Title");
+        assert_eq!(trunc.total_size, Some(18));
+        assert!(trunc.truncated);
+
+        let strict = vfs
+            .read_file_prefix(&file, 7, true, &|| false)
+            .expect("strict cap");
+        assert!(strict.bytes.is_empty());
+        assert_eq!(strict.total_size, Some(18));
+        assert!(strict.truncated);
+
+        let cancelled = vfs
+            .read_file_prefix(&file, 64, false, &|| true)
+            .expect_err("cancelled");
+        assert_eq!(cancelled, RemoteFsError::Cancelled);
+        assert_eq!(vfs.prefix_read_calls().len(), 3);
     }
 }

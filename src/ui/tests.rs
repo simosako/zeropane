@@ -1381,8 +1381,8 @@ fn bookmarks_popover_trigger_backdrop_jump_and_remove_interactions() {
 
     let mut state = sample_state();
     state.bookmarks = vec![
-        PathBuf::from("/Users/demo/Projects/zeropane"),
-        PathBuf::from("/Users/demo/Documents"),
+        Location::local("/Users/demo/Projects/zeropane"),
+        Location::local("/Users/demo/Documents"),
     ];
     let mut rt = runtime(state);
 
@@ -1433,7 +1433,7 @@ fn bookmarks_popover_trigger_backdrop_jump_and_remove_interactions() {
     assert_eq!(rt.state.left.cwd, before_cwd);
     assert_eq!(
         rt.state.bookmarks,
-        vec![PathBuf::from("/Users/demo/Documents")]
+        vec![Location::local("/Users/demo/Documents")]
     );
     assert!(rt.state.bookmarks_popover.is_some());
 
@@ -1451,6 +1451,54 @@ fn bookmarks_popover_trigger_backdrop_jump_and_remove_interactions() {
     rt.frame(0.0);
     assert!(rt.state.bookmarks.is_empty());
     assert!(rt.find("bookmarks-empty").is_some());
+}
+
+#[test]
+fn bookmarks_popover_renders_remote_ssh_badge_and_truncates_long_hostnames_inside_340px() {
+    use crate::app::{QuickAccessItem, QuickAccessKind};
+    use crate::location::{Location, SshTarget};
+
+    let mut state = sample_state();
+    state.bookmarks = vec![
+        Location::local("/Users/demo/Projects/zeropane"),
+        Location::ssh(SshTarget::new("gc-ts"), "/home/sim/work"),
+        Location::ssh(
+            SshTarget::new("deploy-eu-central-1-prod-cluster-04.internal.example.com")
+                .with_user(Some("operations".to_owned()))
+                .with_port(Some(2222)),
+            "/srv/deployments/microservices/billing/releases/current",
+        ),
+        Location::ssh(SshTarget::new("prod-web"), "/"),
+    ];
+    state.open_bookmarks_popover_with_items(vec![QuickAccessItem {
+        kind: QuickAccessKind::Home,
+        path: PathBuf::from("/Users/demo"),
+    }]);
+
+    let rt = runtime(state);
+    let card = rect_of(&rt, "bookmarks-popover");
+    assert!(
+        (card[2] - 340.0).abs() <= 1.0,
+        "bookmarks popover width must stay 340px, got {}",
+        card[2]
+    );
+
+    // Local bookmark 0 has no SSH badge; remote bookmarks 1..=3 render compact fixed-width SSH badges.
+    assert!(rt.find("bookmarks-ssh-badge-0").is_none());
+    for bm_idx in 1..=3 {
+        let badge = rect_of(&rt, &format!("bookmarks-ssh-badge-{bm_idx}"));
+        let jump = rect_of(&rt, &format!("bookmarks-jump-{bm_idx}"));
+        let remove = rect_of(&rt, &format!("bookmarks-remove-{bm_idx}"));
+        assert!(badge[2] > 16.0 && badge[2] < 48.0, "compact SSH pill width");
+        assert!(
+            remove[0] + remove[2] <= card[0] + card[2] + 0.5,
+            "remove button for bookmark {bm_idx} must stay within 340px popover card"
+        );
+        assert!(
+            jump[0] + jump[2] <= remove[0] + 1.0,
+            "long hostname in bookmark {bm_idx} must truncate and never overlap remove button"
+        );
+    }
 }
 
 #[test]
@@ -3560,10 +3608,17 @@ fn connect_server_popover_remote_badge_and_metadata_quick_look_render_and_intera
     assert!(rt.find("pane-left-ssh-badge").is_some());
     assert!(rt.find("pane-right-ssh-badge").is_none());
 
-    // 2. Opening Quick Look on a remote regular file renders immediate metadata card.
+    // 2. Opening Quick Look on a remote text file starts debounced loading, while moving to a
+    //    remote directory renders an immediate zero-download metadata card with no thumbnail.
     rt.update(|s, tx| s.open_preview_for_active(tx));
     rt.frame(0.0);
     assert!(rt.find("quick-look-header").is_some());
+    assert!(rt.find("quick-look-loading").is_some());
+    assert!(rt.state.pending_remote_preview.is_some());
+
+    rt.state.left.select_index(1); // nginx directory
+    rt.update(|s, tx| s.refresh_preview_for_active(tx));
+    rt.frame(0.0);
     assert!(rt.find("quick-look-metadata-card").is_some());
     assert!(rt.find("quick-look-thumbnail-body").is_none());
 

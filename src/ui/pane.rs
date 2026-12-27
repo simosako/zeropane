@@ -641,31 +641,21 @@ fn pane_content(p: &'static Palette, state: &AppState, side: PaneSide, is_active
         })
         .drop_feedback(move |s: &AppState, info: &DropInfo<'_>| {
             let pane = s.pane(side);
-            let Some(cwd) = pane.local_cwd() else {
-                return rune::DropFeedback::none();
-            };
-            s.evaluate_external_drop_feedback(&DropTarget::Pane(side), cwd, pane.dev_id, info)
+            s.evaluate_external_drop_feedback(&DropTarget::Pane(side), &pane.cwd, pane.dev_id, info)
         })
         .on_drop_hover(move |s: &mut AppState, over: bool, tx: &mut rune::Tx| {
-            let Some(dst_dir) = s.pane(side).local_cwd().map(std::path::Path::to_path_buf) else {
-                return;
-            };
+            let dst_dir = s.pane(side).cwd.clone();
             let dst_dev_id = s.pane(side).dev_id;
             s.update_external_drop_hover(DropTarget::Pane(side), dst_dir, dst_dev_id, over, tx);
         })
         .on_drop_move(move |s: &mut AppState, _pt, tx: &mut rune::Tx| {
-            let Some(dst_dir) = s.pane(side).local_cwd().map(std::path::Path::to_path_buf) else {
-                return;
-            };
+            let dst_dir = s.pane(side).cwd.clone();
             let dst_dev_id = s.pane(side).dev_id;
             s.update_external_drop_move(DropTarget::Pane(side), dst_dir, dst_dev_id, tx);
         })
         .on_drop_files(
             move |s: &mut AppState, paths: &[std::path::PathBuf], tx: &mut rune::Tx| {
-                let Some(dst_dir) = s.pane(side).local_cwd().map(std::path::Path::to_path_buf)
-                else {
-                    return;
-                };
+                let dst_dir = s.pane(side).cwd.clone();
                 let dst_dev_id = s.pane(side).dev_id;
                 s.handle_external_file_drop(
                     paths,
@@ -966,42 +956,24 @@ fn entry_row(
                     row_drop_info(s, side, index).map_or_else(
                         DropFeedback::none,
                         |(target, dst_dir, dev_id)| {
-                            dst_dir
-                                .as_local_path()
-                                .map_or_else(DropFeedback::none, |local_dst| {
-                                    s.evaluate_external_drop_feedback(
-                                        &target, local_dst, dev_id, info,
-                                    )
-                                })
+                            s.evaluate_external_drop_feedback(&target, &dst_dir, dev_id, info)
                         },
                     )
                 })
                 .on_drop_hover(move |s: &mut AppState, over: bool, tx: &mut rune::Tx| {
-                    if let Some((target, dst_dir, dev_id)) = row_drop_info(s, side, index)
-                        && let Some(local_dst) = dst_dir.as_local_path()
-                    {
-                        s.update_external_drop_hover(
-                            target,
-                            local_dst.to_path_buf(),
-                            dev_id,
-                            over,
-                            tx,
-                        );
+                    if let Some((target, dst_dir, dev_id)) = row_drop_info(s, side, index) {
+                        s.update_external_drop_hover(target, dst_dir, dev_id, over, tx);
                     }
                 })
                 .on_drop_move(move |s: &mut AppState, _pt, tx: &mut rune::Tx| {
-                    if let Some((target, dst_dir, dev_id)) = row_drop_info(s, side, index)
-                        && let Some(local_dst) = dst_dir.as_local_path()
-                    {
-                        s.update_external_drop_move(target, local_dst.to_path_buf(), dev_id, tx);
+                    if let Some((target, dst_dir, dev_id)) = row_drop_info(s, side, index) {
+                        s.update_external_drop_move(target, dst_dir, dev_id, tx);
                     }
                 })
                 .on_drop_files(
                     move |s: &mut AppState, paths: &[PathBuf], tx: &mut rune::Tx| {
-                        if let Some((target, dst_dir, dev_id)) = row_drop_info(s, side, index)
-                            && let Some(local_dst) = dst_dir.as_local_path()
-                        {
-                            s.handle_external_file_drop(paths, &target, local_dst, dev_id, tx);
+                        if let Some((target, dst_dir, dev_id)) = row_drop_info(s, side, index) {
+                            s.handle_external_file_drop(paths, &target, &dst_dir, dev_id, tx);
                         }
                     },
                 );

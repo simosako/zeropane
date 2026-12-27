@@ -13,15 +13,16 @@ use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::{self, FileDiff, LineKind};
 use rune_kit_core::markdown::{self, Block};
 
-use crate::fs::EntryKind;
+use crate::fs::{DirEntry, EntryKind};
+use crate::location::Location;
 use crate::theme;
 
 use super::classify::{classify_image_extension, is_thumbnail_skipped};
 use super::{
     AnsiLogLoaded, BINARY_SNIFF_BYTES, DiffLoaded, HighlightedLine, MARKDOWN_MAX_LOCAL_IMAGES,
-    MAX_LINE_BYTES, MarkdownImageRef, MarkdownLoaded, MermaidLoaded, PreviewOutcome,
-    PreviewPayload, TEXT_PREVIEW_MAX_BYTES, TextPreview, format_read_error, load_metadata_outcome,
-    write_count, write_thousands,
+    MAX_LINE_BYTES, MarkdownImageRef, MarkdownLoaded, MermaidLoaded, PreviewKind, PreviewOutcome,
+    PreviewPayload, TEXT_PREVIEW_MAX_BYTES, TextPreview, build_remote_metadata, format_read_error,
+    load_metadata_outcome, write_count, write_thousands,
 };
 
 pub(super) fn write_diff_summary(
@@ -60,6 +61,31 @@ pub fn count_diff_lines(files: &[FileDiff]) -> (usize, usize) {
         }
     }
     (additions, deletions)
+}
+
+enum BinaryDecodeReason {
+    NulByte,
+    InvalidUtf8,
+}
+
+/// Validates bounded bytes as UTF-8, rejecting NUL bytes in the sniff window and trimming any
+/// trailing incomplete UTF-8 sequence when truncated at the read cap.
+fn decode_bounded_utf8(mut buf: Vec<u8>, truncated: bool) -> Result<String, BinaryDecodeReason> {
+    let sniff_len = buf.len().min(BINARY_SNIFF_BYTES);
+    if buf[..sniff_len].contains(&0) {
+        return Err(BinaryDecodeReason::NulByte);
+    }
+
+    match String::from_utf8(buf) {
+        Ok(source) => Ok(source),
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+            let valid_len = err.utf8_error().valid_up_to();
+            buf = err.into_bytes();
+            buf.truncate(valid_len);
+            String::from_utf8(buf).map_err(|_| BinaryDecodeReason::InvalidUtf8)
+        }
+        Err(_) => Err(BinaryDecodeReason::InvalidUtf8),
+    }
 }
 
 enum BoundedUtf8Outcome {
@@ -116,58 +142,221 @@ fn read_bounded_utf8_text(
 
     let total_bytes = meta_len.unwrap_or(buf.len() as u64);
 
-    // Reject obvious binary payloads containing NUL bytes in the sniff window.
-    let sniff_len = buf.len().min(BINARY_SNIFF_BYTES);
-    if buf[..sniff_len].contains(&0) {
-        return BoundedUtf8Outcome::Fallback(Box::new(load_metadata_outcome(
-            path,
-            EntryKind::File,
-            "Binary file",
-            home_dir,
-            now,
-            Some(
-                "Binary content cannot be displayed as text — press Return to open with the default macOS app."
-                    .to_owned(),
-            ),
-            allow_thumbnail_fallback,
-        )));
-    }
-
-    let non_utf8_fallback = || {
-        BoundedUtf8Outcome::Fallback(Box::new(load_metadata_outcome(
-            path,
-            EntryKind::File,
-            "Binary file",
-            home_dir,
-            now,
-            Some(
-                "Non-UTF-8 content cannot be displayed as text — press Return to open with the default macOS app."
-                    .to_owned(),
-            ),
-            allow_thumbnail_fallback,
-        )))
-    };
-
-    // Validate and transfer ownership in a single UTF-8 pass; when truncated mid-character at the
-    // read cap, trim the trailing incomplete sequence and convert the valid prefix.
-    let source = match String::from_utf8(buf) {
-        Ok(source) => source,
-        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
-            let valid_len = err.utf8_error().valid_up_to();
-            let mut bytes = err.into_bytes();
-            bytes.truncate(valid_len);
-            match String::from_utf8(bytes) {
-                Ok(source) => source,
-                Err(_) => return non_utf8_fallback(),
-            }
+    match decode_bounded_utf8(buf, truncated) {
+        Ok(source) => BoundedUtf8Outcome::Text {
+            source,
+            total_bytes,
+            truncated,
+        },
+        Err(BinaryDecodeReason::NulByte) => {
+            BoundedUtf8Outcome::Fallback(Box::new(load_metadata_outcome(
+                path,
+                EntryKind::File,
+                "Binary file",
+                home_dir,
+                now,
+                Some(
+                    "Binary content cannot be displayed as text — press Return to open with the default macOS app."
+                        .to_owned(),
+                ),
+                allow_thumbnail_fallback,
+            )))
         }
-        Err(_) => return non_utf8_fallback(),
+        Err(BinaryDecodeReason::InvalidUtf8) => {
+            BoundedUtf8Outcome::Fallback(Box::new(load_metadata_outcome(
+                path,
+                EntryKind::File,
+                "Binary file",
+                home_dir,
+                now,
+                Some(
+                    "Non-UTF-8 content cannot be displayed as text — press Return to open with the default macOS app."
+                        .to_owned(),
+                ),
+                allow_thumbnail_fallback,
+            )))
+        }
+    }
+}
+
+/// Builds a remote text/code/Markdown/Mermaid/Diff/ANSI-log [`PreviewOutcome`] purely from
+/// bounded in-memory bytes fetched via SFTP prefix read (zero extra SFTP requests).
+#[must_use]
+pub(super) fn build_remote_text_outcome(
+    entry: &DirEntry,
+    classified: PreviewKind,
+    remote_kind_label: &str,
+    bytes: Vec<u8>,
+    total_size: Option<u64>,
+    truncated: bool,
+) -> PreviewOutcome {
+    let total_bytes = total_size
+        .or(entry.size_bytes)
+        .unwrap_or(bytes.len() as u64);
+    let location = entry.path.clone();
+
+    let source = match decode_bounded_utf8(bytes, truncated) {
+        Ok(source) => source,
+        Err(reason) => {
+            let note = match reason {
+                BinaryDecodeReason::NulByte => {
+                    "Remote binary content cannot be displayed as text.".to_owned()
+                }
+                BinaryDecodeReason::InvalidUtf8 => {
+                    "Remote non-UTF-8 content cannot be displayed as text.".to_owned()
+                }
+            };
+            let meta = build_remote_metadata(
+                entry,
+                Some("Remote Binary file"),
+                Some(total_bytes),
+                Some(note),
+            );
+            return PreviewOutcome::for_location(
+                location,
+                "Remote Binary file",
+                Some(total_bytes),
+                PreviewPayload::Metadata(meta),
+            );
+        }
     };
 
-    BoundedUtf8Outcome::Text {
+    build_rich_outcome_from_source(
+        location,
+        classified,
+        remote_kind_label,
         source,
         total_bytes,
         truncated,
+        Vec::new(),
+    )
+}
+
+fn build_rich_outcome_from_source(
+    location: Location,
+    classified: PreviewKind,
+    kind_label: &str,
+    source: String,
+    total_bytes: u64,
+    truncated: bool,
+    markdown_local_images: Vec<MarkdownImageRef>,
+) -> PreviewOutcome {
+    match classified {
+        PreviewKind::Markdown { .. } => {
+            let shown_bytes = source.len();
+            PreviewOutcome::for_location(
+                location,
+                kind_label,
+                Some(total_bytes),
+                PreviewPayload::Markdown(MarkdownLoaded {
+                    source: Arc::from(source),
+                    total_bytes,
+                    shown_bytes,
+                    truncated,
+                    local_images: markdown_local_images,
+                }),
+            )
+        }
+        PreviewKind::Mermaid { .. } => {
+            let shown_bytes = source.len();
+            PreviewOutcome::for_location(
+                location,
+                kind_label,
+                Some(total_bytes),
+                PreviewPayload::Mermaid(MermaidLoaded {
+                    source: Arc::from(source),
+                    total_bytes,
+                    shown_bytes,
+                    truncated,
+                }),
+            )
+        }
+        PreviewKind::Diff { .. } => {
+            let files = diff::parse(&source);
+            if files.is_empty() {
+                let lang = Lang::from_name("diff").unwrap_or(Lang::PLAIN);
+                let preview = highlight_text_source(&source, lang, total_bytes, truncated);
+                return PreviewOutcome::for_location(
+                    location,
+                    kind_label,
+                    Some(total_bytes),
+                    PreviewPayload::Text(preview),
+                );
+            }
+            let file_count = files.len();
+            let (additions, deletions) = count_diff_lines(&files);
+            let shown_bytes = source.len();
+            PreviewOutcome::for_location(
+                location,
+                kind_label,
+                Some(total_bytes),
+                PreviewPayload::Diff(Box::new(DiffLoaded {
+                    files,
+                    file_count,
+                    additions,
+                    deletions,
+                    total_bytes,
+                    shown_bytes,
+                    truncated,
+                })),
+            )
+        }
+        PreviewKind::AnsiLog { .. } => PreviewOutcome::for_location(
+            location,
+            kind_label,
+            Some(total_bytes),
+            PreviewPayload::AnsiLog(Box::new(AnsiLogLoaded {
+                log: AnsiLog::parse(&source),
+                total_bytes,
+                shown_bytes: source.len(),
+                truncated,
+            })),
+        ),
+        PreviewKind::PlainText { .. } => {
+            if contains_ansi_csi(&source) {
+                let ansi_label = if location.is_remote() {
+                    "Remote ANSI log"
+                } else {
+                    "ANSI log"
+                };
+                return PreviewOutcome::for_location(
+                    location,
+                    ansi_label,
+                    Some(total_bytes),
+                    PreviewPayload::AnsiLog(Box::new(AnsiLogLoaded {
+                        log: AnsiLog::parse(&source),
+                        total_bytes,
+                        shown_bytes: source.len(),
+                        truncated,
+                    })),
+                );
+            }
+            let preview = highlight_text_source(&source, Lang::PLAIN, total_bytes, truncated);
+            PreviewOutcome::for_location(
+                location,
+                kind_label,
+                Some(total_bytes),
+                PreviewPayload::Text(preview),
+            )
+        }
+        PreviewKind::Code { lang, .. } => {
+            let preview = highlight_text_source(&source, lang, total_bytes, truncated);
+            PreviewOutcome::for_location(
+                location,
+                kind_label,
+                Some(total_bytes),
+                PreviewPayload::Text(preview),
+            )
+        }
+        _ => {
+            let preview = highlight_text_source(&source, Lang::PLAIN, total_bytes, truncated);
+            PreviewOutcome::for_location(
+                location,
+                kind_label,
+                Some(total_bytes),
+                PreviewPayload::Text(preview),
+            )
+        }
     }
 }
 

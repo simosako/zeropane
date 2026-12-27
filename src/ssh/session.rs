@@ -18,9 +18,9 @@ use std::time::SystemTime;
 use crate::fs::DirListing;
 use crate::location::{ParsedSshLocation, RemotePath, SshTarget, normalize_posix_path};
 use crate::ssh::sftp::{
-    MAX_REMOTE_DIR_ENTRIES, SSH_FX_NO_SUCH_FILE, SSH_FXF_CREAT, SSH_FXF_EXCL, SSH_FXF_READ,
-    SSH_FXF_TRUNC, SSH_FXF_WRITE, SftpAttrs, SftpClient, SftpError, SftpRawEntry, SftpWriteState,
-    build_remote_dir_listing,
+    MAX_REMOTE_DIR_ENTRIES, RemotePrefixRead, SSH_FX_NO_SUCH_FILE, SSH_FXF_CREAT, SSH_FXF_EXCL,
+    SSH_FXF_READ, SSH_FXF_TRUNC, SSH_FXF_WRITE, SftpAttrs, SftpClient, SftpError, SftpRawEntry,
+    SftpWriteState, build_remote_dir_listing,
 };
 
 /// Monotonic counter for unique hidden backup names during non-POSIX overwrite renames.
@@ -164,6 +164,19 @@ pub trait RemoteFsBackend: Send + Sync {
         is_cancelled: &(dyn Fn() -> bool + Send + Sync),
         on_progress: &mut dyn FnMut(u64),
     ) -> Result<u64, RemoteFsError>;
+
+    /// Reads at most `max_bytes` from `remote_src` directly into memory with cooperative
+    /// cancellation and zero local disk staging (used by bounded remote Quick Look previews).
+    ///
+    /// When `strict_max_size` is `true` and the file exceeds `max_bytes`, returns an empty
+    /// `truncated: true` result without transferring payload chunks beyond the cap.
+    fn read_file_prefix(
+        &self,
+        remote_src: &RemotePath,
+        max_bytes: usize,
+        strict_max_size: bool,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<RemotePrefixRead, RemoteFsError>;
 
     /// Copies a regular file between two paths on the same SSH host, using OpenSSH `copy-data`
     /// when supported and falling back transparently to pipelined streaming.
@@ -331,6 +344,13 @@ trait ManagedSession: Send {
         is_cancelled: &dyn Fn() -> bool,
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), SftpError>,
     ) -> Result<u64, SftpError>;
+    fn read_file_prefix(
+        &mut self,
+        path: &str,
+        max_bytes: usize,
+        strict_max_size: bool,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<RemotePrefixRead, SftpError>;
     fn write_file_from_reader(
         &mut self,
         handle: &[u8],
@@ -513,6 +533,17 @@ impl ManagedSession for LiveSshSession {
     ) -> Result<u64, SftpError> {
         self.client
             .read_file_pipelined(handle, known_size, is_cancelled, on_chunk)
+    }
+
+    fn read_file_prefix(
+        &mut self,
+        path: &str,
+        max_bytes: usize,
+        strict_max_size: bool,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<RemotePrefixRead, SftpError> {
+        self.client
+            .read_file_prefix(path, max_bytes, strict_max_size, is_cancelled)
     }
 
     fn write_file_from_reader(
@@ -1044,6 +1075,21 @@ impl RemoteFsBackend for SshSessionManager {
         Ok(bytes)
     }
 
+    fn read_file_prefix(
+        &self,
+        remote_src: &RemotePath,
+        max_bytes: usize,
+        strict_max_size: bool,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<RemotePrefixRead, RemoteFsError> {
+        if is_cancelled() {
+            return Err(RemoteFsError::Cancelled);
+        }
+        self.with_session(&remote_src.target, |session| {
+            session.read_file_prefix(&remote_src.path, max_bytes, strict_max_size, is_cancelled)
+        })
+    }
+
     fn copy_remote_file_same_host(
         &self,
         src: &RemotePath,
@@ -1573,6 +1619,47 @@ mod tests {
             Ok(data.len() as u64)
         }
 
+        fn read_file_prefix(
+            &mut self,
+            path: &str,
+            max_bytes: usize,
+            strict_max_size: bool,
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<RemotePrefixRead, SftpError> {
+            if is_cancelled() {
+                return Err(SftpError::Cancelled);
+            }
+            if self.fail_transport.load(Ordering::SeqCst) {
+                return Err(SftpError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                )));
+            }
+            let files = self.files.lock().expect("files");
+            let Some(data) = files.get(path) else {
+                return Err(SftpError::Status {
+                    code: SSH_FX_NO_SUCH_FILE,
+                    message: "No such file".to_owned(),
+                });
+            };
+            let total_size = Some(data.len() as u64);
+            let truncated = data.len() > max_bytes;
+            let bytes = if truncated {
+                if strict_max_size {
+                    Vec::new()
+                } else {
+                    data[..max_bytes].to_vec()
+                }
+            } else {
+                data.clone()
+            };
+            Ok(RemotePrefixRead {
+                bytes,
+                total_size,
+                truncated,
+            })
+        }
+
         fn write_file_from_reader(
             &mut self,
             handle: &[u8],
@@ -1911,5 +1998,57 @@ mod tests {
             files_b.lock().expect("fb").get("/from_b.bin"),
             Some(&b"payload-from-alpha".to_vec())
         );
+    }
+
+    #[test]
+    fn session_manager_read_file_prefix_bounds_bytes_and_evicts_on_transport_error() {
+        let target = SshTarget::new("preview-host");
+        let files = Arc::new(Mutex::new(HashMap::from([(
+            "/var/log/app.log".to_owned(),
+            b"0123456789abcdef".to_vec(),
+        )])));
+        let fail_transport = Arc::new(AtomicBool::new(false));
+        let terminated = Arc::new(AtomicUsize::new(0));
+
+        let files_c = Arc::clone(&files);
+        let fail_c = Arc::clone(&fail_transport);
+        let term_c = Arc::clone(&terminated);
+        let manager = SshSessionManager::with_connector(Arc::new(move |_| {
+            let mut sess =
+                FakeManagedSession::new("/home/deploy", Arc::clone(&fail_c), Arc::clone(&term_c));
+            sess.files = Arc::clone(&files_c);
+            Ok(Box::new(sess))
+        }));
+
+        let path = RemotePath::new(target.clone(), "/var/log/app.log");
+        let full = manager
+            .read_file_prefix(&path, 64, false, &|| false)
+            .expect("full prefix");
+        assert_eq!(full.bytes, b"0123456789abcdef");
+        assert_eq!(full.total_size, Some(16));
+        assert!(!full.truncated);
+
+        let trunc = manager
+            .read_file_prefix(&path, 6, false, &|| false)
+            .expect("truncated prefix");
+        assert_eq!(trunc.bytes, b"012345");
+        assert_eq!(trunc.total_size, Some(16));
+        assert!(trunc.truncated);
+
+        let strict = manager
+            .read_file_prefix(&path, 6, true, &|| false)
+            .expect("strict prefix");
+        assert!(strict.bytes.is_empty());
+        assert_eq!(strict.total_size, Some(16));
+        assert!(strict.truncated);
+
+        // Transport failure evicts the cached session cleanly.
+        assert_eq!(manager.active_targets(), vec![target.clone()]);
+        fail_transport.store(true, Ordering::SeqCst);
+        let err = manager
+            .read_file_prefix(&path, 64, false, &|| false)
+            .expect_err("transport error");
+        assert!(matches!(err, RemoteFsError::Message(ref m) if m.contains("Connection closed")));
+        assert!(manager.active_targets().is_empty());
     }
 }

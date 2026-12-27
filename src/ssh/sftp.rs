@@ -45,6 +45,7 @@ pub const SSH_FXP_CLOSE: u8 = 4;
 pub const SSH_FXP_READ: u8 = 5;
 pub const SSH_FXP_WRITE: u8 = 6;
 pub const SSH_FXP_LSTAT: u8 = 7;
+pub const SSH_FXP_FSTAT: u8 = 8;
 pub const SSH_FXP_SETSTAT: u8 = 9;
 pub const SSH_FXP_OPENDIR: u8 = 11;
 pub const SSH_FXP_READDIR: u8 = 12;
@@ -252,6 +253,19 @@ pub struct SftpExtensions {
     pub copy_data: bool,
 }
 
+/// Bounded prefix read result returned by [`SftpClient::read_file_prefix`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePrefixRead {
+    /// Bytes read from offset 0 (at most `max_bytes`, or empty when `strict_max_size` rejected an
+    /// oversized file).
+    pub bytes: Vec<u8>,
+    /// Total file size in bytes learned from `SSH_FXP_FSTAT` when reported by the server.
+    pub total_size: Option<u64>,
+    /// `true` when the remote file exceeded `max_bytes` (either detected via `FSTAT` strict
+    /// pre-check or by observing byte `max_bytes + 1` during reading).
+    pub truncated: bool,
+}
+
 /// Stateful SFTP v3 client operating over paired `Read` and `Write` streams.
 pub struct SftpClient<R, W> {
     reader: R,
@@ -368,6 +382,28 @@ impl<R: Read, W: Write> SftpClient<R, W> {
     /// Queries metadata for `path` without following symbolic links (`SSH_FXP_LSTAT`).
     pub fn lstat(&mut self, path: &str) -> Result<SftpAttrs, SftpError> {
         self.stat_impl(SSH_FXP_LSTAT, path)
+    }
+
+    /// Queries metadata for an already-open file handle (`SSH_FXP_FSTAT`).
+    pub fn fstat(&mut self, handle: &[u8]) -> Result<SftpAttrs, SftpError> {
+        let req_id = self.alloc_id();
+        let mut payload = Vec::with_capacity(8 + handle.len());
+        push_u32(&mut payload, req_id);
+        push_bytes(&mut payload, handle);
+        write_packet(&mut self.writer, SSH_FXP_FSTAT, &payload)?;
+
+        let (pkt_type, body) = read_packet(&mut self.reader)?;
+        let mut dec = PacketDecoder::new(&body);
+        let resp_id = dec.read_u32()?;
+        ensure_matching_id(req_id, resp_id)?;
+
+        match pkt_type {
+            SSH_FXP_ATTRS => decode_attrs(&mut dec),
+            SSH_FXP_STATUS => Err(decode_status(&mut dec)?),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected response {other} to FSTAT"
+            ))),
+        }
     }
 
     /// Creates a remote directory (`SSH_FXP_MKDIR`) with optional POSIX permission bits.
@@ -1061,6 +1097,260 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         } else {
             Ok(total_read)
         }
+    }
+
+    /// Reads at most `max_bytes` from `path` over SFTP (`OPEN` → best-effort `FSTAT` → bounded
+    /// pipelined `READ` stopping at `max_bytes + 1` or cancellation → `CLOSE`).
+    ///
+    /// When `strict_max_size` is `true` and `FSTAT` reports a size larger than `max_bytes`, the
+    /// handle is closed immediately with zero `SSH_FXP_READ` requests and an empty, `truncated:
+    /// true` [`RemotePrefixRead`] is returned. If the file exceeds `max_bytes` during streaming
+    /// (for example when `FSTAT` omitted size or the file grew mid-read), reading stops at
+    /// `max_bytes + 1` bytes, in-flight responses are drained, `SSH_FXP_CLOSE` is sent, and
+    /// `bytes` is cleared (when `strict_max_size`) or truncated to `max_bytes`.
+    pub fn read_file_prefix(
+        &mut self,
+        path: &str,
+        max_bytes: usize,
+        strict_max_size: bool,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<RemotePrefixRead, SftpError> {
+        if is_cancelled() {
+            return Err(SftpError::Cancelled);
+        }
+
+        let handle = self.open(path, SSH_FXF_READ, SftpAttrs::default())?;
+
+        // Best-effort FSTAT to learn total file size and enforce strict pre-check without reading.
+        let total_size = match self.fstat(&handle) {
+            Ok(attrs) => attrs.size,
+            Err(err) if err.is_transport_error() => return Err(err),
+            Err(_) => None,
+        };
+
+        if strict_max_size && total_size.is_some_and(|sz| sz > max_bytes as u64) {
+            if let Err(close_err) = self.close(&handle)
+                && close_err.is_transport_error()
+            {
+                return Err(close_err);
+            }
+            return Ok(RemotePrefixRead {
+                bytes: Vec::new(),
+                total_size,
+                truncated: true,
+            });
+        }
+
+        let target_cap = max_bytes.saturating_add(1);
+        let initial_cap = total_size
+            .and_then(|sz| usize::try_from(sz).ok())
+            .map_or(target_cap.min(64 * 1024), |sz| sz.min(target_cap));
+        let mut bytes = Vec::with_capacity(initial_cap);
+        let mut chunk_size = SFTP_PIPELINE_CHUNK_SIZE;
+        let mut next_read_offset = 0u64;
+        let mut in_flight: VecDeque<(u32, u64, usize)> =
+            VecDeque::with_capacity(SFTP_PIPELINE_WINDOW);
+        let mut eof_reached = false;
+        let mut transport_broken = false;
+        let mut first_err: Option<SftpError> = None;
+
+        'outer: loop {
+            if !eof_reached && bytes.len() < target_cap && next_read_offset < target_cap as u64 {
+                let wanted_end = match total_size {
+                    Some(sz) if sz < target_cap as u64 => sz.max(1),
+                    _ => target_cap as u64,
+                };
+                let target_window = if next_read_offset < wanted_end {
+                    let remaining = wanted_end - next_read_offset;
+                    let needed = remaining.div_ceil(chunk_size as u64);
+                    usize::try_from(needed)
+                        .unwrap_or(SFTP_PIPELINE_WINDOW)
+                        .clamp(1, SFTP_PIPELINE_WINDOW)
+                } else {
+                    1
+                };
+
+                let mut sent_any = false;
+                while in_flight.len() < target_window && next_read_offset < target_cap as u64 {
+                    if is_cancelled() {
+                        first_err = Some(SftpError::Cancelled);
+                        break;
+                    }
+                    let req_len_u64 = (target_cap as u64 - next_read_offset).min(chunk_size as u64);
+                    let req_len = u32::try_from(req_len_u64).unwrap_or(chunk_size as u32);
+                    let req_id = self.alloc_id();
+                    if let Err(err) =
+                        self.send_read_buffered(req_id, &handle, next_read_offset, req_len)
+                    {
+                        transport_broken = true;
+                        first_err = Some(err);
+                        break;
+                    }
+                    in_flight.push_back((req_id, next_read_offset, req_len as usize));
+                    next_read_offset += req_len_u64;
+                    sent_any = true;
+                }
+                if sent_any
+                    && !transport_broken
+                    && let Err(err) = self.writer.flush()
+                {
+                    transport_broken = true;
+                    first_err = Some(SftpError::Io(err));
+                }
+                if first_err.is_some() {
+                    break 'outer;
+                }
+            }
+
+            let Some((expected_id, req_offset, req_len)) = in_flight.pop_front() else {
+                break;
+            };
+
+            let (pkt_type, body) = match read_packet(&mut self.reader) {
+                Ok(pkt) => pkt,
+                Err(err) => {
+                    transport_broken = true;
+                    first_err = Some(err);
+                    break;
+                }
+            };
+            let mut dec = PacketDecoder::new(&body);
+            let resp_id = match dec.read_u32() {
+                Ok(id) => id,
+                Err(err) => {
+                    transport_broken = true;
+                    first_err = Some(err);
+                    break;
+                }
+            };
+            if let Err(err) = ensure_matching_id(expected_id, resp_id) {
+                transport_broken = true;
+                first_err = Some(err);
+                break;
+            }
+
+            match pkt_type {
+                SSH_FXP_DATA => {
+                    let data = match dec.read_bytes() {
+                        Ok(chunk) => chunk,
+                        Err(err) => {
+                            transport_broken = true;
+                            first_err = Some(err);
+                            break;
+                        }
+                    };
+                    if data.is_empty() {
+                        eof_reached = true;
+                        continue;
+                    }
+                    let take = data.len().min(target_cap.saturating_sub(bytes.len()));
+                    bytes.extend_from_slice(&data[..take]);
+                    if bytes.len() >= target_cap {
+                        break 'outer;
+                    }
+
+                    if data.len() < req_len {
+                        // Short read before hitting `target_cap`: drain ahead-of-offset requests
+                        // and probe synchronously at the exact tail offset.
+                        if let Err(err) = self.drain_read_responses(&mut in_flight) {
+                            transport_broken = err.is_transport_error();
+                            first_err = Some(err);
+                            break;
+                        }
+                        if is_cancelled() {
+                            first_err = Some(SftpError::Cancelled);
+                            break;
+                        }
+                        let tail_offset = req_offset + data.len() as u64;
+                        let probe_len_u64 = ((target_cap - bytes.len()) as u64)
+                            .min(chunk_size as u64)
+                            .max(1);
+                        let probe_len = u32::try_from(probe_len_u64).unwrap_or(chunk_size as u32);
+                        match self.read_single_chunk(&handle, tail_offset, probe_len) {
+                            Ok(Some(tail)) if !tail.is_empty() => {
+                                let take_tail =
+                                    tail.len().min(target_cap.saturating_sub(bytes.len()));
+                                bytes.extend_from_slice(&tail[..take_tail]);
+                                next_read_offset = tail_offset + tail.len() as u64;
+                                if bytes.len() >= target_cap {
+                                    break 'outer;
+                                }
+                                if tail.len() < probe_len as usize {
+                                    chunk_size = tail.len().clamp(1024, SFTP_PIPELINE_CHUNK_SIZE);
+                                }
+                            }
+                            Ok(_) => {
+                                eof_reached = true;
+                            }
+                            Err(err) => {
+                                transport_broken = err.is_transport_error();
+                                first_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                }
+                SSH_FXP_STATUS => match decode_status(&mut dec) {
+                    Ok(SftpError::Status {
+                        code: SSH_FX_EOF, ..
+                    }) => {
+                        eof_reached = true;
+                    }
+                    Ok(status_err) => {
+                        first_err = Some(status_err);
+                        break;
+                    }
+                    Err(proto_err) => {
+                        transport_broken = true;
+                        first_err = Some(proto_err);
+                        break;
+                    }
+                },
+                other => {
+                    transport_broken = true;
+                    first_err = Some(SftpError::Protocol(format!(
+                        "unexpected response {other} to READ"
+                    )));
+                    break;
+                }
+            }
+        }
+
+        if !transport_broken
+            && !in_flight.is_empty()
+            && let Err(drain_err) = self.drain_read_responses(&mut in_flight)
+            && (first_err.is_none() || drain_err.is_transport_error())
+        {
+            if drain_err.is_transport_error() {
+                transport_broken = true;
+            }
+            first_err = Some(drain_err);
+        }
+
+        if !transport_broken
+            && let Err(close_err) = self.close(&handle)
+            && (first_err.is_none() || close_err.is_transport_error())
+        {
+            first_err = Some(close_err);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        let truncated = bytes.len() > max_bytes;
+        if truncated {
+            if strict_max_size {
+                bytes.clear();
+            } else {
+                bytes.truncate(max_bytes);
+            }
+        }
+        Ok(RemotePrefixRead {
+            bytes,
+            total_size,
+            truncated,
+        })
     }
 
     /// Streams all bytes from `source` into an open remote file handle using bounded in-flight
@@ -1910,6 +2200,9 @@ mod tests {
         max_read_chunk: Option<usize>,
         reject_copy_data_unsupported: bool,
         fail_write_after_offset: Option<u64>,
+        fstat_unsupported: bool,
+        read_request_count: Arc<Mutex<usize>>,
+        max_read_offset_seen: Arc<Mutex<u64>>,
     }
 
     impl MockSftpServer {
@@ -1937,6 +2230,9 @@ mod tests {
                 max_read_chunk: None,
                 reject_copy_data_unsupported: false,
                 fail_write_after_offset: None,
+                fstat_unsupported: false,
+                read_request_count: Arc::new(Mutex::new(0)),
+                max_read_offset_seen: Arc::new(Mutex::new(0)),
             };
             (server, reader, closed_handles)
         }
@@ -2037,6 +2333,11 @@ mod tests {
                     let handle = dec.read_bytes().expect("handle");
                     let offset = dec.read_u64().expect("offset") as usize;
                     let req_len = dec.read_u32().expect("len") as usize;
+                    *self.read_request_count.lock().expect("read count") += 1;
+                    {
+                        let mut max_off = self.max_read_offset_seen.lock().expect("max off");
+                        *max_off = (*max_off).max((offset + req_len) as u64);
+                    }
                     let Some(path) = self.open_handles.get(&handle) else {
                         self.enqueue_status(id, SSH_FX_FAILURE, "Bad handle");
                         return;
@@ -2271,6 +2572,34 @@ mod tests {
                             );
                         }
                     }
+                }
+                SSH_FXP_FSTAT => {
+                    let id = dec.read_u32().expect("id");
+                    let handle = dec.read_bytes().expect("handle");
+                    if self.fstat_unsupported {
+                        self.enqueue_status(id, SSH_FX_OP_UNSUPPORTED, "FSTAT unsupported");
+                        return;
+                    }
+                    let Some(path) = self.open_handles.get(&handle) else {
+                        self.enqueue_status(id, SSH_FX_FAILURE, "Bad handle");
+                        return;
+                    };
+                    let files = self.files.lock().expect("lock files");
+                    let Some(content) = files.get(path) else {
+                        self.enqueue_status(id, SSH_FX_NO_SUCH_FILE, "Missing");
+                        return;
+                    };
+                    let mut resp = Vec::new();
+                    push_u32(&mut resp, id);
+                    encode_attrs(
+                        &mut resp,
+                        &SftpAttrs {
+                            size: Some(content.len() as u64),
+                            permissions: Some(S_IFREG | 0o644),
+                            mtime: Some(1_700_000_000),
+                        },
+                    );
+                    self.enqueue_packet(SSH_FXP_ATTRS, &resp);
                 }
                 SSH_FXP_STAT | SSH_FXP_LSTAT => {
                     let id = dec.read_u32().expect("id");
@@ -2741,5 +3070,134 @@ mod tests {
                 .expect("stream synchronized after write error"),
             "/home/deploy"
         );
+    }
+
+    #[test]
+    fn read_file_prefix_handles_exact_fit_truncation_strict_precheck_short_reads_and_cancel() {
+        let (server, reader, closed) = MockSftpServer::new(vec![]);
+        let read_count = Arc::clone(&server.read_request_count);
+        let max_off = Arc::clone(&server.max_read_offset_seen);
+        let small = b"hello remote preview\n".to_vec();
+        let exact: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let large: Vec<u8> = (0..600_000).map(|i| ((i * 13) % 251) as u8).collect();
+        {
+            let mut files = server.files.lock().expect("files");
+            files.insert("/small.txt".to_owned(), small.clone());
+            files.insert("/exact.txt".to_owned(), exact.clone());
+            files.insert("/large.log".to_owned(), large.clone());
+            files.insert("/empty.txt".to_owned(), Vec::new());
+        }
+
+        let mut client = SftpClient::connect(reader, server).expect("handshake");
+
+        // 1. Empty file and small file read completely with `truncated == false`.
+        let empty_res = client
+            .read_file_prefix("/empty.txt", 1024, false, &|| false)
+            .expect("empty prefix");
+        assert!(empty_res.bytes.is_empty());
+        assert_eq!(empty_res.total_size, Some(0));
+        assert!(!empty_res.truncated);
+
+        let small_res = client
+            .read_file_prefix("/small.txt", 1024, false, &|| false)
+            .expect("small prefix");
+        assert_eq!(small_res.bytes, small);
+        assert_eq!(small_res.total_size, Some(small.len() as u64));
+        assert!(!small_res.truncated);
+
+        // 2. Exact-fit file (`len == max_bytes`) is not truncated.
+        let exact_res = client
+            .read_file_prefix("/exact.txt", exact.len(), false, &|| false)
+            .expect("exact prefix");
+        assert_eq!(exact_res.bytes, exact);
+        assert_eq!(exact_res.total_size, Some(exact.len() as u64));
+        assert!(!exact_res.truncated);
+
+        // 3. Large file stops early near `max_bytes + 1` without downloading the rest.
+        *max_off.lock().expect("max off") = 0;
+        let max_bytes = 64 * 1024;
+        let trunc_res = client
+            .read_file_prefix("/large.log", max_bytes, false, &|| false)
+            .expect("truncated prefix");
+        assert!(trunc_res.truncated);
+        assert_eq!(trunc_res.total_size, Some(large.len() as u64));
+        assert_eq!(trunc_res.bytes.len(), max_bytes);
+        assert_eq!(trunc_res.bytes, large[..max_bytes]);
+        assert!(
+            *max_off.lock().expect("max off") <= (max_bytes + 1) as u64,
+            "prefix read must never request bytes past max_bytes + 1"
+        );
+
+        // 4. Strict max-size pre-check closes immediately with zero READ RPCs.
+        *read_count.lock().expect("read count") = 0;
+        let strict_res = client
+            .read_file_prefix("/large.log", 200_000, true, &|| false)
+            .expect("strict precheck");
+        assert!(strict_res.truncated);
+        assert!(strict_res.bytes.is_empty());
+        assert_eq!(strict_res.total_size, Some(large.len() as u64));
+        assert_eq!(
+            *read_count.lock().expect("read count"),
+            0,
+            "strict oversized FSTAT pre-check must transfer zero payload bytes"
+        );
+
+        // 5. Cooperative cancel mid-read drains cleanly and keeps session synchronized.
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let cancel_err = client
+            .read_file_prefix("/large.log", 256 * 1024, false, &|| {
+                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3
+            })
+            .expect_err("cancelled prefix");
+        assert!(matches!(cancel_err, SftpError::Cancelled));
+        assert_eq!(
+            client
+                .realpath(".")
+                .expect("stream synchronized after prefix cancel"),
+            "/home/deploy"
+        );
+        assert_eq!(closed.lock().expect("closed").len(), 6);
+
+        // 6. When FSTAT is unsupported and server enforces short reads, strict max-size still
+        //    caps reads at `max_bytes + 1` and returns empty truncated output.
+        let (mut no_fstat_server, no_fstat_reader, no_fstat_closed) = MockSftpServer::new(vec![]);
+        no_fstat_server.fstat_unsupported = true;
+        no_fstat_server.max_read_chunk = Some(4096);
+        no_fstat_server
+            .files
+            .lock()
+            .expect("files")
+            .insert("/photo.png".to_owned(), vec![0xAB; 50_000]);
+        let mut no_fstat_client =
+            SftpClient::connect(no_fstat_reader, no_fstat_server).expect("handshake");
+        let capped = no_fstat_client
+            .read_file_prefix("/photo.png", 16_384, true, &|| false)
+            .expect("strict read without fstat");
+        assert!(capped.truncated);
+        assert!(capped.bytes.is_empty());
+        assert_eq!(capped.total_size, None);
+        assert_eq!(no_fstat_closed.lock().expect("closed").len(), 1);
+        assert_eq!(
+            no_fstat_client
+                .realpath(".")
+                .expect("stream synchronized without fstat"),
+            "/home/deploy"
+        );
+    }
+
+    #[test]
+    fn read_file_prefix_propagates_transport_error_on_eof_stream() {
+        // Server that closes immediately after VERSION handshake triggers transport I/O error.
+        let mut init_resp = Vec::new();
+        let mut ver_body = Vec::new();
+        push_u32(&mut ver_body, 3);
+        write_packet(&mut init_resp, SSH_FXP_VERSION, &ver_body).expect("frame version");
+
+        let mut client =
+            SftpClient::connect(Cursor::new(init_resp), Vec::<u8>::new()).expect("handshake");
+        let err = client
+            .read_file_prefix("/dropped.txt", 1024, false, &|| false)
+            .expect_err("transport error");
+        assert!(err.is_transport_error());
     }
 }

@@ -67,6 +67,8 @@ pub const SCENES: &[(&str, SceneFn)] = &[
     ("connect-server", scene_connect_server),
     ("remote-delete-banner", scene_remote_delete_banner),
     ("remote-transfer-progress", scene_remote_transfer_progress),
+    ("remote-quick-look", scene_remote_quick_look),
+    ("bookmarks-remote", scene_bookmarks_remote),
 ];
 
 fn demo_left_pane() -> PaneState {
@@ -951,9 +953,9 @@ fn scene_quick_filter(state: &mut AppState) {
 fn scene_bookmarks_popover(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     state.bookmarks = vec![
-        PathBuf::from("/Users/demo/Projects/zeropane"),
-        PathBuf::from("/Users/demo/Documents/Notes"),
-        PathBuf::from("/Users/demo/Downloads/Releases"),
+        Location::local("/Users/demo/Projects/zeropane"),
+        Location::local("/Users/demo/Documents/Notes"),
+        Location::local("/Users/demo/Downloads/Releases"),
     ];
     state.open_bookmarks_popover_with_items(vec![
         QuickAccessItem {
@@ -1333,4 +1335,123 @@ fn scene_remote_transfer_progress(state: &mut AppState) {
             files_done: 0,
         },
     ));
+}
+
+fn scene_remote_quick_look(state: &mut AppState) {
+    let host = SshTarget::new("prod-web");
+    let base = RemotePath::new(host.clone(), "/srv/app");
+    let deploy_rs = DirEntry::from_parts(
+        "deploy.rs".to_owned(),
+        base.join("deploy.rs"),
+        EntryKind::File,
+        Some(312_400),
+        "just now".to_owned(),
+    )
+    .with_mode(Some(0o100_644));
+    let entries = vec![
+        DirEntry::parent_row(RemotePath::new(host, "/srv")),
+        DirEntry::from_parts(
+            "config".to_owned(),
+            base.join("config"),
+            EntryKind::Directory,
+            None,
+            "12m ago".to_owned(),
+        )
+        .with_mode(Some(0o040_755)),
+        deploy_rs.clone(),
+        DirEntry::from_parts(
+            "README.md".to_owned(),
+            base.join("README.md"),
+            EntryKind::File,
+            Some(4_280),
+            "5m ago".to_owned(),
+        )
+        .with_mode(Some(0o100_644)),
+        DirEntry::from_parts(
+            "banner.png".to_owned(),
+            base.join("banner.png"),
+            EntryKind::File,
+            Some(6_291_456),
+            "2h ago".to_owned(),
+        )
+        .with_mode(Some(0o100_644)),
+    ];
+    let left_remote = PaneState::with_entries(Location::Ssh(base), entries, 2);
+    state.reset_for_scene(
+        left_remote,
+        demo_left_pane(),
+        PaneSide::Left,
+        Some(PathBuf::from("/Users/demo")),
+    );
+
+    let source = concat!(
+        "//! Bounded remote SFTP Quick Look preview (first 256 KiB shown).\n",
+        "\n",
+        "use std::time::Duration;\n",
+        "\n",
+        "pub struct ReleaseConfig {\n",
+        "    pub host: &'static str,\n",
+        "    pub max_preview_bytes: usize,\n",
+        "    pub debounce: Duration,\n",
+        "}\n",
+        "\n",
+        "pub fn default_config() -> ReleaseConfig {\n",
+        "    ReleaseConfig {\n",
+        "        host: \"prod-web\",\n",
+        "        max_preview_bytes: 256 * 1024,\n",
+        "        debounce: Duration::from_millis(150),\n",
+        "    }\n",
+        "}\n",
+    );
+    let lang = Lang::from_name("rust").unwrap_or(Lang::PLAIN);
+    let highlighted = preview::highlight_text_source(source, lang, 312_400, true);
+    state.preview = Some(PreviewState::ready(
+        PaneSide::Right,
+        &deploy_rs,
+        "Remote Rust source file",
+        PreviewContent::Text(highlighted),
+    ));
+}
+
+fn scene_bookmarks_remote(state: &mut AppState) {
+    state.reset_for_scene(
+        demo_remote_ssh_pane(),
+        demo_left_pane(),
+        PaneSide::Left,
+        Some(PathBuf::from("/Users/demo")),
+    );
+    state.bookmarks = vec![
+        Location::local("/Users/demo/Projects/zeropane"),
+        Location::ssh(SshTarget::new("gc-ts"), "/home/sim/work"),
+        Location::ssh(
+            SshTarget {
+                host: "deploy-eu-central-1-prod-cluster-04.internal.example.com".to_owned(),
+                user: Some("operations".to_owned()),
+                port: Some(2222),
+            },
+            "/srv/deployments/microservices/billing/releases/current",
+        ),
+        Location::ssh(SshTarget::new("prod-web"), "/"),
+    ];
+    state.open_bookmarks_popover_with_items(vec![
+        QuickAccessItem {
+            kind: QuickAccessKind::Home,
+            path: PathBuf::from("/Users/demo"),
+        },
+        QuickAccessItem {
+            kind: QuickAccessKind::Desktop,
+            path: PathBuf::from("/Users/demo/Desktop"),
+        },
+        QuickAccessItem {
+            kind: QuickAccessKind::Documents,
+            path: PathBuf::from("/Users/demo/Documents"),
+        },
+        QuickAccessItem {
+            kind: QuickAccessKind::Downloads,
+            path: PathBuf::from("/Users/demo/Downloads"),
+        },
+    ]);
+    if let Some(pop) = state.bookmarks_popover.as_mut() {
+        pop.selected = 5; // highlight the first remote SSH bookmark
+    }
 }

@@ -1392,3 +1392,238 @@ fn remote_metadata_preview_populates_structured_fields_without_io_or_thumbnails(
     let link_preview = PreviewState::remote_metadata(PaneSide::Right, &link_entry, 2);
     assert_eq!(link_preview.kind_label, "Remote Symbolic Link");
 }
+
+#[test]
+fn load_remote_preview_handles_text_rich_truncation_binary_images_caps_and_zero_download_metadata()
+{
+    use crate::location::{Location, RemotePath, SshTarget};
+    use crate::remote_ops::test_virtual_fs::VirtualRemoteFs;
+
+    let vfs = VirtualRemoteFs::new();
+    let host = SshTarget::new("prod-web");
+    vfs.add_host(host.clone(), "/home/deploy");
+
+    let mk_entry = |name: &str, kind: EntryKind, size: Option<u64>, is_symlink: bool| {
+        DirEntry::from_parts(
+            name.to_owned(),
+            Location::ssh(host.clone(), format!("/srv/{name}")),
+            kind,
+            size,
+            "1m ago".to_owned(),
+        )
+        .with_mode(Some(0o100_644))
+        .with_symlink(is_symlink)
+    };
+
+    // 1. Oversized Rust code (> 256 KiB) truncates at TEXT_PREVIEW_MAX_BYTES cleanly.
+    let big_rs: Vec<u8> = "fn main() {}\n"
+        .repeat((TEXT_PREVIEW_MAX_BYTES / 13) + 100)
+        .into_bytes();
+    let rs_path = RemotePath::new(host.clone(), "/srv/main.rs");
+    vfs.put_file(&rs_path, &big_rs, 0o644, Some(1_700_000_000));
+    let rs_entry = mk_entry("main.rs", EntryKind::File, Some(big_rs.len() as u64), false);
+    assert!(is_remote_preview_fetchable(&rs_entry));
+    let rs_out = load_remote_preview(&vfs, &rs_entry, &|| false).expect("rs outcome");
+    assert_eq!(rs_out.path, rs_entry.path);
+    match rs_out.payload {
+        PreviewPayload::Text(txt) => {
+            assert!(txt.truncated);
+            assert_eq!(txt.shown_bytes, TEXT_PREVIEW_MAX_BYTES);
+            assert_eq!(txt.total_bytes, big_rs.len() as u64);
+        }
+        other => panic!("expected truncated Text payload, got {other:?}"),
+    }
+
+    // 2. Remote Markdown renders with ZERO extra SFTP requests for relative images.
+    let md_path = RemotePath::new(host.clone(), "/srv/README.md");
+    vfs.put_file(
+        &md_path,
+        b"# Deploy\n\n![arch](./diagram.png)\n",
+        0o644,
+        Some(1_700_000_000),
+    );
+    let md_entry = mk_entry("README.md", EntryKind::File, Some(32), false);
+    let calls_before_md = vfs.prefix_read_calls().len();
+    let md_out = load_remote_preview(&vfs, &md_entry, &|| false).expect("md outcome");
+    assert_eq!(
+        vfs.prefix_read_calls().len(),
+        calls_before_md + 1,
+        "remote Markdown must fetch only the .md file itself"
+    );
+    match md_out.payload {
+        PreviewPayload::Markdown(md) => {
+            assert!(md.local_images.is_empty());
+            assert!(!md.truncated);
+        }
+        other => panic!("expected Markdown payload, got {other:?}"),
+    }
+
+    // 3. Mermaid, Diff, and ANSI log (.log with CSI escapes) parse via shared pure-buffer loaders.
+    let mmd_path = RemotePath::new(host.clone(), "/srv/flow.mmd");
+    vfs.put_file(&mmd_path, b"graph TD\n  A --> B\n", 0o644, None);
+    let mmd_out = load_remote_preview(
+        &vfs,
+        &mk_entry("flow.mmd", EntryKind::File, Some(19), false),
+        &|| false,
+    )
+    .expect("mmd outcome");
+    assert!(matches!(mmd_out.payload, PreviewPayload::Mermaid(_)));
+
+    let diff_path = RemotePath::new(host.clone(), "/srv/fix.diff");
+    vfs.put_file(
+        &diff_path,
+        b"--- a/foo.rs\n+++ b/foo.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        0o644,
+        None,
+    );
+    let diff_out = load_remote_preview(
+        &vfs,
+        &mk_entry("fix.diff", EntryKind::File, Some(50), false),
+        &|| false,
+    )
+    .expect("diff outcome");
+    assert!(matches!(diff_out.payload, PreviewPayload::Diff(_)));
+
+    let log_path = RemotePath::new(host.clone(), "/srv/server.log");
+    vfs.put_file(&log_path, b"\x1b[32mOK\x1b[0m booted\n", 0o644, None);
+    let log_out = load_remote_preview(
+        &vfs,
+        &mk_entry("server.log", EntryKind::File, Some(20), false),
+        &|| false,
+    )
+    .expect("ansi log outcome");
+    assert!(matches!(log_out.payload, PreviewPayload::AnsiLog(_)));
+    assert_eq!(log_out.kind_label, "Remote ANSI log");
+
+    // 4. NUL bytes and invalid UTF-8 fall back cleanly to remote binary metadata.
+    let nul_path = RemotePath::new(host.clone(), "/srv/data.txt");
+    vfs.put_file(&nul_path, b"abc\0def", 0o644, None);
+    let nul_out = load_remote_preview(
+        &vfs,
+        &mk_entry("data.txt", EntryKind::File, Some(7), false),
+        &|| false,
+    )
+    .expect("nul fallback");
+    assert!(matches!(
+        nul_out.payload,
+        PreviewPayload::Metadata(ref meta)
+            if !meta.thumbnail_eligible
+                && meta.note.as_deref().is_some_and(|n| n.contains("binary"))
+    ));
+
+    let bad_utf8_path = RemotePath::new(host.clone(), "/srv/latin1.txt");
+    vfs.put_file(&bad_utf8_path, &[0xff, 0xfe, 0x80], 0o644, None);
+    let bad_out = load_remote_preview(
+        &vfs,
+        &mk_entry("latin1.txt", EntryKind::File, Some(3), false),
+        &|| false,
+    )
+    .expect("invalid utf8 fallback");
+    assert!(matches!(
+        bad_out.payload,
+        PreviewPayload::Metadata(ref meta)
+            if !meta.thumbnail_eligible
+                && meta.note.as_deref().is_some_and(|n| n.contains("UTF-8"))
+    ));
+
+    // 5. Image <= 4 MiB returns StartImageBytes in memory; SVG sets `is_svg = true`.
+    let png_path = RemotePath::new(host.clone(), "/srv/icon.png");
+    vfs.put_file(&png_path, crate::branding::APP_ICON_PNG, 0o644, None);
+    let png_entry = mk_entry(
+        "icon.png",
+        EntryKind::File,
+        Some(crate::branding::APP_ICON_PNG.len() as u64),
+        false,
+    );
+    assert!(is_remote_preview_fetchable(&png_entry));
+    let png_out = load_remote_preview(&vfs, &png_entry, &|| false).expect("png outcome");
+    match png_out.payload {
+        PreviewPayload::StartImageBytes {
+            bytes,
+            is_svg,
+            fallback_meta,
+        } => {
+            assert_eq!(bytes.as_ref(), crate::branding::APP_ICON_PNG);
+            assert!(!is_svg);
+            assert!(!fallback_meta.thumbnail_eligible);
+        }
+        other => panic!("expected StartImageBytes for <= 4 MiB png, got {other:?}"),
+    }
+
+    let svg_path = RemotePath::new(host.clone(), "/srv/logo.svg");
+    let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0af"/></svg>"##;
+    vfs.put_file(&svg_path, svg_bytes, 0o644, None);
+    let svg_out = load_remote_preview(
+        &vfs,
+        &mk_entry(
+            "logo.svg",
+            EntryKind::File,
+            Some(svg_bytes.len() as u64),
+            false,
+        ),
+        &|| false,
+    )
+    .expect("svg outcome");
+    assert!(matches!(
+        svg_out.payload,
+        PreviewPayload::StartImageBytes { is_svg: true, .. }
+    ));
+
+    // 6. Image > 4 MiB: known size skips SFTP completely; unknown size caught by strict cap.
+    let huge_size = (REMOTE_IMAGE_PREVIEW_MAX_BYTES as u64) + 1;
+    let huge_entry = mk_entry("huge.png", EntryKind::File, Some(huge_size), false);
+    assert!(!is_remote_preview_fetchable(&huge_entry));
+    assert!(is_remote_oversized_image(&huge_entry));
+    let calls_before_huge = vfs.prefix_read_calls().len();
+    let huge_out = load_remote_preview(&vfs, &huge_entry, &|| false).expect("oversized outcome");
+    assert_eq!(
+        vfs.prefix_read_calls().len(),
+        calls_before_huge,
+        "known >4 MiB remote image must make zero SFTP prefix read calls"
+    );
+    assert!(matches!(
+        huge_out.payload,
+        PreviewPayload::Metadata(ref meta)
+            if meta.note.as_deref().is_some_and(|n| n.contains("4 MiB"))
+    ));
+
+    let unknown_huge_path = RemotePath::new(host.clone(), "/srv/mystery.jpg");
+    vfs.put_file(
+        &unknown_huge_path,
+        &vec![0xFFu8; REMOTE_IMAGE_PREVIEW_MAX_BYTES + 16],
+        0o644,
+        None,
+    );
+    let unknown_huge_entry = mk_entry("mystery.jpg", EntryKind::File, None, false);
+    let unknown_out =
+        load_remote_preview(&vfs, &unknown_huge_entry, &|| false).expect("strict oversized");
+    assert!(matches!(
+        unknown_out.payload,
+        PreviewPayload::Metadata(ref meta)
+            if meta.note.as_deref().is_some_and(|n| n.contains("4 MiB"))
+    ));
+
+    // 7. Media, PDF, ZIP, directories, and unactivated symlinks stay zero-download metadata.
+    let calls_before_zero = vfs.prefix_read_calls().len();
+    for entry in [
+        mk_entry("clip.mp4", EntryKind::File, Some(1024), false),
+        mk_entry("song.mp3", EntryKind::File, Some(1024), false),
+        mk_entry("spec.pdf", EntryKind::File, Some(1024), false),
+        mk_entry("archive.zip", EntryKind::File, Some(1024), false),
+        mk_entry("subdir", EntryKind::Directory, None, false),
+        mk_entry("link.rs", EntryKind::File, None, true),
+    ] {
+        assert!(
+            !is_remote_preview_fetchable(&entry),
+            "entry: {}",
+            entry.name
+        );
+        let out = load_remote_preview(&vfs, &entry, &|| false).expect("metadata outcome");
+        assert!(matches!(out.payload, PreviewPayload::Metadata(_)));
+    }
+    assert_eq!(
+        vfs.prefix_read_calls().len(),
+        calls_before_zero,
+        "media/PDF/ZIP/dir/symlink must make zero SFTP content downloads"
+    );
+}

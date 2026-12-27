@@ -692,7 +692,7 @@ fn external_drop_lifecycle_supports_move_copy_ephemeral_and_same_parent_rules() 
         let ok = s.handle_external_file_drop(
             &[external.join("move_me.txt")],
             &DropTarget::Pane(PaneSide::Right),
-            &right,
+            &Location::Local(right.clone()),
             Some(10),
             tx,
         );
@@ -722,7 +722,7 @@ fn external_drop_lifecycle_supports_move_copy_ephemeral_and_same_parent_rules() 
         let ok = s.handle_external_file_drop(
             &dropped,
             &DropTarget::Pane(PaneSide::Right),
-            &right,
+            &Location::Local(right.clone()),
             Some(10),
             tx,
         );
@@ -748,7 +748,7 @@ fn external_drop_lifecycle_supports_move_copy_ephemeral_and_same_parent_rules() 
         let ok = s.handle_external_file_drop(
             std::slice::from_ref(&staged_file),
             &DropTarget::Pane(PaneSide::Right),
-            &right,
+            &Location::Local(right.clone()),
             Some(10),
             tx,
         );
@@ -774,7 +774,7 @@ fn external_drop_lifecycle_supports_move_copy_ephemeral_and_same_parent_rules() 
         let ok = s.handle_external_file_drop(
             &same_parent,
             &DropTarget::Pane(PaneSide::Right),
-            &right,
+            &Location::Local(right.clone()),
             Some(10),
             tx,
         );
@@ -792,7 +792,7 @@ fn external_drop_lifecycle_supports_move_copy_ephemeral_and_same_parent_rules() 
         let ok = s.handle_external_file_drop(
             &same_parent,
             &DropTarget::Pane(PaneSide::Right),
-            &right,
+            &Location::Local(right.clone()),
             Some(10),
             tx,
         );
@@ -1134,8 +1134,8 @@ fn remote_in_app_drag_and_drop_resolves_locations_modifiers_and_blocks_external_
             .build_row_drag_out_item(PaneSide::Right, conf_idx)
             .is_none()
     );
-    // External Finder drops onto remote pane remain cleanly refused.
-    assert!(!rt.state.accepts_external_drop_target(
+    // Readable remote panes accept external Finder drop-in uploads (Phase 3).
+    assert!(rt.state.accepts_external_drop_target(
         &[left.join("local.txt")],
         &DropTarget::Pane(PaneSide::Right)
     ));
@@ -1177,5 +1177,239 @@ fn remote_in_app_drag_and_drop_resolves_locations_modifiers_and_blocks_external_
     assert_eq!(
         vfs.read_file(&srv.join("sub/app.conf")).as_deref(),
         Some(b"conf-data".as_slice())
+    );
+}
+
+#[test]
+fn external_finder_drop_in_onto_remote_ssh_pane_supports_guards_feedback_copy_and_cmd_move() {
+    use crate::location::{RemotePath, SshTarget, parse_ssh_uri};
+    use crate::pane::PaneLoadState;
+    use crate::remote_ops::test_virtual_fs::VirtualRemoteFs;
+    use rune::DragOperations;
+
+    let (_ws, left, right) = temp_workspace("ext-drop-remote");
+    let external = left.parent().expect("parent").join("finder-src");
+    let staged_dir = left
+        .parent()
+        .expect("parent")
+        .join("rune-drops")
+        .join("999-0");
+    std::fs::create_dir_all(&external).expect("external dir");
+    std::fs::create_dir_all(&staged_dir).expect("staged dir");
+    let upload_copy = external.join("notes.txt");
+    let upload_move = external.join("deploy.tar");
+    let staged_shot = staged_dir.join("Screen.png");
+    std::fs::write(&upload_copy, b"hello remote").expect("write notes");
+    std::fs::write(&upload_move, b"move-payload").expect("write deploy");
+    std::fs::write(&staged_shot, b"png-bytes").expect("write staged");
+
+    let vfs = VirtualRemoteFs::new();
+    let host = SshTarget::new("drop-host");
+    vfs.add_host(host.clone(), "/home/deploy");
+    let srv = RemotePath::new(host.clone(), "/home/deploy/srv");
+    let sub = srv.join("sub");
+    vfs.put_dir(&sub);
+    vfs.put_file(&srv.join("existing.txt"), b"old", 0o644, None);
+
+    let mut state = real_dir_state(&left, &right);
+    state.set_remote_backend(std::sync::Arc::new(vfs.clone()));
+    let mut rt = runtime_with_keys(state);
+
+    let parsed = parse_ssh_uri("ssh://drop-host/home/deploy/srv").expect("parse");
+    rt.update(|s, tx| s.connect_ssh_pane(PaneSide::Right, parsed, tx));
+    assert_eq!(rt.state.right.load_state, PaneLoadState::Ready);
+
+    let sub_idx = rt
+        .state
+        .right
+        .entries
+        .iter()
+        .position(|e| e.name == "sub")
+        .expect("sub idx");
+    let pane_target = DropTarget::Pane(PaneSide::Right);
+    let sub_target = DropTarget::DirectoryRow {
+        side: PaneSide::Right,
+        index: sub_idx,
+        path: Location::Ssh(sub.clone()),
+    };
+    let parent_target = DropTarget::ParentRow {
+        side: PaneSide::Right,
+        path: Location::Ssh(RemotePath::new(host.clone(), "/home/deploy")),
+    };
+
+    // 1. Accepts ready remote pane, directory row, and `..` parent row; rejects unready/Quick Look/modal.
+    assert!(
+        rt.state
+            .accepts_external_drop_target(std::slice::from_ref(&upload_copy), &pane_target)
+    );
+    assert!(
+        rt.state
+            .accepts_external_drop_target(std::slice::from_ref(&upload_copy), &sub_target)
+    );
+    assert!(
+        rt.state
+            .accepts_external_drop_target(std::slice::from_ref(&upload_copy), &parent_target)
+    );
+    assert!(!rt.state.accepts_external_drop_target(&[], &pane_target));
+
+    rt.state.right.load_state = PaneLoadState::Loading;
+    assert!(
+        !rt.state
+            .accepts_external_drop_target(std::slice::from_ref(&upload_copy), &pane_target)
+    );
+    rt.state.right.load_state = PaneLoadState::Error("offline".to_owned());
+    assert!(
+        !rt.state
+            .accepts_external_drop_target(std::slice::from_ref(&upload_copy), &pane_target)
+    );
+    rt.state.right.load_state = PaneLoadState::Ready;
+
+    // Quick Look shadowing Right pane blocks drops onto Right.
+    rt.state.set_active_pane(PaneSide::Left);
+    rt.update(|s, tx| s.open_preview_for_active(tx));
+    assert!(
+        !rt.state
+            .accepts_external_drop_target(std::slice::from_ref(&upload_copy), &pane_target)
+    );
+    rt.update(|s, tx| s.close_preview(tx));
+
+    // Cross-volume resolver for remote targets (`dst_dev_id = None`): default Copy, ⌘ Move,
+    // ⌥ / ⌥+⌘ Copy, ephemeral Copy-only.
+    let copy_move = DragOperations::COPY | DragOperations::MOVE;
+    assert_eq!(
+        resolve_external_drag_transfer_kind(Some(99), None, Mods::NONE, copy_move, false),
+        Some(TransferKind::Copy)
+    );
+    assert_eq!(
+        resolve_external_drag_transfer_kind(
+            Some(99),
+            None,
+            Mods {
+                cmd: true,
+                ..Mods::NONE
+            },
+            copy_move,
+            false
+        ),
+        Some(TransferKind::Move)
+    );
+    assert_eq!(
+        resolve_external_drag_transfer_kind(
+            Some(99),
+            None,
+            Mods {
+                cmd: true,
+                alt: true,
+                ..Mods::NONE
+            },
+            copy_move,
+            false
+        ),
+        Some(TransferKind::Copy)
+    );
+    assert_eq!(
+        resolve_external_drag_transfer_kind(
+            Some(99),
+            None,
+            Mods {
+                cmd: true,
+                ..Mods::NONE
+            },
+            copy_move,
+            true
+        ),
+        Some(TransferKind::Copy)
+    );
+
+    // 2. Hovering remote target tracks Location::Ssh and resolves to Copy even after dev_id probe.
+    let srv_loc = Location::Ssh(srv.clone());
+    rt.update(|s, tx| {
+        s.update_external_drop_hover(pane_target.clone(), srv_loc.clone(), None, true, tx);
+        s.apply_external_source_dev_id(None, Some(99));
+    });
+    assert_eq!(
+        rt.state.external_drop.as_ref().map(|d| d.resolved_kind),
+        Some(TransferKind::Copy)
+    );
+    assert_eq!(
+        rt.state
+            .external_drop
+            .as_ref()
+            .and_then(|d| d.hovered_target.as_ref())
+            .map(|h| &h.dst_dir),
+        Some(&srv_loc)
+    );
+
+    // 3. Default Finder drop onto remote subfolder uploads (Copy), keeping local source intact
+    //    and activating the destination remote pane.
+    rt.state.active_mods = Mods::NONE;
+    rt.update(|s, tx| {
+        let ok = s.handle_external_file_drop(
+            std::slice::from_ref(&upload_copy),
+            &sub_target,
+            &Location::Ssh(sub.clone()),
+            None,
+            tx,
+        );
+        assert!(ok);
+    });
+    assert_eq!(rt.state.active, PaneSide::Right);
+    assert!(
+        upload_copy.is_file(),
+        "default upload Copy must keep local original"
+    );
+    assert_eq!(
+        vfs.read_file(&sub.join("notes.txt")).as_deref(),
+        Some(b"hello remote".as_slice())
+    );
+
+    // 4. Holding ⌘ Command forces Move upload (deletes local source only after upload succeeds).
+    rt.state.active_mods = Mods {
+        cmd: true,
+        ..Mods::NONE
+    };
+    rt.update(|s, tx| {
+        let ok = s.handle_external_file_drop(
+            std::slice::from_ref(&upload_move),
+            &pane_target,
+            &srv_loc,
+            None,
+            tx,
+        );
+        assert!(ok);
+    });
+    assert!(
+        !upload_move.exists(),
+        "⌘ Move onto remote must remove local source after 100% upload success"
+    );
+    assert_eq!(
+        vfs.read_file(&srv.join("deploy.tar")).as_deref(),
+        Some(b"move-payload".as_slice())
+    );
+
+    // 5. Ephemeral macOS staged promise stays Copy-only even when ⌘ Command is held.
+    rt.state.active_mods = Mods {
+        cmd: true,
+        ..Mods::NONE
+    };
+    rt.update(|s, tx| {
+        let ok = s.handle_external_file_drop(
+            std::slice::from_ref(&staged_shot),
+            &parent_target,
+            &Location::Ssh(RemotePath::new(host.clone(), "/home/deploy")),
+            None,
+            tx,
+        );
+        assert!(ok);
+    });
+    rt.state.active_mods = Mods::NONE;
+    assert!(
+        staged_shot.is_file(),
+        "ephemeral staged drop must remain Copy-only even with ⌘ held"
+    );
+    assert_eq!(
+        vfs.read_file(&RemotePath::new(host, "/home/deploy/Screen.png"))
+            .as_deref(),
+        Some(b"png-bytes".as_slice())
     );
 }

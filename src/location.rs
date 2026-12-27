@@ -163,6 +163,36 @@ impl RemotePath {
     pub fn to_uri(&self) -> String {
         format!("ssh://{}{}", self.target.authority(), self.path)
     }
+
+    /// Concise folder title shown on line 1 of the Bookmarks popover (`<host> (/)` for `/`).
+    #[must_use]
+    pub fn bookmark_title(&self) -> String {
+        match self.file_name() {
+            Some(name) => name.to_owned(),
+            None => format!("{} (/)", self.target.display_label()),
+        }
+    }
+
+    /// Compact `<host>:<path>` subtitle shown on line 2 of the Bookmarks popover (omits `ssh://`).
+    #[must_use]
+    pub fn bookmark_subtitle(&self) -> String {
+        format!("{}:{}", self.target.display_label(), self.path)
+    }
+
+    /// Default macOS Dock right-click menu title (`<folder> (SSH: <host>)`, or `<host> (/)` for `/`).
+    #[must_use]
+    pub fn dock_bookmark_label(&self) -> String {
+        match self.file_name() {
+            Some(name) => format!("{name} (SSH: {})", self.target.display_label()),
+            None => format!("{} (/)", self.target.display_label()),
+        }
+    }
+
+    /// Disambiguated macOS Dock right-click menu title when two entries collide (`SSH: <host>:<path>`).
+    #[must_use]
+    pub fn dock_bookmark_disambiguated_label(&self) -> String {
+        format!("SSH: {}:{}", self.target.display_label(), self.path)
+    }
 }
 
 /// Generic pane/entry location supporting both local macOS paths and remote SSH/SFTP paths.
@@ -317,6 +347,42 @@ impl Location {
         match self {
             Self::Local(path) => fs::abbreviate_home(path, home_dir),
             Self::Ssh(remote) => remote.path.clone(),
+        }
+    }
+
+    /// Concise folder title shown on line 1 of the Bookmarks popover and in bookmark status notices.
+    #[must_use]
+    pub fn bookmark_title(&self) -> String {
+        match self {
+            Self::Local(path) => fs::dir_title(path),
+            Self::Ssh(remote) => remote.bookmark_title(),
+        }
+    }
+
+    /// Compact subtitle shown on line 2 of the Bookmarks popover (`~/...` for local, `<host>:<path>` for remote).
+    #[must_use]
+    pub fn bookmark_subtitle(&self, home_dir: Option<&Path>) -> String {
+        match self {
+            Self::Local(path) => fs::abbreviate_home(path, home_dir),
+            Self::Ssh(remote) => remote.bookmark_subtitle(),
+        }
+    }
+
+    /// Default macOS Dock right-click menu label for this bookmark location.
+    #[must_use]
+    pub fn dock_bookmark_label(&self) -> String {
+        match self {
+            Self::Local(path) => fs::dir_title(path),
+            Self::Ssh(remote) => remote.dock_bookmark_label(),
+        }
+    }
+
+    /// Disambiguated macOS Dock right-click menu label when two bookmarks share the same default label.
+    #[must_use]
+    pub fn dock_bookmark_disambiguated_label(&self, home_dir: Option<&Path>) -> String {
+        match self {
+            Self::Local(path) => fs::abbreviate_home(path, home_dir),
+            Self::Ssh(remote) => remote.dock_bookmark_disambiguated_label(),
         }
     }
 }
@@ -874,5 +940,45 @@ mod tests {
             Some(Location::local("/tmp/renamed/b/c.txt"))
         );
         assert_eq!(local_sibling.rewrite_prefix(&local_dir, &local_new), None);
+    }
+
+    #[test]
+    fn bookmark_and_dock_label_helpers_format_local_and_remote_locations() {
+        let home = Path::new("/Users/demo");
+        let local = Location::local("/Users/demo/Projects/zeropane");
+        assert_eq!(local.bookmark_title(), "zeropane");
+        assert_eq!(local.bookmark_subtitle(Some(home)), "~/Projects/zeropane");
+        assert_eq!(local.dock_bookmark_label(), "zeropane");
+        assert_eq!(
+            local.dock_bookmark_disambiguated_label(Some(home)),
+            "~/Projects/zeropane"
+        );
+
+        let host = SshTarget::new("prod-web.us-east-1.internal")
+            .with_user(Some("deploy".to_owned()))
+            .with_port(Some(2222));
+        let remote_dir = Location::ssh(host.clone(), "/var/www/app");
+        assert_eq!(remote_dir.bookmark_title(), "app");
+        assert_eq!(
+            remote_dir.bookmark_subtitle(Some(home)),
+            "deploy@prod-web.us-east-1.internal:2222:/var/www/app"
+        );
+        assert_eq!(
+            remote_dir.dock_bookmark_label(),
+            "app (SSH: deploy@prod-web.us-east-1.internal:2222)"
+        );
+        assert_eq!(
+            remote_dir.dock_bookmark_disambiguated_label(Some(home)),
+            "SSH: deploy@prod-web.us-east-1.internal:2222:/var/www/app"
+        );
+
+        let remote_root = Location::ssh(SshTarget::new("gc-ts"), "/");
+        assert_eq!(remote_root.bookmark_title(), "gc-ts (/)");
+        assert_eq!(remote_root.bookmark_subtitle(Some(home)), "gc-ts:/");
+        assert_eq!(remote_root.dock_bookmark_label(), "gc-ts (/)");
+        assert_eq!(
+            remote_root.dock_bookmark_disambiguated_label(Some(home)),
+            "SSH: gc-ts:/"
+        );
     }
 }

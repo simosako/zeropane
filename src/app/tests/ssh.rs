@@ -10,7 +10,7 @@ use crate::pane::{PaneLoadState, PaneSide};
 use crate::preview::{DirSizeDisplay, PreviewContent, PreviewState};
 use crate::ssh::config::SshHostEntry;
 use crate::ssh::session::{RemoteFsBackend, RemoteFsError, RemoteStatKind};
-use crate::ssh::sftp::{SftpAttrs, SftpRawEntry};
+use crate::ssh::sftp::{RemotePrefixRead, SftpAttrs, SftpRawEntry};
 
 use super::*;
 
@@ -19,9 +19,12 @@ struct MockRemoteState {
     homes: HashMap<SshTarget, String>,
     listings: HashMap<RemotePath, Result<DirListing, String>>,
     stats: HashMap<RemotePath, Result<RemoteStatKind, String>>,
+    files: HashMap<RemotePath, Result<Vec<u8>, String>>,
     active: HashSet<SshTarget>,
     list_calls: Vec<RemotePath>,
     stat_calls: Vec<RemotePath>,
+    prefix_read_calls: Vec<RemotePath>,
+    prefix_read_delay: Option<Duration>,
     disconnect_calls: Vec<SshTarget>,
     disconnect_all_count: usize,
 }
@@ -58,6 +61,26 @@ impl MockRemoteBackend {
             .expect("lock mock")
             .stats
             .insert(remote, result);
+    }
+
+    fn set_file(&self, remote: RemotePath, result: Result<Vec<u8>, String>) {
+        self.inner
+            .lock()
+            .expect("lock mock")
+            .files
+            .insert(remote, result);
+    }
+
+    fn set_prefix_read_delay(&self, delay: Option<Duration>) {
+        self.inner.lock().expect("lock mock").prefix_read_delay = delay;
+    }
+
+    fn prefix_read_calls(&self) -> Vec<RemotePath> {
+        self.inner
+            .lock()
+            .expect("lock mock")
+            .prefix_read_calls
+            .clone()
     }
 
     fn active_targets_snapshot(&self) -> Vec<SshTarget> {
@@ -197,6 +220,60 @@ impl RemoteFsBackend for MockRemoteBackend {
         Ok(0)
     }
 
+    fn read_file_prefix(
+        &self,
+        remote_src: &RemotePath,
+        max_bytes: usize,
+        strict_max_size: bool,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<RemotePrefixRead, RemoteFsError> {
+        if is_cancelled() {
+            return Err(RemoteFsError::Cancelled);
+        }
+        let (entry, delay) = {
+            let mut guard = self.inner.lock().expect("lock mock");
+            guard.prefix_read_calls.push(remote_src.clone());
+            (
+                guard.files.get(remote_src).cloned(),
+                guard.prefix_read_delay,
+            )
+        };
+        if let Some(delay) = delay {
+            let start = std::time::Instant::now();
+            while start.elapsed() < delay {
+                if is_cancelled() {
+                    return Err(RemoteFsError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        if is_cancelled() {
+            return Err(RemoteFsError::Cancelled);
+        }
+        match entry {
+            Some(Ok(data)) => {
+                let total_size = Some(data.len() as u64);
+                let truncated = data.len() > max_bytes;
+                let bytes = if truncated {
+                    if strict_max_size {
+                        Vec::new()
+                    } else {
+                        data[..max_bytes].to_vec()
+                    }
+                } else {
+                    data
+                };
+                Ok(RemotePrefixRead {
+                    bytes,
+                    total_size,
+                    truncated,
+                })
+            }
+            Some(Err(err)) => Err(RemoteFsError::Message(err)),
+            None => Err(RemoteFsError::Message("No such file".to_owned())),
+        }
+    }
+
     fn copy_remote_file_same_host(
         &self,
         _src: &RemotePath,
@@ -319,7 +396,7 @@ fn setup_remote_fixture() -> (
                 .with_mode(Some(0o040_755)),
                 DirEntry::from_parts(
                     "syslog".to_owned(),
-                    syslog,
+                    syslog.clone(),
                     EntryKind::File,
                     Some(8_192),
                     "1m ago".to_owned(),
@@ -386,6 +463,15 @@ fn setup_remote_fixture() -> (
         )),
     );
 
+    backend.set_file(
+        syslog,
+        Ok(b"2026-12-27 INFO server started\n2026-12-27 INFO ready\n".to_vec()),
+    );
+    backend.set_file(
+        file_link.clone(),
+        Ok(b"latest symlinked log payload\n".to_vec()),
+    );
+
     backend.set_stat(current_link, Ok(RemoteStatKind::Directory));
     backend.set_stat(
         file_link,
@@ -424,39 +510,49 @@ fn ssh_navigation_path_jump_symlinks_history_and_enter_quick_look() {
     let app_idx = entry_index(&rt.state.left, "Service.app");
     assert_eq!(rt.state.left.entries[app_idx].kind, EntryKind::Directory);
 
-    // 2. Pressing Enter on a remote regular file opens zero-download metadata Quick Look.
+    // 2. Pressing Enter on a remote regular file opens debounced bounded Quick Look.
     let syslog_idx = entry_index(&rt.state.left, "syslog");
     rt.state.left.select_index(syslog_idx);
     send_key(&mut rt, Key::Enter, Mods::default());
     let preview = rt.state.preview.as_ref().expect("remote Quick Look opened");
     assert_eq!(preview.target_pane, PaneSide::Right);
     assert_eq!(preview.entry_name, "syslog");
+    assert!(matches!(preview.content, PreviewContent::Loading));
+    assert!(rt.state.pending_remote_preview.is_some());
     assert!(rt.state.preview_size_job.is_none());
     assert!(rt.state.preview_thumbnail_job.is_none());
-    match &preview.content {
-        PreviewContent::Metadata(meta) => {
-            assert_eq!(meta.display_path, "ssh://prod-web/var/log/syslog");
-            assert_eq!(meta.permissions_label, "rw-r--r-- (0644)");
-            assert!(!meta.thumbnail_eligible);
-            assert!(
-                meta.note
-                    .as_deref()
-                    .is_some_and(|n| n.contains("metadata-only"))
-            );
-        }
-        other => panic!("expected Metadata Quick Look, got {other:?}"),
-    }
+    assert!(
+        backend.prefix_read_calls().is_empty(),
+        "debounce window must delay SFTP prefix read until settled"
+    );
+
+    // Expire the debounce timer and poll -> bounded text preview loads cleanly.
+    rt.state
+        .pending_remote_preview
+        .as_mut()
+        .expect("pending remote preview")
+        .due_at = std::time::Instant::now() - Duration::from_millis(1);
+    rt.update(|s, tx| {
+        assert!(s.poll(0.2, tx));
+    });
+    assert!(matches!(
+        rt.state.preview.as_ref().map(|p| &p.content),
+        Some(PreviewContent::Text(txt)) if txt.lines.len() == 2 && !txt.truncated
+    ));
+    assert_eq!(backend.prefix_read_calls().len(), 1);
     send_key(&mut rt, Key::Escape, Mods::default());
     assert!(rt.state.preview.is_none());
 
-    // 3. Activating a remote symlink to a regular file resolves via on-demand STAT -> Quick Look.
+    // 3. Activating a remote symlink to a regular file resolves via on-demand STAT and opens
+    // bounded Quick Look immediately (no cursor debounce).
     let file_link_idx = entry_index(&rt.state.left, "latest.log");
     rt.state.left.select_index(file_link_idx);
     send_key(&mut rt, Key::Enter, Mods::default());
     assert_eq!(backend.stat_call_count(), 1);
     let preview = rt.state.preview.as_ref().expect("symlink file Quick Look");
     assert_eq!(preview.entry_name, "latest.log");
-    assert_eq!(preview.file_size, Some(4_096));
+    assert!(matches!(preview.content, PreviewContent::Text(_)));
+    assert_eq!(backend.prefix_read_calls().len(), 2);
     send_key(&mut rt, Key::Escape, Mods::default());
 
     // 4. Activating a broken remote symlink reports a concise error without crashing.
@@ -633,11 +729,18 @@ fn remote_local_only_guards_keep_macos_actions_disabled_while_keeping_copy_path(
             .is_some_and(|n| n.contains("local folders"))
     );
 
-    // External Finder drop-in onto a remote pane remains rejected in Phase 2.
-    assert!(!rt.state.accepts_external_drop_target(
+    // External Finder drop-in onto a readable remote pane is enabled in Phase 3, while external
+    // macOS drag-out from a remote pane remains cleanly disabled.
+    assert!(rt.state.accepts_external_drop_target(
         &[right.join("right.txt")],
         &DropTarget::Pane(PaneSide::Left)
     ));
+    let syslog_idx = entry_index(&rt.state.left, "syslog");
+    assert!(
+        rt.state
+            .build_row_drag_out_item(PaneSide::Left, syslog_idx)
+            .is_none()
+    );
 
     send_key(&mut rt, Key::Command('r'), cmd_alt);
     assert!(rt.state.last_finder_launch.is_none());
@@ -666,14 +769,14 @@ fn remote_local_only_guards_keep_macos_actions_disabled_while_keeping_copy_path(
             .is_some_and(|n| n.contains("local folders"))
     );
 
+    // Phase 3 enables Cmd+D bookmarking on readable remote SSH directories (toggle add + remove).
+    let expected_remote_loc = Location::ssh(host.clone(), "/var/log");
+    send_key(&mut rt, Key::Command('d'), cmd);
+    assert_eq!(rt.state.bookmarks, vec![expected_remote_loc]);
+    assert!(rt.state.is_active_dir_bookmarked());
     send_key(&mut rt, Key::Command('d'), cmd);
     assert!(rt.state.bookmarks.is_empty());
-    assert!(
-        rt.state
-            .status_notice
-            .as_deref()
-            .is_some_and(|n| n.contains("local folders"))
-    );
+    assert!(!rt.state.is_active_dir_bookmarked());
 
     // Plain-text Copy Path (`⌥⌘C`) continues working on remote panes.
     let mem = rune::clipboard::memory();
@@ -1084,7 +1187,7 @@ fn remote_context_menus_expose_phase2_mutations_delete_permanently_and_disable_w
 }
 
 #[test]
-fn remote_quick_look_updates_immediately_on_cursor_move_with_zero_network_fetches() {
+fn remote_quick_look_debounces_cancels_in_flight_reads_and_keeps_metadata_zero_download() {
     let (_ws, left, right, backend, host) = setup_remote_fixture();
     let mut state = real_dir_state(&left, &right);
     state.set_remote_backend(Arc::new(backend.clone()));
@@ -1095,26 +1198,122 @@ fn remote_quick_look_updates_immediately_on_cursor_move_with_zero_network_fetche
     let lists_after_connect = backend.list_call_count();
     let stats_after_connect = backend.stat_call_count();
 
-    // Open Quick Look on `..`, then move across directory, regular file, and symlink.
+    // 1. Rapidly traversing `..`, directories, regular files, and unactivated symlinks inside
+    // the 150 ms debounce window performs ZERO SFTP prefix reads.
     rt.state.left.select_index(0);
     send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
     for idx in 0..rt.state.left.entries.len() {
         rt.state.left.select_index(idx);
+        let entry_is_fetchable =
+            crate::preview::is_remote_preview_fetchable(&rt.state.left.entries[idx]);
         rt.update(|s, tx| s.refresh_preview_for_active(tx));
         let preview = rt.state.preview.as_ref().expect("preview stays open");
-        assert!(matches!(preview.content, PreviewContent::Metadata(_)));
-        if let PreviewContent::Metadata(meta) = &preview.content {
-            assert_eq!(meta.dir_size, DirSizeDisplay::None);
-            assert!(!meta.thumbnail_eligible);
-            assert!(meta.display_path.starts_with("ssh://prod-web/"));
+        if entry_is_fetchable {
+            assert!(matches!(preview.content, PreviewContent::Loading));
+            assert!(rt.state.pending_remote_preview.is_some());
+        } else {
+            assert!(matches!(preview.content, PreviewContent::Metadata(_)));
+            assert!(rt.state.pending_remote_preview.is_none());
+            if let PreviewContent::Metadata(meta) = &preview.content {
+                assert_eq!(meta.dir_size, DirSizeDisplay::None);
+                assert!(!meta.thumbnail_eligible);
+                assert!(meta.display_path.starts_with("ssh://prod-web/"));
+            }
         }
         assert!(rt.state.preview_size_job.is_none());
         assert!(rt.state.preview_thumbnail_job.is_none());
     }
 
-    // Zero additional SFTP RPCs fired while previewing or moving cursor across remote rows!
     assert_eq!(backend.list_call_count(), lists_after_connect);
     assert_eq!(backend.stat_call_count(), stats_after_connect);
+    assert!(
+        backend.prefix_read_calls().is_empty(),
+        "rapid cursor traversal inside 150 ms debounce must fire zero SFTP prefix reads"
+    );
+
+    // 2. With a live waker and a slow remote read, moving away or closing cancels the active
+    // worker cooperatively via Arc<AtomicBool> and discards any stale outcome.
+    backend.set_prefix_read_delay(Some(Duration::from_millis(80)));
+    rt.state.setup(Arc::new(|| {}));
+    let syslog_idx = entry_index(&rt.state.left, "syslog");
+    rt.state.left.select_index(syslog_idx);
+    rt.update(|s, tx| s.refresh_preview_for_active(tx));
+    rt.state
+        .pending_remote_preview
+        .as_mut()
+        .expect("pending remote preview")
+        .due_at = std::time::Instant::now() - Duration::from_millis(1);
+    rt.update(|s, tx| {
+        let _ = s.poll(0.2, tx);
+    });
+    let cancel_flag = Arc::clone(
+        &rt.state
+            .active_remote_preview
+            .as_ref()
+            .expect("active off-thread remote preview job")
+            .cancel,
+    );
+    assert!(!cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
+
+    // Closing Quick Look flips cancel immediately and clears active job.
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(rt.state.active_remote_preview.is_none());
+    assert!(rt.state.pending_remote_preview.is_none());
+
+    // Standby window close also cancels any running remote preview cleanly.
+    backend.set_prefix_read_delay(Some(Duration::from_millis(80)));
+    send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+    rt.state
+        .pending_remote_preview
+        .as_mut()
+        .expect("pending")
+        .due_at = std::time::Instant::now() - Duration::from_millis(1);
+    rt.update(|s, tx| {
+        let _ = s.poll(0.3, tx);
+    });
+    let standby_cancel = Arc::clone(
+        &rt.state
+            .active_remote_preview
+            .as_ref()
+            .expect("active job before standby")
+            .cancel,
+    );
+    rt.state.handle_window_close();
+    assert!(standby_cancel.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(rt.state.preview.is_none());
+
+    // 3. Settled off-thread remote preview delivers content cleanly and produces zero idle redraws.
+    rt.state.window_closed = false;
+    backend.set_prefix_read_delay(None);
+    send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+    rt.state
+        .pending_remote_preview
+        .as_mut()
+        .expect("pending")
+        .due_at = std::time::Instant::now() - Duration::from_millis(1);
+    rt.update(|s, tx| {
+        let _ = s.poll(0.4, tx);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while rt.state.active_remote_preview.is_some() && std::time::Instant::now() < deadline {
+        rt.update(|s, tx| {
+            let _ = s.poll(0.5, tx);
+        });
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(matches!(
+        rt.state.preview.as_ref().map(|p| &p.content),
+        Some(PreviewContent::Text(_))
+    ));
+    let mut idle_changed = true;
+    rt.update(|s, tx| {
+        idle_changed = s.poll(0.6, tx);
+    });
+    assert!(
+        !idle_changed,
+        "settled remote Quick Look preview must produce zero idle redraws"
+    );
 
     // Connect popover filtering and host activation work cleanly with mock backend.
     rt.update(|s, _| {
@@ -1187,4 +1386,87 @@ fn ssh_connect_error_clears_connecting_notice_and_offers_back_to_local() {
 
     rt.click("pane-left-error-local");
     assert_eq!(rt.state.left.cwd, Location::Local(left));
+}
+
+#[test]
+fn remote_ssh_bookmarks_support_toggle_dedup_guards_popover_and_dock_standby_reopen() {
+    let (ws, left, right, backend, host) = setup_remote_fixture();
+    let state_file = ws.join("state.conf");
+    let mut state = real_dir_state(&left, &right);
+    state.persistence_path = Some(state_file.clone());
+    state.set_remote_backend(Arc::new(backend.clone()));
+    let mut rt = runtime_with_keys(state);
+
+    let logs_loc = Location::ssh(host.clone(), "/var/log");
+    let home_loc = Location::ssh(host.clone(), "/home/deploy");
+
+    // 1. Connect Left pane to `/var/log`, bookmark via Cmd+D, verify persistence keeps
+    //    `left_dir`/`right_dir` local-only while saving `bookmark=ssh://prod-web/var/log`.
+    let parsed = parse_ssh_uri("ssh://prod-web/var/log").expect("parse");
+    rt.update(|s, tx| s.connect_ssh_pane(PaneSide::Left, parsed, tx));
+    let cmd = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    send_key(&mut rt, Key::Command('d'), cmd);
+    assert_eq!(rt.state.bookmarks, vec![logs_loc.clone()]);
+    assert!(rt.state.is_active_dir_bookmarked());
+
+    let persisted = crate::state_store::load_from_path(&state_file);
+    assert_eq!(persisted.bookmarks, vec![logs_loc.clone()]);
+    assert_eq!(persisted.left_dir, Some(left.clone()));
+    assert_eq!(persisted.right_dir, Some(right.clone()));
+
+    // 2. Unreadable remote pane (Error/Loading) rejects adding a new bookmark.
+    rt.state.left.cwd = home_loc.clone();
+    rt.state.left.load_state = PaneLoadState::Error("Connection refused".to_owned());
+    send_key(&mut rt, Key::Command('d'), cmd);
+    assert_eq!(rt.state.bookmarks, vec![logs_loc.clone()]);
+    assert!(
+        rt.state
+            .status_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("unreadable"))
+    );
+    rt.state.left.load_state = PaneLoadState::Ready;
+
+    // 3. Activating a remote bookmark from the Bookmarks popover navigates active pane cleanly
+    //    (disconnecting back to local first, then reconnecting via popover).
+    rt.update(|s, _tx| s.navigate_pane(PaneSide::Left, left.clone(), None));
+    assert_eq!(rt.state.left.cwd, Location::Local(left.clone()));
+    rt.state.open_bookmarks_popover_with_items(Vec::new());
+    let list_calls_before = backend.list_call_count();
+    rt.update(|s, tx| {
+        assert!(s.activate_popover_index(0, tx));
+    });
+    assert!(rt.state.bookmarks_popover.is_none());
+    assert_eq!(rt.state.left.cwd, logs_loc);
+    assert_eq!(backend.list_call_count(), list_calls_before + 1);
+
+    // 4. Dock menu item built for a remote bookmark reopens from standby (`handle_window_close`),
+    //    activates Left pane, navigates Left to the remote bookmark, and preserves Right pane.
+    rt.update(|s, _tx| s.navigate_pane(PaneSide::Left, left.clone(), None));
+    rt.state.set_active_pane(PaneSide::Right);
+    rt.state.handle_window_close();
+    assert!(rt.state.window_closed);
+
+    let menu_items = crate::menu::build_native_menu_items_with_quick_access(
+        rt.state.home_dir.as_deref(),
+        &[],
+        &rt.state.bookmarks,
+        &rt.state.terminal_app,
+    );
+    let dock_item = menu_items
+        .iter()
+        .find(|i| i.item_id() == "dock-bookmark-0")
+        .expect("remote dock bookmark");
+    assert_eq!(dock_item.title(), "log (SSH: prod-web)");
+
+    rt.update(|s, tx| {
+        assert!(dock_item.invoke(s, tx));
+    });
+    assert!(!rt.state.window_closed);
+    assert_eq!(rt.state.active, PaneSide::Left);
+    assert_eq!(rt.state.left.cwd, logs_loc);
+    assert_eq!(rt.state.right.cwd, Location::Local(right));
 }

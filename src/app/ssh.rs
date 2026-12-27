@@ -450,8 +450,11 @@ impl AppState {
                 mode,
                 modified,
             }) => {
-                // Ensure the entry is still focused and open zero-download metadata Quick Look.
+                // Resolved target is a regular file: build a non-symlink synthetic entry with
+                // STAT metadata and open bounded Quick Look preview immediately (no debounce).
                 let mut resolved_entry = entry;
+                resolved_entry.is_symlink = false;
+                resolved_entry.kind = EntryKind::File;
                 if let Some(sz) = size_bytes {
                     resolved_entry.size_bytes = Some(sz);
                     resolved_entry.size_label = fs::format_size(EntryKind::File, Some(sz));
@@ -465,7 +468,7 @@ impl AppState {
                         fs::format_modified(modified, SystemTime::now());
                 }
                 self.set_active_pane(side);
-                self.open_remote_metadata_preview_for_entry(&resolved_entry, tx);
+                self.open_remote_preview_for_resolved_entry(&resolved_entry, tx);
             }
             Ok(RemoteStatKind::Other) => {
                 self.status_notice = Some(format!(

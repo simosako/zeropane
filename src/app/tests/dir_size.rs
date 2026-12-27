@@ -452,7 +452,7 @@ fn quick_look_auto_calculates_dir_and_app_size_propagates_reuses_cache_skips_par
         .expect("local entry")
         .to_path_buf();
     let fake_outcome = PreviewOutcome {
-        path: src_path.clone(),
+        path: crate::location::Location::Local(src_path.clone()),
         kind_label: "Folder".to_owned(),
         file_size: None,
         payload: PreviewPayload::Metadata(MetadataPreview {

@@ -248,12 +248,13 @@ pub(super) fn bookmarks_popover_card(
         ));
     } else {
         let qa_len = popover.quick_access.len();
-        for (bm_idx, path) in state.bookmarks.iter().enumerate() {
+        for (bm_idx, location) in state.bookmarks.iter().enumerate() {
             let combined_idx = qa_len + bm_idx;
             let is_selected = popover.selected == combined_idx;
             let digit_badge = POPOVER_DIGITS.get(combined_idx).copied();
-            let title = fs::dir_title(path);
-            let sub_path = fs::abbreviate_home(path, state.home_dir.as_deref());
+            let title = location.bookmark_title();
+            let sub_path = location.bookmark_subtitle(state.home_dir.as_deref());
+            let is_remote = location.is_remote();
 
             let row_bg = if is_selected {
                 p.row_selected_active
@@ -276,10 +277,64 @@ pub(super) fn bookmarks_popover_card(
                 p.active_accent
             };
 
+            let title_line = if is_remote {
+                let badge_bg = if is_selected {
+                    p.text_on_accent.alpha(0.22)
+                } else {
+                    p.active_accent.alpha(0.18)
+                };
+                let badge_border = if is_selected {
+                    p.text_on_accent.alpha(0.42)
+                } else {
+                    p.active_accent.alpha(0.45)
+                };
+                let badge_fg = if is_selected {
+                    p.text_on_accent
+                } else {
+                    p.active_accent
+                };
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(5.0)
+                    .child(
+                        el().key(format!("bookmarks-ssh-badge-{bm_idx}"))
+                            .px(4.5)
+                            .py(0.5)
+                            .radius(3.0)
+                            .fill(badge_bg)
+                            .border(hair, badge_border)
+                            .a11y_hidden()
+                            .child(text("SSH").font(theme::FONT_META).color(badge_fg)),
+                    )
+                    .child(
+                        text(title.as_str())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .font(theme::FONT_LABEL)
+                            .color(title_color)
+                            .truncate(),
+                    )
+            } else {
+                row().w_full().min_w(0.0).center_y().child(
+                    text(title.as_str())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(theme::FONT_LABEL)
+                        .color(title_color)
+                        .truncate(),
+                )
+            };
+
             let mut jump_btn = row()
                 .key(format!("bookmarks-jump-{bm_idx}"))
                 .role("button")
-                .label(format!("Open bookmark {title}"))
+                .label(if is_remote {
+                    format!("Open SSH bookmark {title}")
+                } else {
+                    format!("Open bookmark {title}")
+                })
                 .grow(1.0)
                 .min_w(0.0)
                 .h(34.0)
@@ -305,22 +360,12 @@ pub(super) fn bookmarks_popover_card(
                         .gap(8.0)
                         .child(theme::bookmark_icon(icon_color, true))
                         .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(1.0)
-                                .child(
-                                    text(title.as_str())
-                                        .font(theme::FONT_LABEL)
-                                        .color(title_color)
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(sub_path)
-                                        .font(theme::FONT_META)
-                                        .color(sub_color)
-                                        .truncate(),
-                                ),
+                            col().grow(1.0).min_w(0.0).gap(1.0).child(title_line).child(
+                                text(sub_path)
+                                    .font(theme::FONT_META)
+                                    .color(sub_color)
+                                    .truncate(),
+                            ),
                         ),
                 );
             if let Some(digit) = digit_badge {

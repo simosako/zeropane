@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rune::{MenuItem, Shortcut};
 
 use crate::app::{AppState, QuickAccessItem, QuickAccessKind};
+use crate::branding;
+use crate::location::Location;
 use crate::terminal::TerminalPreference;
-use crate::{branding, fs};
 
 /// Builds a menu item in a named top-level menu with an optional `keys_first` macOS key equivalent.
 #[must_use]
@@ -27,7 +28,7 @@ fn menu_item_with_shortcut(
 fn dock_bookmark_item(
     title: impl Into<String>,
     id: impl Into<String>,
-    target: PathBuf,
+    target: Location,
 ) -> MenuItem<AppState> {
     MenuItem::with_action(title, move |state: &mut AppState, tx| {
         let _ = state.open_dock_bookmark(target.clone(), tx);
@@ -42,7 +43,7 @@ fn dock_bookmark_item(
 #[must_use]
 pub fn build_native_menu_items(
     home_dir: Option<&Path>,
-    bookmarks: &[PathBuf],
+    bookmarks: &[Location],
     terminal_app: &TerminalPreference,
 ) -> Vec<MenuItem<AppState>> {
     let quick_access = QuickAccessKind::available_items(home_dir);
@@ -55,7 +56,7 @@ pub fn build_native_menu_items(
 pub fn build_native_menu_items_with_quick_access(
     home_dir: Option<&Path>,
     quick_access: &[QuickAccessItem],
-    bookmarks: &[PathBuf],
+    bookmarks: &[Location],
     terminal_app: &TerminalPreference,
 ) -> Vec<MenuItem<AppState>> {
     let mut items = Vec::with_capacity(22 + quick_access.len() + bookmarks.len() + 1);
@@ -287,8 +288,8 @@ pub fn build_native_menu_items_with_quick_access(
     }
     let bookmark_titles: Vec<(String, String)> = bookmarks
         .iter()
-        .map(|path| {
-            let title = fs::dir_title(path);
+        .map(|location| {
+            let title = location.dock_bookmark_label();
             let lower = title.to_lowercase();
             *title_counts.entry(lower.clone()).or_insert(0) += 1;
             (title, lower)
@@ -299,7 +300,7 @@ pub fn build_native_menu_items_with_quick_access(
         items.push(dock_bookmark_item(
             qa.kind.label(),
             qa.kind.dock_id(),
-            qa.path.clone(),
+            Location::Local(qa.path.clone()),
         ));
     }
 
@@ -307,17 +308,18 @@ pub fn build_native_menu_items_with_quick_access(
         items.push(MenuItem::separator().dock());
     }
 
-    for (idx, (path, (base_title, lower))) in bookmarks.iter().zip(bookmark_titles).enumerate() {
+    for (idx, (location, (base_title, lower))) in bookmarks.iter().zip(bookmark_titles).enumerate()
+    {
         let count = title_counts.get(&lower).copied().unwrap_or(0);
         let display_title = if count > 1 {
-            fs::abbreviate_home(path, home_dir)
+            location.dock_bookmark_disambiguated_label(home_dir)
         } else {
             base_title
         };
         items.push(dock_bookmark_item(
             display_title,
             format!("dock-bookmark-{idx}"),
-            path.clone(),
+            location.clone(),
         ));
     }
 
@@ -492,11 +494,18 @@ mod tests {
 
     #[test]
     fn dock_menu_includes_separator_unique_ids_and_disambiguates_duplicate_titles() {
+        use crate::location::SshTarget;
+
+        let prod = SshTarget::new("prod-web");
         let bookmarks = vec![
-            PathBuf::from("/Users/demo/Projects/zeropane"),
-            PathBuf::from("/Users/demo/Work/docs"),
-            PathBuf::from("/Users/demo/Personal/docs"),
-            PathBuf::from("/Users/demo/Archive/Desktop"),
+            Location::local("/Users/demo/Projects/zeropane"),
+            Location::local("/Users/demo/Work/docs"),
+            Location::local("/Users/demo/Personal/docs"),
+            Location::local("/Users/demo/Archive/Desktop"),
+            Location::ssh(prod.clone(), "/var/www/app"),
+            Location::ssh(prod.clone(), "/srv/api/logs"),
+            Location::ssh(prod.clone(), "/var/backup/logs"),
+            Location::ssh(SshTarget::new("gc-ts"), "/"),
         ];
         let items = build_native_menu_items_with_quick_access(
             Some(Path::new("/Users/demo")),
@@ -521,8 +530,8 @@ mod tests {
             .iter()
             .filter(|i| i.location() == &MenuLocation::Dock)
             .collect();
-        // 6 Quick Access + 1 separator + 4 user bookmarks.
-        assert_eq!(dock_items.len(), 11);
+        // 6 Quick Access + 1 separator + 8 user bookmarks.
+        assert_eq!(dock_items.len(), 15);
         assert!(dock_items[6].is_separator());
 
         let bookmark_entries: Vec<_> = dock_items[7..]
@@ -536,6 +545,10 @@ mod tests {
                 ("dock-bookmark-1", "~/Work/docs"),
                 ("dock-bookmark-2", "~/Personal/docs"),
                 ("dock-bookmark-3", "~/Archive/Desktop"),
+                ("dock-bookmark-4", "app (SSH: prod-web)"),
+                ("dock-bookmark-5", "SSH: prod-web:/srv/api/logs"),
+                ("dock-bookmark-6", "SSH: prod-web:/var/backup/logs"),
+                ("dock-bookmark-7", "gc-ts (/)"),
             ]
         );
     }
