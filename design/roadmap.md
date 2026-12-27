@@ -9,7 +9,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 ## Core Technical Decisions
 
 - **Target OS**: macOS only (Apple Metal via Rune, native macOS window chrome, LaunchServices / `Tx::open_path`, macOS Trash, native Dock menu, and AppKit drag-and-drop).
-- **Rune Dependency Strategy**: Pin `rune`, `rune-highlights`, and `rune-kit-core` (`markdown`, `syntax`, `mermaid`, `ansi-log`) to an immutable commit revision (`rev`). Active fork patches, upstream issue links, and the upstream sync/retirement checklist are tracked in [`design/rune-patches.md`](rune-patches.md).
+- **Rune Dependency Strategy**: Pin `rune`, `rune-deflate`, `rune-highlights`, and `rune-kit-core` (`markdown`, `syntax`, `mermaid`, `ansi-log`) to an immutable commit revision (`rev`). Active fork patches, upstream issue links, and the upstream sync/retirement checklist are tracked in [`design/rune-patches.md`](rune-patches.md).
 - **Keyboard Shortcuts**: Follow **macOS standard conventions** — do not hijack system-standard shortcuts such as `⌘M` (Minimize Window), `⌘W` (Close Window), or `⌘Q` (Quit).
   - Active pane switch: `Tab`
   - Opposite-pane Quick Look toggle: `Space` (with `⌥Z` line wrap toggle, `←`/`→` PDF paging & media seek, `⇧Space` media play/pause)
@@ -23,6 +23,7 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 - **Quick Look Scope**:
   - Bounded, off-UI-thread opposite-pane previews for **local files** covering: **text/code** (with syntax highlighting and toggleable line wrapping), **images & `.icns`**, **rich Markdown** (with `Source`/`Rendered` toggle, GFM tables, bounded local images, and embedded Mermaid), **standalone Mermaid diagrams**, **Diff/Patch** (`Split`/`Unified`), **ANSI-colored logs**, **read-only `.zip` archive listings**, **on-demand PDF page rasterization**, **native AVFoundation video (poster-first) & audio (paused-by-default) playback**, and **progressive macOS `QLThumbnailGenerator` content thumbnails** for eligible unsupported regular files (Office, iWork, HEIF/AVIF/TIFF/PSD/RAW, fonts, 3D models, third-party Quick Look extensions).
   - Bounded, debounced (`150 ms`) on-demand previews for **remote SSH/SFTP files** via cancellable SFTP prefix reads covering **text/code/Markdown/Mermaid/Diff/ANSI logs** (`<= 256 KiB`, zero remote Markdown image fetches) and **in-memory images** (`<= 4 MiB`, zero local disk temp files), falling back to zero-download metadata for oversized/media/PDF/ZIP/other remote files.
+  - Bounded, debounced (`35 ms`) on-demand previews for **virtual `.zip` archive entries** via cancellable streaming `Store`/`Deflate` decompression covering **text/code/Markdown/Mermaid/Diff/ANSI logs** (`<= 256 KiB`, zero local/nested Markdown image fetches) and **in-memory images** (`<= 4 MiB`, zero temp disk files), falling back to zero-decompression archive metadata for directories, symlinks, encrypted/unsupported/oversized/media/PDF/nested-ZIP entries.
   - Directories, `.app` bundles, skip-listed binary/system files, and native-preview error fallbacks display concise **metadata** (size, kind, modified date, permissions/item count).
 
 ---
@@ -302,12 +303,28 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 
 ---
 
+## Completed Changes (v0.5.1)
+
+*(Read-only Midnight Commander-style `.zip` browsing, bounded selective extraction, and in-memory Quick Look previews built on the existing pure-Rust ZIP/ZIP64 Central Directory parser, the generic `Location` abstraction, and `rune-deflate` with zero new third-party crates.)*
+
+### Change 39: `zip-virtual-browsing` *(v0.5.1 — Completed & Archived)*
+**Goal**: Enter local `.zip` archives as read-only virtual folders with bounded Central Directory indexing and zero payload decompression.
+- Extended `Location` with `Location::Zip(ZipPath)` and built `src/zip_fs.rs` on the pure-Rust ZIP/ZIP64/SFX Central Directory parser with strict caps (`16 MiB` CD bytes, `100,000` entries), safe path normalization (excluding `..` traversal and NUL bytes), synthesized intermediate directories, and a bounded 2-slot `(path, len, mtime)` index cache.
+- Enabled entering local `.zip` archives (`Return` / double-click / `Open`), subdirectory navigation, `..` / `Backspace` / `⌘↑` / `Exit Archive` return to the enclosing local folder with the `.zip` re-selected, `[ZIP]` pane header badge, FSEvents parent-directory invalidation for external archive edits/deletions, and prompt cache eviction on archive exit, `⌘W` standby, and `⌘Q` quit.
+
+### Change 40: `zip-selective-extract-and-preview` *(v0.5.1 — Completed & Archived)*
+**Goal**: Copy-only selective extraction and bounded on-demand Quick Look previews for entries inside virtual `.zip` panes.
+- Added `src/zip_extract.rs` (reusing `rune-deflate` from the pinned Rune workspace with zero new crates) providing Local File Header validation, streaming `Store`/`Deflate` decompression, incremental CRC-32 and exact-size verification, ZIP-bomb output bounds, safe relative symlink checks, and POSIX permission/mtime preservation.
+- Enabled Copy-only selective extraction from `.zip` panes to local or remote SSH destinations via `F5`, Copy-only in-app drag-and-drop (never handing off to macOS `drag_out`), and `⌘C` → `⌘V` (streaming `.zip` → SSH directly over SFTP with zero temp files), with inline conflict resolution, determinate progress, `Escape` cancellation cleanup, `.zip` context-menu actions, and explicit read-only refusal feedback when attempting to copy, move, paste, or drop into a `.zip` pane.
+- Added debounced (`35 ms`), cancellable on-demand Quick Look previews for unencrypted `Store`/`Deflate` `.zip` entries (`<= 256 KiB` text/code/Markdown/Mermaid/Diff/ANSI logs with early stop and `<= 4 MiB` in-memory images with zero temp files) plus zero-decompression archive metadata fallbacks for ineligible, encrypted, unsupported-method, oversized, or corrupt entries.
+
+### Maintenance: Off-UI-Thread State Persistence *(v0.5.1 — Completed)*
+- Added a serialized, coalescing on-demand background writer (`AsyncStateWriter` in `src/state_store.rs`) wired into Rune's `App::on_quit_cleanup`, eliminating main-thread `fsync` stalls during `on_close`, `on_quit`, and preference toggles while keeping idle thread count and CPU usage at zero.
+
+---
+
 ## Planned Roadmap (In Priority Order)
 
-1. **Read-Only Virtual `.zip` Browsing & Selective Extraction**
-   - Allow entering a `.zip` archive in a pane as a read-only virtual folder (Midnight Commander style) to browse subdirectories, Quick Look individual files inside the archive in the opposite pane, and copy selected files or subfolders directly to the opposite pane (`F5` / drag-and-drop) with conflict handling and cancellation.
-   - Build on the existing pure-Rust ZIP/ZIP64 Central Directory parser and the generic `Location` abstraction introduced in `ssh-remote-browsing`, with bounded on-demand single-entry decompression and strict read-only guards for mutating operations.
-
-2. **SSH Follow-ups (As Needed)**
+1. **SSH Follow-ups (As Needed)**
    - **Interactive Authentication Prompts**: Optional `SSH_ASKPASS` support for passwords/passphrases and first-time host-key verification if needed beyond pre-configured non-interactive `~/.ssh/config` setups.
    - **SSH Open in Terminal**: Optional support for opening a remote SSH pane's host and directory directly in the user's configured macOS terminal app.
