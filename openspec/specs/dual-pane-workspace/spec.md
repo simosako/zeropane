@@ -37,7 +37,7 @@ The application SHALL maintain exactly one active pane (left or right) at any ti
 - **THEN** that pane becomes the active pane immediately
 
 ### Requirement: Bottom status bar reflects active pane and editing context
-The bottom status bar SHALL reflect the currently active pane's item count and selected item metadata alongside macOS-consistent shortcut hints (switching delete hint wording to `Delete` on remote SSH panes, and showing read-only browsing hints when the active pane is inside a virtual `.zip` archive), and SHALL switch its shortcut hints and error display contextually while inline direct path editing is active.
+The bottom status bar SHALL reflect the currently active pane's item count and selected item metadata alongside macOS-consistent shortcut hints (switching delete hint wording to `Delete` on remote SSH panes, and showing read-only browsing plus Copy extraction hints when the active pane is inside a virtual `.zip` archive), and SHALL switch its shortcut hints and error display contextually while inline direct path editing is active.
 
 #### Scenario: Status updates on pane switch
 - **WHEN** the user switches the active pane from left to right
@@ -49,7 +49,7 @@ The bottom status bar SHALL reflect the currently active pane's item count and s
 
 #### Scenario: Status bar includes file operation shortcut hints
 - **WHEN** the workspace renders the bottom status bar in normal browsing mode
-- **THEN** the shortcut hints include `[F5] Copy`, `[F6] Move`, and `[F8 / ⌘⌫] Trash` when the active pane is local, `[F8 / ⌘⌫] Delete` when the active pane is a remote SSH pane, and read-only browsing hints (such as `Read-only ZIP` alongside `[Tab] Switch Pane`, `[Space] Quick Look`, and `[Backspace] Exit/Up`) without unsupported mutating hints when the active pane is inside a virtual `.zip` archive
+- **THEN** the shortcut hints include `[F5] Copy`, `[F6] Move`, and `[F8 / ⌘⌫] Trash` when the active pane is local, `[F8 / ⌘⌫] Delete` when the active pane is a remote SSH pane, and read-only extraction hints (`Read-only ZIP` alongside `[Tab] Switch Pane`, `[Space] Quick Look`, `[F5] Copy`, and `[Backspace] Exit / Up`) without archive-mutating hints (`[F2]`, `[F6]`, `[F7]`, `[F8]`) when the active pane is inside a virtual `.zip` archive
 
 #### Scenario: Status bar displays path-editing hints and validation errors during direct path input
 - **WHEN** inline direct path editing is active in either pane header
