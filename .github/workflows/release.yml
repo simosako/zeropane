@@ -74,7 +74,8 @@ jobs:
   build:
     name: Build macOS DMG (${{ matrix.arch }})
     needs: setup
-    runs-on: macos-15
+    # Build x86_64 natively on the separate Intel pool to reduce macos-15 arm64 contention.
+    runs-on: ${{ matrix.arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
     strategy:
       fail-fast: false
       matrix:
