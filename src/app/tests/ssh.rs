@@ -868,6 +868,37 @@ fn remote_rename_new_folder_and_cross_pane_transfers_skip_local_undo_stack() {
     );
     assert!(rt.state.undo_stack.is_empty());
 
+    // 3b. Shift+F4 creates a new 0-byte remote file and selects it without pushing local undo.
+    send_key(&mut rt, Key::Function(4), Mods::SHIFT);
+    assert!(rt.state.new_file.is_some());
+    assert!(rt.state.new_file_edit.text.is_empty());
+    rt.update(|s, tx| {
+        s.new_file_edit = rune::TextEdit::new(".env".to_owned());
+        assert!(s.submit_new_file(tx));
+    });
+    assert!(rt.state.new_file.is_none());
+    assert_eq!(
+        vfs.read_file(&remote_dir.join(".env")).as_deref(),
+        Some(b"".as_slice())
+    );
+    assert_eq!(
+        rt.state.right.selected_entry().map(|e| e.name.as_str()),
+        Some(".env")
+    );
+    assert!(rt.state.undo_stack.is_empty());
+    assert!(
+        rt.state
+            .build_pane_context_menu_with_clipboard(PaneSide::Right, 0, false)
+            .find("new-file")
+            .is_some_and(|i| i.title() == "New File…" && i.is_enabled())
+    );
+    assert!(
+        rt.state
+            .build_parent_context_menu(PaneSide::Right)
+            .find("new-file")
+            .is_some_and(|i| i.title() == "New File…" && i.is_enabled())
+    );
+
     // 4. F6 downloads app.txt from Right (remote) to Left (local) and removes remote source.
     let app_idx = entry_index(&rt.state.right, "app.txt");
     rt.state.right.select_index(app_idx);
@@ -1454,6 +1485,7 @@ fn remote_ssh_bookmarks_support_toggle_dedup_guards_popover_and_dock_standby_reo
         &[],
         &rt.state.bookmarks,
         &rt.state.terminal_app,
+        rt.state.editor_app.as_ref(),
     );
     let dock_item = menu_items
         .iter()

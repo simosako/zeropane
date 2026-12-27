@@ -11,11 +11,12 @@ use rune_kit_core::diff::{self, DiffMode};
 
 use crate::app::{
     ActiveDragState, ActiveOp, AppState, BatchProgress, ConflictPrompt, DragSourceItem, DropTarget,
-    ExternalDropState, FileDragPayload, HoveredDropTarget, LiveOpProgress, NewFolderMeta,
-    OpProgressKind, PathJumpMeta, QueuedTransfer, QuickAccessItem, QuickAccessKind,
+    ExternalDropState, FileDragPayload, HoveredDropTarget, LiveOpProgress, NewFileMeta,
+    NewFolderMeta, OpProgressKind, PathJumpMeta, QueuedTransfer, QuickAccessItem, QuickAccessKind,
     RemoteDeletePrompt, RenameMeta,
 };
 use crate::dir_size::{DirSizeResult, PaneDirSizeResult};
+use crate::editor::{EditorOption, EditorPreference, KnownEditor};
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortDirection, SortSpec};
 use crate::location::{Location, RemotePath, SshTarget, ZipPath};
 use crate::ops::{self, ConflictInfo, TransferControl, TransferItem, TransferKind};
@@ -53,12 +54,14 @@ pub const SCENES: &[(&str, SceneFn)] = &[
     ("path-jump", scene_path_jump),
     ("inline-rename", scene_inline_rename),
     ("new-folder", scene_new_folder),
+    ("new-file", scene_new_file),
     ("sorted-hidden", scene_sorted_hidden),
     ("multi-select", scene_multi_select),
     ("conflict-batch", scene_conflict_batch),
     ("quick-filter", scene_quick_filter),
     ("bookmarks-popover", scene_bookmarks_popover),
     ("terminal-picker", scene_terminal_picker),
+    ("editor-picker", scene_editor_picker),
     ("drag-drop", scene_drag_drop),
     ("external-drop", scene_external_drop),
     ("op-progress", scene_op_progress),
@@ -892,6 +895,18 @@ fn scene_new_folder(state: &mut AppState) {
     });
 }
 
+fn scene_new_file(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    let mut edit = TextEdit::default();
+    edit.focused = true;
+    state.new_file_edit = edit;
+    state.new_file = Some(NewFileMeta {
+        side: PaneSide::Left,
+        parent_dir: state.left.cwd.clone(),
+        error: None,
+    });
+}
+
 fn scene_sorted_hidden(state: &mut AppState) {
     apply_demo_scene(state, PaneSide::Left);
     state.show_hidden = false;
@@ -1123,6 +1138,37 @@ fn scene_terminal_picker(state: &mut AppState) {
             app_path: Some(PathBuf::from("/Applications/Alacritty.app")),
             available: true,
             is_default: false,
+        },
+    ]);
+}
+
+fn scene_editor_picker(state: &mut AppState) {
+    apply_demo_scene(state, PaneSide::Left);
+    state.editor_app = Some(EditorPreference::Known(KnownEditor::Zed));
+    state.open_editor_picker_with_items(vec![
+        EditorOption {
+            preference: EditorPreference::Known(KnownEditor::VsCode),
+            display_name: "Visual Studio Code".to_owned(),
+            app_path: Some(PathBuf::from("/Applications/Visual Studio Code.app")),
+            available: true,
+        },
+        EditorOption {
+            preference: EditorPreference::Known(KnownEditor::Cursor),
+            display_name: "Cursor".to_owned(),
+            app_path: Some(PathBuf::from("/Applications/Cursor.app")),
+            available: true,
+        },
+        EditorOption {
+            preference: EditorPreference::Known(KnownEditor::Zed),
+            display_name: "Zed".to_owned(),
+            app_path: Some(PathBuf::from("/Applications/Zed.app")),
+            available: true,
+        },
+        EditorOption {
+            preference: EditorPreference::Known(KnownEditor::TextEdit),
+            display_name: "TextEdit".to_owned(),
+            app_path: Some(PathBuf::from("/System/Applications/TextEdit.app")),
+            available: true,
         },
     ]);
 }

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::editor::EditorPreference;
 use crate::fs::{SortColumn, SortDirection, SortSpec};
 use crate::location::{
     Location, RemotePath, is_ssh_uri, normalize_posix_path, parse_ssh_authority,
@@ -35,6 +36,7 @@ pub struct PersistedState {
     pub show_hidden: bool,
     pub preview_wrap: bool,
     pub terminal_app: TerminalPreference,
+    pub editor_app: Option<EditorPreference>,
     pub left_dir: Option<PathBuf>,
     pub right_dir: Option<PathBuf>,
     pub left_sort: SortSpec,
@@ -49,6 +51,7 @@ impl Default for PersistedState {
             show_hidden: true,
             preview_wrap: true,
             terminal_app: TerminalPreference::default(),
+            editor_app: None,
             left_dir: None,
             right_dir: None,
             left_sort: SortSpec::default(),
@@ -255,6 +258,11 @@ fn serialize_state(state: &PersistedState) -> String {
     if let Some(raw) = state.terminal_app.to_config_value() {
         let _ = writeln!(out, "terminal_app={}", escape_value(&raw));
     }
+    if let Some(editor) = &state.editor_app
+        && let Some(raw) = editor.to_config_value()
+    {
+        let _ = writeln!(out, "editor_app={}", escape_value(&raw));
+    }
     if let Some((w, h)) = state.window_size {
         let (cw, ch) = clamp_window_size(w, h);
         let _ = writeln!(out, "window_size={cw}x{ch}");
@@ -330,6 +338,13 @@ fn parse_state(contents: &str) -> PersistedState {
                     && let Some(pref) = TerminalPreference::from_config_value(&unescaped)
                 {
                     state.terminal_app = pref;
+                }
+            }
+            "editor_app" => {
+                if let Some(unescaped) = unescape_value(raw_value)
+                    && let Some(pref) = EditorPreference::from_config_value(&unescaped)
+                {
+                    state.editor_app = Some(pref);
                 }
             }
             "window_size" => {
@@ -497,12 +512,14 @@ mod tests {
 
     #[test]
     fn round_trip_preserves_unicode_special_chars_sort_and_bookmarks() {
+        use crate::editor::KnownEditor;
         use crate::terminal::KnownTerminal;
 
         let original = PersistedState {
             show_hidden: false,
             preview_wrap: false,
             terminal_app: TerminalPreference::Known(KnownTerminal::Ghostty),
+            editor_app: Some(EditorPreference::Known(KnownEditor::Zed)),
             left_dir: Some(PathBuf::from("/Users/demo/ドキュメント/Work Space")),
             right_dir: Some(PathBuf::from("/Users/demo/dir\\with\\slash\nline")),
             left_sort: SortSpec::new(SortColumn::Modified, SortDirection::Descending),
@@ -522,16 +539,24 @@ mod tests {
         };
 
         let serialized = serialize_state(&original);
+        assert!(serialized.contains("editor_app=zed\n"));
         assert!(serialized.contains("bookmark=ssh://deploy@prod-web:2222/var/www/app\n"));
         assert!(serialized.contains("bookmark=ssh://gc-ts/\n"));
         let parsed = parse_state(&serialized);
         assert_eq!(parsed, original);
+
+        // When unconfigured (`editor_app: None`), `editor_app=` is omitted from `state.conf`.
+        let default_serialized = serialize_state(&PersistedState::default());
+        assert!(!default_serialized.contains("editor_app="));
 
         // Custom `.app` paths with spaces and Unicode also round-trip cleanly.
         let custom = PersistedState {
             terminal_app: TerminalPreference::Custom(PathBuf::from(
                 "/Users/demo/アプリ/My Terminal.app",
             )),
+            editor_app: Some(EditorPreference::Custom(PathBuf::from(
+                "/Users/demo/アプリ/My Editor.app",
+            ))),
             left_dir: Some(PathBuf::from("/Users/demo/Trailing Space ")),
             bookmarks: vec![
                 Location::local("/Users/demo/Folder With Trailing Space "),
@@ -584,6 +609,9 @@ show_hidden=invalid_bool
 show_hidden=false
 preview_wrap=invalid_bool
 terminal_app=not-a-valid-terminal
+editor_app=cli:nvim
+editor_app=not-a-valid-editor
+editor_app=Relative.app
 window_size=100x99999
 left_dir=/Users/demo/Projects
 right_dir=
@@ -602,6 +630,7 @@ bookmark=/Users/demo/B
         assert!(!parsed.show_hidden);
         assert!(parsed.preview_wrap);
         assert_eq!(parsed.terminal_app, TerminalPreference::default());
+        assert_eq!(parsed.editor_app, None);
         assert_eq!(parsed.window_size, Some((640, 2560)));
         assert_eq!(parsed.left_dir, Some(PathBuf::from("/Users/demo/Projects")));
         assert_eq!(parsed.right_dir, None);
@@ -629,6 +658,9 @@ bookmark=/Users/demo/B
             terminal_app: TerminalPreference::Custom(PathBuf::from(
                 "/Applications/Custom Term.app",
             )),
+            editor_app: Some(EditorPreference::Custom(PathBuf::from(
+                "/Applications/Custom Editor.app",
+            ))),
             left_dir: Some(PathBuf::from("/tmp")),
             right_dir: Some(PathBuf::from("/Applications")),
             left_sort: SortSpec::new(SortColumn::Name, SortDirection::Descending),

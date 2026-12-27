@@ -758,6 +758,195 @@ fn new_folder_creates_directory_handles_validation_hidden_dotfiles_and_cancellat
 }
 
 #[test]
+fn new_file_creates_empty_file_handles_validation_hidden_dotfiles_undo_fsevents_and_f4_flow() {
+    use crate::editor::{EditorPreference, KnownEditor};
+
+    let (_root, left, right) = temp_workspace("new-file");
+    std::fs::write(left.join("existing.txt"), b"hello").expect("write existing");
+
+    let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+    rt.state.editor_app = Some(EditorPreference::Known(KnownEditor::Zed));
+
+    // 1. Option+Cmd+N opens new file editor starting empty, blocking drag initiation and
+    // deferring FSEvents refreshes while open.
+    let cmd_alt = Mods::CMD | Mods::ALT;
+    send_key(&mut rt, Key::Text("n".into()), cmd_alt);
+    assert!(rt.state.new_file.is_some());
+    assert!(rt.state.new_file_edit.text.is_empty());
+    assert!(!rt.state.can_start_file_drag());
+
+    // External file creation while new-file bar is active defers refresh until closed.
+    std::fs::write(left.join("external.txt"), b"ext").expect("write external");
+    rt.update(|s, tx| {
+        assert!(!s.handle_fs_watch_event(true, false, tx));
+    });
+    assert!(
+        rt.state
+            .left
+            .entries
+            .iter()
+            .all(|e| e.name != "external.txt")
+    );
+
+    // Validation error retains input text and keeps bar open; clear_new_file_error clears it.
+    let mut ok = true;
+    rt.update(|s, tx| {
+        s.new_file_edit.text = "bad/name.md".to_owned();
+        ok = s.submit_new_file(tx);
+    });
+    assert!(!ok);
+    assert!(rt.state.new_file.is_some());
+    assert_eq!(rt.state.new_file_edit.text, "bad/name.md");
+    assert!(
+        rt.state
+            .new_file
+            .as_ref()
+            .and_then(|m| m.error.as_deref())
+            .is_some_and(|e| e.contains('/'))
+    );
+    rt.update(|s, _| s.clear_new_file_error());
+    assert!(
+        rt.state
+            .new_file
+            .as_ref()
+            .is_some_and(|m| m.error.is_none())
+    );
+
+    // Collision error keeps bar open.
+    rt.update(|s, tx| {
+        s.new_file_edit.text = "existing.txt".to_owned();
+        ok = s.submit_new_file(tx);
+    });
+    assert!(!ok);
+    assert!(rt.state.new_file.is_some());
+    assert!(
+        rt.state
+            .new_file
+            .as_ref()
+            .and_then(|m| m.error.as_deref())
+            .is_some_and(|e| e.contains("already exists"))
+    );
+
+    // Cancel flushes deferred FSEvents refresh cleanly!
+    rt.update(|s, tx| s.cancel_new_file(tx));
+    assert!(rt.state.new_file.is_none());
+    assert!(
+        rt.state
+            .left
+            .entries
+            .iter()
+            .any(|e| e.name == "external.txt")
+    );
+
+    // 2. Shift+F4 opens new file editor; submitting creates 0-byte file, auto-selects it, records
+    // UndoEntry::CreateFile, and enables immediate F4 external editor launch!
+    send_key(&mut rt, Key::Function(4), Mods::SHIFT);
+    assert!(rt.state.new_file.is_some());
+    assert!(rt.state.new_file_edit.text.is_empty());
+    rt.update(|s, tx| {
+        s.new_file_edit.text = "notes.md".to_owned();
+        ok = s.submit_new_file(tx);
+    });
+    assert!(ok);
+    assert!(rt.state.new_file.is_none());
+    let created_path = left.join("notes.md");
+    assert!(created_path.is_file());
+    assert_eq!(std::fs::metadata(&created_path).expect("meta").len(), 0);
+    assert_eq!(
+        rt.state.left.selected_entry().map(|e| e.name.as_str()),
+        Some("notes.md")
+    );
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Created file \"notes.md\"")
+    );
+    assert_eq!(
+        rt.state.undo_stack.back(),
+        Some(&crate::ops::UndoEntry::CreateFile {
+            path: created_path.clone()
+        })
+    );
+
+    // End-to-end: pressing F4 right after creation launches the newly auto-selected file in Zed.
+    send_key(&mut rt, Key::Function(4), Mods::NONE);
+    assert_eq!(
+        rt.state.last_editor_launch,
+        Some((
+            EditorPreference::Known(KnownEditor::Zed),
+            vec![created_path.clone()]
+        ))
+    );
+
+    // Undo removes the 0-byte file, Redo recreates it, and non-empty file refuses Undo safely.
+    send_key(&mut rt, Key::Command('z'), Mods::CMD);
+    assert!(!created_path.exists());
+    send_key(&mut rt, Key::Command('z'), Mods::CMD | Mods::SHIFT);
+    assert!(created_path.is_file());
+    std::fs::write(&created_path, b"user content").expect("edit file");
+    send_key(&mut rt, Key::Command('z'), Mods::CMD);
+    assert_eq!(
+        std::fs::read(&created_path).expect("preserved"),
+        b"user content"
+    );
+    assert!(
+        rt.state
+            .status_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("not empty"))
+    );
+
+    // 3. Creating a dotfile while hidden files are off succeeds with hidden-file notice.
+    send_key(&mut rt, Key::Command('.'), Mods::CMD | Mods::SHIFT);
+    assert!(!rt.state.show_hidden);
+    send_key(&mut rt, Key::Function(4), Mods::SHIFT);
+    rt.update(|s, tx| {
+        s.new_file_edit.text = ".env".to_owned();
+        ok = s.submit_new_file(tx);
+    });
+    assert!(ok);
+    assert!(left.join(".env").is_file());
+    assert!(rt.state.left.entries.iter().all(|e| e.name != ".env"));
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Created \".env\" (hidden — press ⇧⌘. to show)")
+    );
+
+    // 4. Mutual exclusion with new_folder, pane switch, row click, and pane/parent context menus.
+    send_key(&mut rt, Key::Function(4), Mods::SHIFT);
+    assert!(rt.state.new_file.is_some());
+    rt.update(|s, tx| {
+        assert!(s.start_new_folder(tx));
+    });
+    assert!(rt.state.new_file.is_none());
+    assert!(rt.state.new_folder.is_some());
+    rt.update(|s, tx| {
+        assert!(s.start_new_file(tx));
+    });
+    assert!(rt.state.new_folder.is_none());
+    assert!(rt.state.new_file.is_some());
+    rt.update(|s, tx| s.switch_active_pane(tx));
+    assert!(rt.state.new_file.is_none());
+
+    // Context menu on writable pane background and `..` exposes `New File…`.
+    assert!(
+        rt.state
+            .build_pane_context_menu_with_clipboard(PaneSide::Left, 0, false)
+            .find("new-file")
+            .is_some_and(|i| i.title() == "New File…" && i.is_enabled())
+    );
+    assert!(
+        rt.state
+            .build_parent_context_menu(PaneSide::Left)
+            .find("new-file")
+            .is_some_and(|i| i.title() == "New File…" && i.is_enabled())
+    );
+    rt.update(|s, tx| s.handle_context_menu_action(PaneSide::Left, "new-file", tx));
+    assert!(rt.state.new_file.is_some());
+    rt.update(|s, tx| s.click_row(PaneSide::Left, 0, Instant::now(), tx));
+    assert!(rt.state.new_file.is_none());
+}
+
+#[test]
 fn toggle_show_hidden_and_per_pane_sorting_shortcuts_work_independently() {
     use crate::fs::SortSpec;
 
@@ -1342,6 +1531,7 @@ fn persisted_state_restores_valid_dirs_falls_back_missing_and_flushes_cleanly() 
         show_hidden: false,
         preview_wrap: false,
         terminal_app: crate::terminal::TerminalPreference::default(),
+        editor_app: None,
         left_dir: Some(left.clone()),
         right_dir: Some(missing),
         left_sort: SortSpec::new(SortColumn::Size, SortDirection::Descending),
@@ -1525,6 +1715,7 @@ fn dock_bookmark_opens_left_pane_preserves_right_dismisses_left_preview_and_guar
         &[],
         std::slice::from_ref(&second_target_loc),
         &rt.state.terminal_app,
+        rt.state.editor_app.as_ref(),
     );
     let dock_item = items
         .iter()

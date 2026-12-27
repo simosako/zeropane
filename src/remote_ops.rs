@@ -115,6 +115,43 @@ pub fn execute_remote_create_folder(
     }
 }
 
+/// Executes an off-thread remote empty file creation (`⌥⌘N` / `⇧F4`) with pre-flight `LSTAT`
+/// check and exclusive zero-byte SFTP upload (`SSH_FXF_CREAT | SSH_FXF_EXCL`).
+#[must_use]
+pub fn execute_remote_create_file(
+    backend: &dyn RemoteFsBackend,
+    parent: &RemotePath,
+    raw_name: &str,
+) -> OpOutcome {
+    let trimmed = match ops::validate_entry_name(raw_name) {
+        Ok(name) => name,
+        Err(msg) => return OpOutcome::Error(msg),
+    };
+
+    let target = parent.join(trimmed);
+    match backend.lstat(&target) {
+        Ok(Some(_)) => return OpOutcome::Error(format!("\"{trimmed}\" already exists")),
+        Ok(None) => {}
+        Err(err) => return OpOutcome::Error(err),
+    }
+
+    let mut empty = std::io::empty();
+    let attrs = SftpAttrs {
+        size: None,
+        permissions: Some(0o644),
+        mtime: None,
+    };
+    match backend.upload_reader(&mut empty, &target, attrs, true, &|| false, &mut |_| {}) {
+        Ok(_) => OpOutcome::CreatedFile {
+            path: Location::Ssh(target),
+        },
+        Err(RemoteFsError::Cancelled) => OpOutcome::Cancelled,
+        Err(RemoteFsError::Message(err)) => {
+            OpOutcome::Error(format!("Could not create \"{trimmed}\": {err}"))
+        }
+    }
+}
+
 /// Permanently deletes one or more remote files, symlinks, or non-empty directories off the UI
 /// thread with post-order traversal, non-dereferencing symlink deletion, live item progress, and
 /// cooperative `Escape` cancellation.
@@ -2233,6 +2270,50 @@ mod tests {
             execute_remote_create_folder(&vfs, &base, "releases"),
             OpOutcome::Error(msg) if msg.contains("already exists")
         ));
+
+        // Create file validates names, rejects collisions (including symlinks/dirs), creates 0-byte
+        // file exclusively, and propagates SFTP upload failures cleanly.
+        assert!(matches!(
+            execute_remote_create_file(&vfs, &base, "   "),
+            OpOutcome::Error(msg) if msg.contains("empty")
+        ));
+        assert!(matches!(
+            execute_remote_create_file(&vfs, &base, "sub/file.txt"),
+            OpOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_remote_create_file(&vfs, &base, "releases"),
+            OpOutcome::Error(msg) if msg.contains("already exists")
+        ));
+        vfs.put_symlink(&base.join("dangling"), "/nonexistent");
+        assert!(matches!(
+            execute_remote_create_file(&vfs, &base, "dangling"),
+            OpOutcome::Error(msg) if msg.contains("already exists")
+        ));
+
+        assert_eq!(
+            execute_remote_create_file(&vfs, &base, "  .env  "),
+            OpOutcome::CreatedFile {
+                path: Location::Ssh(base.join(".env")),
+            }
+        );
+        assert_eq!(
+            vfs.read_file(&base.join(".env")).as_deref(),
+            Some(b"".as_slice())
+        );
+        assert!(matches!(
+            execute_remote_create_file(&vfs, &base, ".env"),
+            OpOutcome::Error(msg) if msg.contains("already exists")
+        ));
+
+        // SFTP upload failure propagation.
+        vfs.set_fail_upload_contains(Some("blocked.conf"));
+        assert!(matches!(
+            execute_remote_create_file(&vfs, &base, "blocked.conf"),
+            OpOutcome::Error(msg) if msg.contains("Could not create \"blocked.conf\"")
+                && msg.contains("Simulated upload I/O error")
+        ));
+        assert!(!vfs.node_exists(&base.join("blocked.conf")));
     }
 
     #[test]

@@ -4,8 +4,8 @@ use rune::DropFeedback;
 use rune_kit_core::diff::DiffMode;
 
 use crate::app::{
-    AppState, ConflictPrompt, DropTarget, NEW_FOLDER_INPUT_KEY, PATH_JUMP_INPUT_KEY, PathJumpMeta,
-    RENAME_INPUT_KEY, TerminalPickerState,
+    AppState, ConflictPrompt, DropTarget, NEW_FILE_INPUT_KEY, NEW_FOLDER_INPUT_KEY,
+    PATH_JUMP_INPUT_KEY, PathJumpMeta, RENAME_INPUT_KEY, TerminalPickerState,
 };
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortSpec};
 use crate::location::Location;
@@ -1061,6 +1061,64 @@ fn new_folder_bar_creates_directory_and_cancels_with_escape() {
     assert!(rt.find("new-folder-bar").is_some());
     press_key(&mut rt, Key::Escape, Mods::default());
     assert!(rt.find("new-folder-bar").is_none());
+}
+
+#[test]
+fn new_file_bar_renders_empty_placeholder_submits_cancels_with_escape_and_settles_idle() {
+    let root = TestDir::new("ui-new-file");
+    std::fs::write(root.join("small.txt"), b"a").expect("write small.txt");
+    let entries =
+        fs::read_directory_entries(&root, std::time::SystemTime::now()).expect("read dir");
+    let left = PaneState::with_entries(root.to_path_buf(), entries.clone(), 1);
+    let right = PaneState::with_entries(root.to_path_buf(), entries, 1);
+    let mut rt = runtime(AppState::with_panes(
+        left,
+        right,
+        PaneSide::Right,
+        Some(root.to_path_buf()),
+    ));
+
+    assert!(rt.find("new-file-bar").is_none());
+
+    // Shift+F4 opens inline new-file bar with empty text input and hints.
+    press_key(&mut rt, Key::Function(4), Mods::SHIFT);
+    assert!(rt.find("new-file-bar").is_some());
+    assert!(rt.find(NEW_FILE_INPUT_KEY).is_some());
+    assert!(rt.find("new-file-hints").is_some());
+    assert!(rt.state.new_file_edit.text.is_empty());
+
+    // Typing "notes.md" + Enter creates 0-byte file, closes bar, and auto-selects it.
+    type_text(&mut rt, "notes.md");
+    assert_eq!(rt.state.new_file_edit.text, "notes.md");
+
+    press_key(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.find("new-file-bar").is_none());
+    assert!(root.join("notes.md").is_file());
+    assert_eq!(
+        std::fs::metadata(root.join("notes.md"))
+            .expect("meta")
+            .len(),
+        0
+    );
+    assert_eq!(
+        rt.state.right.selected_entry().map(|e| e.name.as_str()),
+        Some("notes.md")
+    );
+
+    // Shift+F4 then Escape cancels cleanly and settles at zero idle redraws.
+    press_key(&mut rt, Key::Function(4), Mods::SHIFT);
+    assert!(rt.find("new-file-bar").is_some());
+    press_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.find("new-file-bar").is_none());
+
+    let mut polled_changed = true;
+    rt.update(|s, tx| {
+        polled_changed = s.poll(1.0, tx);
+    });
+    assert!(
+        !polled_changed,
+        "settled workspace must produce zero idle redraws"
+    );
 }
 
 #[test]
@@ -3874,4 +3932,242 @@ fn zip_pane_renders_archive_badge_internal_path_and_read_only_status_hints() {
     rt.update(|s, tx| s.switch_active_pane(tx));
     rt.frame(0.0);
     assert_eq!(status_shortcut_hints(&rt.state), ZIP_STATUS_SHORTCUT_HINTS);
+}
+
+#[test]
+fn editor_picker_popover_renders_keyboard_navigation_backdrop_choose_other_and_context_menus() {
+    use crate::app::EditorPickerState;
+    use crate::editor::{EditorOption, EditorPreference, KnownEditor};
+    use crate::location::{SshTarget, ZipPath};
+
+    assert!(STATUS_SHORTCUT_HINTS.contains("[F4] Edit"));
+    assert!(!REMOTE_STATUS_SHORTCUT_HINTS.contains("[F4]"));
+    assert!(!ZIP_STATUS_SHORTCUT_HINTS.contains("[F4]"));
+
+    let mut rt = runtime(sample_state());
+
+    // Hidden by default at startup.
+    assert!(rt.find("editor-picker-popover").is_none());
+
+    // Loading state renders cleanly while async scan is in flight.
+    rt.update(|s, _| {
+        s.editor_picker = Some(EditorPickerState {
+            loading: true,
+            items: Vec::new(),
+            selected: 0,
+            scan_generation: 1,
+            pending_launch: None,
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("editor-picker-popover").is_some());
+    assert!(rt.find("editor-picker-loading").is_some());
+    assert!(rt.find("editor-picker-choose-other").is_some());
+
+    // Seed detected editors + missing configured editor.
+    let seeded = vec![
+        EditorOption {
+            preference: EditorPreference::Known(KnownEditor::VsCode),
+            display_name: "Visual Studio Code".to_owned(),
+            app_path: Some(PathBuf::from("/Applications/Visual Studio Code.app")),
+            available: true,
+        },
+        EditorOption {
+            preference: EditorPreference::Known(KnownEditor::Zed),
+            display_name: "Zed".to_owned(),
+            app_path: Some(PathBuf::from("/Applications/Zed.app")),
+            available: true,
+        },
+        EditorOption {
+            preference: EditorPreference::Known(KnownEditor::Cursor),
+            display_name: "Cursor".to_owned(),
+            app_path: None,
+            available: false,
+        },
+    ];
+    rt.update(|s, _| {
+        s.editor_app = Some(EditorPreference::Known(KnownEditor::Cursor));
+        s.open_editor_picker_with_items(seeded.clone());
+    });
+    rt.frame(0.0);
+    assert!(rt.find("editor-picker-item-0").is_some());
+    assert!(rt.find("editor-picker-item-1").is_some());
+    assert!(rt.find("editor-picker-item-2").is_some());
+    assert_eq!(rt.state.editor_picker.as_ref().map(|p| p.selected), Some(2));
+
+    // ArrowUp + Enter selects Zed via keyboard and closes popover cleanly.
+    rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::NONE,
+    });
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::NONE,
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.editor_app,
+        Some(EditorPreference::Known(KnownEditor::Zed))
+    );
+    assert!(rt.state.editor_picker.is_none());
+    assert!(rt.find("editor-picker-popover").is_none());
+
+    // Reopen, click backdrop outside card to dismiss without changing preference.
+    rt.update(|s, _| {
+        s.open_editor_picker_with_items(seeded);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("editor-picker-backdrop").is_some());
+    let card = rect_of(&rt, "editor-picker-popover");
+    let outside_x = (card[0] - 40.0).max(12.0);
+    let outside_y = card[1] + card[3] * 0.5;
+    rt.pointer_down(outside_x, outside_y);
+    rt.pointer_up(outside_x, outside_y);
+    rt.frame(0.0);
+    assert!(rt.state.editor_picker.is_none());
+    assert_eq!(
+        rt.state.editor_app,
+        Some(EditorPreference::Known(KnownEditor::Zed))
+    );
+
+    // Reopen and click `Choose Other…` triggers Rune's native open file dialog.
+    rt.update(|s, tx| {
+        let _ = s.open_editor_picker(tx);
+    });
+    rt.frame(0.0);
+    rt.click("editor-picker-choose-other");
+    rt.frame(0.0);
+    assert!(rt.file_dialog().is_some());
+    rt.resolve_file_dialog(None).expect("cancel file dialog");
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    rt.frame(0.0);
+    assert!(rt.state.editor_picker.is_none());
+
+    // Context menu presence/omission across local, SSH, and `.zip` panes.
+    let local_file = DirEntry::from_parts(
+        "notes.md".to_owned(),
+        PathBuf::from("/Users/demo/notes.md"),
+        EntryKind::File,
+        Some(42),
+        "1m ago".to_owned(),
+    );
+    let local_dir = DirEntry::from_parts(
+        "src".to_owned(),
+        PathBuf::from("/Users/demo/src"),
+        EntryKind::Directory,
+        None,
+        "1m ago".to_owned(),
+    );
+    let local_app = DirEntry::from_parts(
+        "Safari.app".to_owned(),
+        PathBuf::from("/Applications/Safari.app"),
+        EntryKind::AppBundle,
+        None,
+        "1m ago".to_owned(),
+    );
+    let remote_file = DirEntry::from_parts(
+        "nginx.conf".to_owned(),
+        Location::ssh(SshTarget::new("prod-web"), "/etc/nginx.conf"),
+        EntryKind::File,
+        Some(128),
+        "1m ago".to_owned(),
+    );
+    let zip_file = DirEntry::from_parts(
+        "readme.txt".to_owned(),
+        Location::Zip(ZipPath::new(
+            PathBuf::from("/Users/demo/bundle.zip"),
+            "readme.txt",
+        )),
+        EntryKind::File,
+        Some(64),
+        "1m ago".to_owned(),
+    );
+
+    assert_eq!(
+        rt.state
+            .build_entry_context_menu(&local_file)
+            .find("open-editor-entry")
+            .map(|i| i.title()),
+        Some("Open in Zed")
+    );
+    assert_eq!(
+        rt.state
+            .build_entry_context_menu(&local_dir)
+            .find("open-editor-entry")
+            .map(|i| i.title()),
+        Some("Open in Zed")
+    );
+    assert!(
+        rt.state
+            .build_entry_context_menu(&local_app)
+            .find("open-editor-entry")
+            .is_none()
+    );
+    assert!(
+        rt.state
+            .build_entry_context_menu(&remote_file)
+            .find("open-editor-entry")
+            .is_none()
+    );
+    assert!(
+        rt.state
+            .build_entry_context_menu(&zip_file)
+            .find("open-editor-entry")
+            .is_none()
+    );
+
+    // Unconfigured editor uses `Open in Editor…` wording on local entries and pane background.
+    rt.state.editor_app = None;
+    assert_eq!(
+        rt.state
+            .build_entry_context_menu(&local_file)
+            .find("open-editor-entry")
+            .map(|i| i.title()),
+        Some("Open in Editor…")
+    );
+    assert_eq!(
+        rt.state
+            .build_pane_context_menu_with_clipboard(PaneSide::Left, 0, false)
+            .find("open-editor-pane")
+            .map(|i| (i.title(), i.is_enabled())),
+        Some(("Open in Editor…", true))
+    );
+
+    // Unreadable local pane disables `Open in Editor…`.
+    rt.state.left.load_state = PaneLoadState::Error("No access".to_owned());
+    assert_eq!(
+        rt.state
+            .build_pane_context_menu_with_clipboard(PaneSide::Left, 0, false)
+            .find("open-editor-pane")
+            .map(|i| i.is_enabled()),
+        Some(false)
+    );
+
+    // Remote SSH and `.zip` pane backgrounds omit `Open in Editor…`.
+    rt.state.left = PaneState::with_entries(
+        Location::ssh(SshTarget::new("prod-web"), "/srv/app"),
+        vec![remote_file],
+        0,
+    );
+    assert!(
+        rt.state
+            .build_pane_context_menu_with_clipboard(PaneSide::Left, 0, false)
+            .find("open-editor-pane")
+            .is_none()
+    );
+    rt.state.left = PaneState::with_entries(
+        Location::Zip(ZipPath::root(PathBuf::from("/Users/demo/bundle.zip"))),
+        vec![zip_file],
+        0,
+    );
+    assert!(
+        rt.state
+            .build_pane_context_menu_with_clipboard(PaneSide::Left, 0, false)
+            .find("open-editor-pane")
+            .is_none()
+    );
 }

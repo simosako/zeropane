@@ -483,6 +483,7 @@ impl AppState {
         if self.active_op.is_some()
             || self.has_modal_banner()
             || self.terminal_picker.is_some()
+            || self.editor_picker.is_some()
             || self.connect_server.is_some()
             || self.bookmarks_popover.is_some()
         {
@@ -1372,6 +1373,26 @@ impl AppState {
                 self.push_opposite_history(direction, entry);
                 self.status_notice = Some(format!("{past} new folder \"{name}\""));
             }
+            HistoryOutcome::RemovedFile { path } => {
+                let name = entry_display_name(&path);
+                for side in [PaneSide::Left, PaneSide::Right] {
+                    let Some(cwd) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+                        continue;
+                    };
+                    if path.parent().is_some_and(|dir| same_directory(&cwd, dir)) {
+                        self.pane_mut(side).clear_selection();
+                    }
+                }
+                self.refresh_panes_after_removal(&Location::Local(path), tx);
+                self.push_opposite_history(direction, entry);
+                self.status_notice = Some(format!("{past} new file \"{name}\""));
+            }
+            HistoryOutcome::RecreatedFile { path } => {
+                let name = entry_display_name(&path);
+                self.refresh_panes_after_create(&Location::Local(path), &name, tx);
+                self.push_opposite_history(direction, entry);
+                self.status_notice = Some(format!("{past} new file \"{name}\""));
+            }
             HistoryOutcome::Failed(failure) => {
                 if failure.kind == HistoryFailureKind::Retryable {
                     self.restore_source_history(direction, entry);
@@ -1668,6 +1689,20 @@ impl AppState {
                     ));
                 } else {
                     self.status_notice = Some(format!("Created folder \"{folder_name}\""));
+                }
+            }
+            OpOutcome::CreatedFile { path } => {
+                let file_name = path.display_name();
+                self.refresh_panes_after_create(&path, &file_name, tx);
+                if let Location::Local(local_path) = path {
+                    self.push_undo_entry(UndoEntry::CreateFile { path: local_path });
+                }
+                if file_name.starts_with('.') && !self.show_hidden {
+                    self.status_notice = Some(format!(
+                        "Created \"{file_name}\" (hidden — press ⇧⌘. to show)"
+                    ));
+                } else {
+                    self.status_notice = Some(format!("Created file \"{file_name}\""));
                 }
             }
             OpOutcome::Archived {
@@ -2202,6 +2237,9 @@ fn format_history_busy_notice(direction: UndoDirection, entry: &UndoEntry) -> St
         }
         UndoEntry::CreateFolder { path } => {
             format!("{verb} new folder \"{}\"…", entry_display_name(path))
+        }
+        UndoEntry::CreateFile { path } => {
+            format!("{verb} new file \"{}\"…", entry_display_name(path))
         }
     }
 }

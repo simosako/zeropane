@@ -203,6 +203,8 @@ pub enum UndoEntry {
     },
     /// A newly created directory at `path`.
     CreateFolder { path: PathBuf },
+    /// A newly created empty regular file at `path`.
+    CreateFile { path: PathBuf },
 }
 
 impl UndoEntry {
@@ -235,6 +237,10 @@ impl UndoEntry {
             Self::CreateFolder { path } => {
                 let name = truncate_menu_name(&entry_display_name(path), MAX_MENU_ENTRY_NAME_CHARS);
                 format!("{verb} New Folder \"{name}\"")
+            }
+            Self::CreateFile { path } => {
+                let name = truncate_menu_name(&entry_display_name(path), MAX_MENU_ENTRY_NAME_CHARS);
+                format!("{verb} New File \"{name}\"")
             }
         }
     }
@@ -319,6 +325,10 @@ pub enum HistoryOutcome {
     RemovedFolder { path: PathBuf },
     /// Folder was recreated (Redo of `CreateFolder`).
     RecreatedFolder { path: PathBuf },
+    /// Empty regular file was removed (Undo of `CreateFile`).
+    RemovedFile { path: PathBuf },
+    /// Empty regular file was recreated (Redo of `CreateFile`).
+    RecreatedFile { path: PathBuf },
     /// Single-item history operation failed without mutating the filesystem.
     Failed(HistoryFailure),
 }
@@ -355,6 +365,8 @@ pub enum OpOutcome {
     },
     /// New directory was created cleanly at `path`.
     CreatedFolder { path: Location },
+    /// New empty regular file was created cleanly at `path`.
+    CreatedFile { path: Location },
     /// One or more entries were compressed into a `.zip` archive at `output_path`.
     Archived {
         output_path: PathBuf,
@@ -534,10 +546,48 @@ pub fn default_new_folder_name(parent_dir: &Path) -> String {
         .unwrap_or_else(|| BASE.to_owned())
 }
 
+/// Returns `true` when an entry (file, directory, or symlink including dangling symlinks)
+/// with `name` already exists inside `parent_dir`.
+#[must_use]
+pub fn entry_name_exists(parent_dir: &Path, name: &str) -> bool {
+    fs::symlink_metadata(parent_dir.join(name)).is_ok()
+}
+
 /// Returns `true` when an entry with `name` already exists inside `parent_dir`.
 #[must_use]
 pub fn folder_name_exists(parent_dir: &Path, name: &str) -> bool {
-    fs::symlink_metadata(parent_dir.join(name)).is_ok()
+    entry_name_exists(parent_dir, name)
+}
+
+/// Creates a new 0-byte regular file `raw_name` atomically inside `parent_dir` off the UI thread.
+#[must_use]
+pub fn execute_create_file(parent_dir: &Path, raw_name: &str) -> OpOutcome {
+    let trimmed = match validate_entry_name(raw_name) {
+        Ok(name) => name,
+        Err(msg) => return OpOutcome::Error(msg),
+    };
+
+    let target = parent_dir.join(trimmed);
+    if fs::symlink_metadata(&target).is_ok() {
+        return OpOutcome::Error(format!("\"{trimmed}\" already exists"));
+    }
+
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+    {
+        Ok(_) => OpOutcome::CreatedFile {
+            path: Location::Local(target),
+        },
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            OpOutcome::Error(format!("\"{trimmed}\" already exists"))
+        }
+        Err(err) => OpOutcome::Error(format!(
+            "Could not create \"{trimmed}\": {}",
+            concise_io_error(&err)
+        )),
+    }
 }
 
 /// Creates a new directory `raw_name` inside `parent_dir` off the UI thread.
@@ -752,6 +802,10 @@ pub fn execute_history_entry(direction: UndoDirection, entry: &UndoEntry) -> His
         UndoEntry::CreateFolder { path } => match direction {
             UndoDirection::Undo => execute_undo_create_folder(path),
             UndoDirection::Redo => execute_redo_create_folder(path),
+        },
+        UndoEntry::CreateFile { path } => match direction {
+            UndoDirection::Undo => execute_undo_create_file(path),
+            UndoDirection::Redo => execute_redo_create_file(path),
         },
     }
 }
@@ -976,6 +1030,90 @@ fn execute_redo_create_folder(path: &Path) -> HistoryOutcome {
             &err,
             format!(
                 "Cannot redo new folder \"{name}\": {}",
+                concise_io_error(&err)
+            ),
+        )),
+    }
+}
+
+fn execute_undo_create_file(path: &Path) -> HistoryOutcome {
+    let name = entry_display_name(path);
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                message: format!("Cannot undo: \"{name}\" is no longer a regular file"),
+            });
+        }
+        Ok(meta) if meta.len() > 0 => {
+            return HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                message: format!("Cannot undo: \"{name}\" is not empty"),
+            });
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return HistoryOutcome::Failed(HistoryFailure::from_io(
+                &err,
+                format!(
+                    "Cannot undo new file \"{name}\": {}",
+                    concise_io_error(&err)
+                ),
+            ));
+        }
+    }
+
+    match fs::remove_file(path) {
+        Ok(()) => HistoryOutcome::RemovedFile {
+            path: path.to_path_buf(),
+        },
+        Err(err) => HistoryOutcome::Failed(HistoryFailure::from_io(
+            &err,
+            format!(
+                "Cannot undo new file \"{name}\": {}",
+                concise_io_error(&err)
+            ),
+        )),
+    }
+}
+
+fn execute_redo_create_file(path: &Path) -> HistoryOutcome {
+    let name = entry_display_name(path);
+    let Some(parent) = path.parent() else {
+        return HistoryOutcome::Failed(HistoryFailure {
+            kind: HistoryFailureKind::Unrecoverable,
+            message: format!("Cannot redo new file \"{name}\": parent folder unavailable"),
+        });
+    };
+    if let Err(failure) = verify_target_parent_dir(parent, "redo", "new file", &name) {
+        return HistoryOutcome::Failed(failure);
+    }
+
+    if fs::symlink_metadata(path).is_ok() {
+        return HistoryOutcome::Failed(HistoryFailure {
+            kind: HistoryFailureKind::Retryable,
+            message: format!("\"{name}\" already exists"),
+        });
+    }
+
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(_) => HistoryOutcome::RecreatedFile {
+            path: path.to_path_buf(),
+        },
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                message: format!("\"{name}\" already exists"),
+            })
+        }
+        Err(err) => HistoryOutcome::Failed(HistoryFailure::from_io(
+            &err,
+            format!(
+                "Cannot redo new file \"{name}\": {}",
                 concise_io_error(&err)
             ),
         )),
@@ -2659,6 +2797,168 @@ mod tests {
     }
 
     #[test]
+    fn execute_create_file_validates_rejects_collisions_including_dangling_symlink_and_creates_empty_file()
+     {
+        let root = TestDir::new("ops-create-file");
+        let existing_file = root.join("existing.txt");
+        fs::write(&existing_file, b"keep").expect("write existing");
+        let existing_dir = root.join("folder");
+        fs::create_dir(&existing_dir).expect("create dir");
+        let dangling = root.join("dangling.link");
+        std::os::unix::fs::symlink(root.join("missing-target"), &dangling)
+            .expect("create dangling symlink");
+
+        assert!(entry_name_exists(&root, "existing.txt"));
+        assert!(entry_name_exists(&root, "folder"));
+        assert!(entry_name_exists(&root, "dangling.link"));
+        assert!(!entry_name_exists(&root, "notes.md"));
+
+        assert!(matches!(
+            execute_create_file(&root, "   "),
+            OpOutcome::Error(ref msg) if msg.contains("empty")
+        ));
+        assert!(matches!(
+            execute_create_file(&root, "nested/file.txt"),
+            OpOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_create_file(&root, "existing.txt"),
+            OpOutcome::Error(ref msg) if msg.contains("already exists")
+        ));
+        assert!(matches!(
+            execute_create_file(&root, "folder"),
+            OpOutcome::Error(ref msg) if msg.contains("already exists")
+        ));
+        assert!(matches!(
+            execute_create_file(&root, "dangling.link"),
+            OpOutcome::Error(ref msg) if msg.contains("already exists")
+        ));
+        assert_eq!(fs::read(&existing_file).expect("read existing"), b"keep");
+
+        assert_eq!(
+            execute_create_file(&root, "  notes.md  "),
+            OpOutcome::CreatedFile {
+                path: Location::Local(root.join("notes.md")),
+            }
+        );
+        let meta = fs::symlink_metadata(root.join("notes.md")).expect("notes.md metadata");
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.len(), 0);
+
+        assert_eq!(
+            execute_create_file(&root, ".env"),
+            OpOutcome::CreatedFile {
+                path: Location::Local(root.join(".env")),
+            }
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join(".env"))
+                .expect(".env meta")
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn execute_history_entry_handles_create_file_empty_modified_replaced_collision_and_missing() {
+        let root = TestDir::new("ops-history-file");
+        let sub = root.join("parent");
+        fs::create_dir(&sub).expect("create parent");
+        let file = sub.join("notes.md");
+        assert!(matches!(
+            execute_create_file(&sub, "notes.md"),
+            OpOutcome::CreatedFile { .. }
+        ));
+        let entry = UndoEntry::CreateFile { path: file.clone() };
+
+        // Non-empty file refuses Undo as Retryable and preserves user content.
+        fs::write(&file, b"user edits").expect("write edits");
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Undo, &entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                ref message,
+            }) if message.contains("not empty")
+        ));
+        assert_eq!(fs::read(&file).expect("preserve edits"), b"user edits");
+
+        // Replaced with a directory (non-regular entry) refuses Undo as Retryable.
+        fs::remove_file(&file).expect("remove file");
+        fs::create_dir(&file).expect("replace with dir");
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Undo, &entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                ref message,
+            }) if message.contains("regular file")
+        ));
+        assert!(file.is_dir());
+
+        // Replaced with a symlink also refuses Undo as Retryable.
+        fs::remove_dir(&file).expect("remove dir");
+        std::os::unix::fs::symlink(sub.join("target"), &file).expect("replace with symlink");
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Undo, &entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                ref message,
+            }) if message.contains("regular file")
+        ));
+        fs::remove_file(&file).expect("remove symlink");
+
+        // Recreate as 0-byte regular file -> Undo removes it cleanly.
+        assert!(matches!(
+            execute_create_file(&sub, "notes.md"),
+            OpOutcome::CreatedFile { .. }
+        ));
+        assert_eq!(
+            execute_history_entry(UndoDirection::Undo, &entry),
+            HistoryOutcome::RemovedFile { path: file.clone() }
+        );
+        assert!(fs::symlink_metadata(&file).is_err());
+
+        // Collision on Redo is Retryable.
+        fs::write(&file, b"existing").expect("create collision");
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Redo, &entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Retryable,
+                ref message,
+            }) if message.contains("already exists")
+        ));
+        fs::remove_file(&file).expect("clear collision");
+
+        // Redo recreates the 0-byte file cleanly.
+        assert_eq!(
+            execute_history_entry(UndoDirection::Redo, &entry),
+            HistoryOutcome::RecreatedFile { path: file.clone() }
+        );
+        let recreated_meta = fs::symlink_metadata(&file).expect("recreated meta");
+        assert!(recreated_meta.file_type().is_file());
+        assert_eq!(recreated_meta.len(), 0);
+
+        // Missing file on Undo is Unrecoverable.
+        fs::remove_file(&file).expect("externally delete file");
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Undo, &entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Unrecoverable,
+                ..
+            })
+        ));
+
+        // Missing parent on Redo is Unrecoverable.
+        fs::remove_dir_all(&sub).expect("remove parent");
+        assert!(matches!(
+            execute_history_entry(UndoDirection::Redo, &entry),
+            HistoryOutcome::Failed(HistoryFailure {
+                kind: HistoryFailureKind::Unrecoverable,
+                ref message,
+            }) if message.contains("parent folder")
+        ));
+    }
+
+    #[test]
     fn undo_entry_menu_title_formats_finder_style_labels_and_truncates_long_names() {
         let single_move = UndoEntry::Move(vec![MoveRecord {
             src: PathBuf::from("/left/notes.md"),
@@ -2719,6 +3019,18 @@ mod tests {
         assert_eq!(
             folder.menu_title(UndoDirection::Redo),
             "Redo New Folder \"Archive\""
+        );
+
+        let file = UndoEntry::CreateFile {
+            path: PathBuf::from("/left/notes.md"),
+        };
+        assert_eq!(
+            file.menu_title(UndoDirection::Undo),
+            "Undo New File \"notes.md\""
+        );
+        assert_eq!(
+            file.menu_title(UndoDirection::Redo),
+            "Redo New File \"notes.md\""
         );
 
         // Long multibyte names truncate cleanly on character boundaries.

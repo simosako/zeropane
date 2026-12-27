@@ -488,6 +488,23 @@ fn phase1_read_only_guards_refuse_all_mutations_local_actions_drops_and_persiste
         assert!(!s.start_new_folder(tx));
         assert!(s.new_folder.is_none());
 
+        assert!(!s.start_new_file(tx));
+        assert!(s.new_file.is_none());
+        assert_eq!(
+            s.status_notice.as_deref(),
+            Some("ZIP archives are read-only")
+        );
+        assert!(
+            s.build_pane_context_menu_with_clipboard(PaneSide::Left, 0, false)
+                .find("new-file")
+                .is_none()
+        );
+        assert!(
+            s.build_parent_context_menu(PaneSide::Left)
+                .find("new-file")
+                .is_none()
+        );
+
         s.trigger_trash_selected(tx);
         assert!(s.active_op.is_none());
         assert!(s.pending_remote_delete.is_none());

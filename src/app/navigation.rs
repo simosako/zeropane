@@ -18,8 +18,9 @@ use crate::zip_fs;
 
 use super::input::{is_char_key, is_letter_key};
 use super::{
-    ActiveOp, AppState, NEW_FOLDER_INPUT_KEY, NewFolderMeta, PATH_JUMP_INPUT_KEY, PathJumpMeta,
-    RENAME_INPUT_KEY, RenameMeta, pane_side_index, read_directory_listing_safe,
+    ActiveOp, AppState, NEW_FILE_INPUT_KEY, NEW_FOLDER_INPUT_KEY, NewFileMeta, NewFolderMeta,
+    PATH_JUMP_INPUT_KEY, PathJumpMeta, RENAME_INPUT_KEY, RenameMeta, pane_side_index,
+    read_directory_listing_safe,
 };
 
 impl AppState {
@@ -67,6 +68,9 @@ impl AppState {
             if self.new_folder.take().is_some() {
                 self.new_folder_edit = TextEdit::default();
             }
+            if self.new_file.take().is_some() {
+                self.new_file_edit = TextEdit::default();
+            }
             if self.preview.as_ref().is_some_and(|p| p.target_pane == side) {
                 self.teardown_preview_resources();
                 if let Some(prev_preview) = self.preview.take() {
@@ -110,6 +114,10 @@ impl AppState {
         if self.new_folder.as_ref().is_some_and(|nf| nf.side == side) {
             self.new_folder = None;
             self.new_folder_edit = TextEdit::default();
+        }
+        if self.new_file.as_ref().is_some_and(|nf| nf.side == side) {
+            self.new_file = None;
+            self.new_file_edit = TextEdit::default();
         }
         *self.filter_edit_mut(side) = TextEdit::default();
         self.status_notice = None;
@@ -1270,6 +1278,40 @@ impl AppState {
         true
     }
 
+    /// Starts inline new empty file creation (`⌥⌘N` / `⇧F4`) inside the active pane with an empty
+    /// focused input displaying a filename placeholder.
+    pub fn start_new_file(&mut self, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
+        self.clear_type_ahead();
+        if !self.ensure_not_busy() {
+            return false;
+        }
+        if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
+            return false;
+        }
+        self.dismiss_transient_ui(tx);
+        self.close_empty_filter_bar(self.active);
+
+        let side = self.active;
+        let parent_dir = self.pane(side).cwd.clone();
+        if parent_dir.is_zip() {
+            self.status_notice = Some("ZIP archives are read-only".to_owned());
+            return false;
+        }
+
+        self.new_file_edit = TextEdit::default();
+        self.new_file = Some(NewFileMeta {
+            side,
+            parent_dir,
+            error: None,
+        });
+        self.status_notice = None;
+        tx.focus(NEW_FILE_INPUT_KEY, true);
+        true
+    }
+
     /// Opens and focuses the inline quick-filter bar (`⌘F`) for the active pane with zero disk I/O.
     pub fn open_quick_filter(&mut self, tx: &mut Tx) -> bool {
         if self.window_closed || self.has_modal_banner() {
@@ -1541,6 +1583,141 @@ impl AppState {
                 };
                 let _ = rune::task::spawn("zeropane remote create folder", move || {
                     let outcome = crate::remote_ops::execute_remote_create_folder(
+                        backend.as_ref(),
+                        &remote_parent,
+                        &trimmed,
+                    );
+                    handle.update_if(move |state, tx| {
+                        state.finish_op_outcome(outcome, tx);
+                        true
+                    });
+                });
+            }
+            Location::Zip(_) => {
+                self.active_op = None;
+                self.status_notice = Some("ZIP archives are read-only".to_owned());
+                self.sync_standard_undo_menu();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Clears any inline new-file validation error once the user edits the file name text.
+    pub fn clear_new_file_error(&mut self) {
+        if let Some(meta) = self.new_file.as_mut()
+            && meta.error.take().is_some()
+        {
+            self.status_notice = None;
+        }
+    }
+
+    /// Cancels inline new-file creation without mutating the filesystem and restores focus.
+    pub fn cancel_new_file(&mut self, tx: &mut Tx) {
+        if let Some(meta) = self.new_file.take() {
+            self.new_file_edit = TextEdit::default();
+            if meta.error.is_some() {
+                self.status_notice = None;
+            }
+            tx.blur();
+            self.flush_deferred_watch_refresh(tx);
+        }
+    }
+
+    /// Validates and creates the requested 0-byte file atomically off the UI thread.
+    ///
+    /// Returns `true` when creation was dispatched and the editor closed; returns `false` when
+    /// validation or collision checks fail, preserving the user's input text.
+    pub fn submit_new_file(&mut self, tx: &mut Tx) -> bool {
+        let Some(meta) = self.new_file.as_ref() else {
+            return false;
+        };
+        let meta_side = meta.side;
+        let parent_dir = meta.parent_dir.clone();
+
+        let trimmed = match ops::validate_entry_name(&self.new_file_edit.text) {
+            Ok(name) => name.to_owned(),
+            Err(msg) => {
+                if let Some(meta_mut) = self.new_file.as_mut() {
+                    meta_mut.error = Some(msg.clone());
+                }
+                self.status_notice = Some(msg);
+                tx.focus(NEW_FILE_INPUT_KEY, true);
+                return false;
+            }
+        };
+
+        let exists = match &parent_dir {
+            Location::Local(local_dir) => ops::entry_name_exists(local_dir, &trimmed),
+            Location::Ssh(_) => crate::remote_ops::remote_name_exists_in_listing(
+                &self.pane(meta_side).entries,
+                &trimmed,
+            ),
+            Location::Zip(_) => false,
+        };
+        if exists {
+            let msg = format!("\"{trimmed}\" already exists");
+            if let Some(meta_mut) = self.new_file.as_mut() {
+                meta_mut.error = Some(msg.clone());
+            }
+            self.status_notice = Some(msg);
+            tx.focus(NEW_FILE_INPUT_KEY, true);
+            return false;
+        }
+
+        if !self.ensure_not_busy() {
+            return false;
+        }
+
+        self.new_file = None;
+        self.new_file_edit = TextEdit::default();
+        tx.blur();
+
+        self.status_notice = Some(format!("Creating file \"{trimmed}\"…"));
+        self.active_op = Some(ActiveOp::single());
+        self.sync_standard_undo_menu();
+
+        match parent_dir {
+            Location::Local(local_parent) => {
+                let Some(handle) = self.app_handle.clone() else {
+                    let outcome = ops::execute_create_file(&local_parent, &trimmed);
+                    self.finish_op_outcome(outcome, tx);
+                    return true;
+                };
+                let _ = rune::task::spawn("zeropane create file", move || {
+                    let outcome = ops::execute_create_file(&local_parent, &trimmed);
+                    handle.update_if(move |state, tx| {
+                        state.finish_op_outcome(outcome, tx);
+                        true
+                    });
+                });
+            }
+            Location::Ssh(remote_parent) => {
+                let backend = Arc::clone(&self.ssh_backend);
+                let run_sync = self.app_handle.is_none() || {
+                    #[cfg(test)]
+                    {
+                        self.sync_remote_backend
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+                if run_sync {
+                    let outcome = crate::remote_ops::execute_remote_create_file(
+                        backend.as_ref(),
+                        &remote_parent,
+                        &trimmed,
+                    );
+                    self.finish_op_outcome(outcome, tx);
+                    return true;
+                }
+                let Some(handle) = self.app_handle.clone() else {
+                    return true;
+                };
+                let _ = rune::task::spawn("zeropane remote create file", move || {
+                    let outcome = crate::remote_ops::execute_remote_create_file(
                         backend.as_ref(),
                         &remote_parent,
                         &trimmed,

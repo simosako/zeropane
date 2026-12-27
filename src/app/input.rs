@@ -31,6 +31,9 @@ pub(super) const CTX_OPEN_FINDER_PANE: &str = "open-finder-pane";
 pub(super) const CTX_TRASH: &str = "trash";
 pub(super) const CTX_CLEAR_SELECTION: &str = "clear-selection";
 pub(super) const CTX_NEW_FOLDER: &str = "new-folder";
+pub(super) const CTX_NEW_FILE: &str = "new-file";
+pub(super) const CTX_OPEN_EDITOR_PANE: &str = "open-editor-pane";
+pub(super) const CTX_OPEN_EDITOR_ENTRY: &str = "open-editor-entry";
 pub(super) const CTX_OPEN_TERMINAL_PANE: &str = "open-terminal-pane";
 pub(super) const CTX_OPEN_TERMINAL_ENTRY: &str = "open-terminal-entry";
 pub(super) const CTX_CALC_SIZE: &str = "calculate-size";
@@ -100,6 +103,7 @@ impl AppState {
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
+        self.cancel_new_file(tx);
         self.set_active_pane(side);
         self.close_empty_filter_bar(side);
         tx.blur();
@@ -135,6 +139,7 @@ impl AppState {
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
+        self.cancel_new_file(tx);
         self.set_active_pane(side);
         self.close_empty_filter_bar(side);
         tx.blur();
@@ -156,6 +161,7 @@ impl AppState {
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
+        self.cancel_new_file(tx);
         self.set_active_pane(side);
         self.close_empty_filter_bar(side);
         tx.blur();
@@ -257,6 +263,13 @@ impl AppState {
             ));
         }
         menu = menu.item(popup_item(CTX_QUICK_LOOK, quick_look_title, Some("space")));
+        if matches!(entry.kind, EntryKind::File | EntryKind::Directory) {
+            menu = menu.item(popup_item(
+                CTX_OPEN_EDITOR_ENTRY,
+                crate::editor::open_menu_title(self.editor_app.as_ref()),
+                Some("f4"),
+            ));
+        }
         if entry.kind == EntryKind::Directory {
             menu = menu.item(popup_item(
                 CTX_OPEN_TERMINAL_ENTRY,
@@ -391,11 +404,23 @@ impl AppState {
                 .item(popup_item(CTX_DISCONNECT_SSH, "Disconnect", None));
         }
 
+        let has_editor_target = self
+            .active_pane()
+            .action_target_entries()
+            .any(|entry| matches!(entry.kind, EntryKind::File | EntryKind::Directory));
         let has_dir_or_app = self
             .active_pane()
             .action_target_entries()
             .any(|entry| matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle));
-        let mut menu = PopupMenu::new().item(popup_item(
+        let mut menu = PopupMenu::new();
+        if has_editor_target {
+            menu = menu.item(popup_item(
+                CTX_OPEN_EDITOR_ENTRY,
+                crate::editor::open_items_menu_title(self.editor_app.as_ref(), count),
+                Some("f4"),
+            ));
+        }
+        menu = menu.item(popup_item(
             CTX_REVEAL_IN_FINDER,
             "Reveal in Finder",
             Some("alt+cmd+r"),
@@ -486,6 +511,7 @@ impl AppState {
                     popup_item(CTX_NEW_FOLDER, "New Folder…", Some("cmd+shift+n"))
                         .enabled(can_create),
                 )
+                .item(popup_item(CTX_NEW_FILE, "New File…", Some("alt+cmd+n")).enabled(can_create))
                 .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
                 .item(popup_item(CTX_DISCONNECT_SSH, "Disconnect", None));
         }
@@ -499,6 +525,7 @@ impl AppState {
             .item(
                 popup_item(CTX_NEW_FOLDER, "New Folder…", Some("cmd+shift+n")).enabled(can_create),
             )
+            .item(popup_item(CTX_NEW_FILE, "New File…", Some("alt+cmd+n")).enabled(can_create))
             .item(popup_item(CTX_REFRESH, "Refresh", Some("cmd+r")))
     }
 
@@ -576,6 +603,7 @@ impl AppState {
                     popup_item(CTX_NEW_FOLDER, "New Folder…", Some("cmd+shift+n"))
                         .enabled(can_create),
                 )
+                .item(popup_item(CTX_NEW_FILE, "New File…", Some("alt+cmd+n")).enabled(can_create))
                 .item(popup_item(CTX_COPY_PANE_PATH, "Copy Folder Path", None))
                 .separator()
                 .item(popup_item(CTX_PASTE_COPY, paste_title, Some("cmd+v")).enabled(can_paste))
@@ -597,6 +625,15 @@ impl AppState {
         PopupMenu::new()
             .item(
                 popup_item(CTX_NEW_FOLDER, "New Folder…", Some("cmd+shift+n")).enabled(can_create),
+            )
+            .item(popup_item(CTX_NEW_FILE, "New File…", Some("alt+cmd+n")).enabled(can_create))
+            .item(
+                popup_item(
+                    CTX_OPEN_EDITOR_PANE,
+                    crate::editor::open_menu_title(self.editor_app.as_ref()),
+                    None,
+                )
+                .enabled(readable),
             )
             .item(
                 popup_item(
@@ -787,6 +824,15 @@ impl AppState {
             }
             CTX_NEW_FOLDER => {
                 let _ = self.start_new_folder(tx);
+            }
+            CTX_NEW_FILE => {
+                let _ = self.start_new_file(tx);
+            }
+            CTX_OPEN_EDITOR_PANE => {
+                let _ = self.open_pane_in_editor(side, tx);
+            }
+            CTX_OPEN_EDITOR_ENTRY => {
+                let _ = self.open_pane_selection_in_editor(side, tx);
             }
             CTX_OPEN_TERMINAL_PANE => {
                 let _ = self.open_pane_in_terminal(side, tx);
@@ -999,6 +1045,10 @@ impl AppState {
         let allow_overwrite = conflict.info.allow_overwrite;
         let is_batch = conflict.is_batch();
         let has_remaining = !conflict.remaining.is_empty();
+        let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
+        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'n') {
+            return true;
+        }
         if ev.mods.cmd {
             return false;
         }
@@ -1034,16 +1084,62 @@ impl AppState {
         }
     }
 
+    fn handle_editor_picker_key(
+        &mut self,
+        ev: &KeyEvent,
+        no_mods: bool,
+        cmd_ctrl_only: bool,
+        cmd_alt_only: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        if (cmd_ctrl_only
+            && (is_letter_key(&ev.key, tx.key_base(), 't')
+                || is_letter_key(&ev.key, tx.key_base(), 's')))
+            || (cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'n'))
+        {
+            return true;
+        }
+        let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'k') {
+            self.open_connect_server_popover(tx);
+            return true;
+        }
+        if ev.mods.cmd {
+            return false;
+        }
+        match &ev.key {
+            Key::Escape if no_mods => {
+                self.close_editor_picker();
+                true
+            }
+            Key::Down if no_mods => {
+                self.editor_picker_move_down();
+                true
+            }
+            Key::Up if no_mods => {
+                self.editor_picker_move_up();
+                true
+            }
+            Key::Enter if no_mods => {
+                let _ = self.activate_editor_picker_selected(tx);
+                true
+            }
+            _ => true,
+        }
+    }
+
     fn handle_terminal_picker_key(
         &mut self,
         ev: &KeyEvent,
         no_mods: bool,
         cmd_ctrl_only: bool,
+        cmd_alt_only: bool,
         tx: &mut Tx,
     ) -> bool {
-        if cmd_ctrl_only
+        if (cmd_ctrl_only
             && (is_letter_key(&ev.key, tx.key_base(), 't')
-                || is_letter_key(&ev.key, tx.key_base(), 's'))
+                || is_letter_key(&ev.key, tx.key_base(), 's')))
+            || (cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'n'))
         {
             return true;
         }
@@ -1085,10 +1181,12 @@ impl AppState {
         let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
         let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
         let cmd_ctrl_only = ev.mods.cmd && ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
 
-        if cmd_ctrl_only
+        if (cmd_ctrl_only
             && (is_letter_key(&ev.key, tx.key_base(), 't')
-                || is_letter_key(&ev.key, tx.key_base(), 's'))
+                || is_letter_key(&ev.key, tx.key_base(), 's')))
+            || (cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'n'))
         {
             return true;
         }
@@ -1175,13 +1273,20 @@ impl AppState {
         if self.connect_server.is_some() {
             return self.handle_connect_server_key(ev, tx) || !ev.mods.cmd;
         }
+        if self.editor_picker.is_some() {
+            return self.handle_editor_picker_key(ev, no_mods, cmd_ctrl_only, cmd_alt_only, tx);
+        }
         if self.terminal_picker.is_some() {
-            return self.handle_terminal_picker_key(ev, no_mods, cmd_ctrl_only, tx);
+            return self.handle_terminal_picker_key(ev, no_mods, cmd_ctrl_only, cmd_alt_only, tx);
         }
         if self.bookmarks_popover.is_some() {
             return self.handle_bookmarks_popover_key(ev, tx);
         }
 
+        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'n') {
+            let _ = self.start_new_file(tx);
+            return true;
+        }
         if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'c') {
             let _ = self.copy_selected_paths_to_clipboard(tx);
             return true;
@@ -1286,6 +1391,14 @@ impl AppState {
         match &ev.key {
             Key::Function(2) if no_mods => {
                 self.start_rename(tx);
+                true
+            }
+            Key::Function(4) if no_mods => {
+                let _ = self.open_active_selection_in_editor(tx);
+                true
+            }
+            Key::Function(4) if shift_only => {
+                let _ = self.start_new_file(tx);
                 true
             }
             Key::Function(5) if no_mods => {

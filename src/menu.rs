@@ -5,6 +5,7 @@ use rune::{MenuItem, Shortcut};
 
 use crate::app::{AppState, QuickAccessItem, QuickAccessKind};
 use crate::branding;
+use crate::editor::{self, EditorPreference};
 use crate::location::Location;
 use crate::terminal::TerminalPreference;
 
@@ -45,9 +46,16 @@ pub fn build_native_menu_items(
     home_dir: Option<&Path>,
     bookmarks: &[Location],
     terminal_app: &TerminalPreference,
+    editor_app: Option<&EditorPreference>,
 ) -> Vec<MenuItem<AppState>> {
     let quick_access = QuickAccessKind::available_items(home_dir);
-    build_native_menu_items_with_quick_access(home_dir, &quick_access, bookmarks, terminal_app)
+    build_native_menu_items_with_quick_access(
+        home_dir,
+        &quick_access,
+        bookmarks,
+        terminal_app,
+        editor_app,
+    )
 }
 
 /// Builds the complete custom native menu snapshot from an explicit Quick Access list and user
@@ -58,10 +66,11 @@ pub fn build_native_menu_items_with_quick_access(
     quick_access: &[QuickAccessItem],
     bookmarks: &[Location],
     terminal_app: &TerminalPreference,
+    editor_app: Option<&EditorPreference>,
 ) -> Vec<MenuItem<AppState>> {
-    let mut items = Vec::with_capacity(22 + quick_access.len() + bookmarks.len() + 1);
+    let mut items = Vec::with_capacity(26 + quick_access.len() + bookmarks.len() + 1);
 
-    // Application menu (custom About replacement + on-demand Terminal App selector).
+    // Application menu (custom About replacement + on-demand Terminal/Editor App selectors).
     items.push(MenuItem::about("About zeropane", |_, _| {
         branding::show_about_panel();
     }));
@@ -71,6 +80,13 @@ pub fn build_native_menu_items_with_quick_access(
             tx.instant();
         })
         .id("app-terminal-picker"),
+    );
+    items.push(
+        MenuItem::new("Editor App…", |state: &mut AppState, tx| {
+            let _ = state.open_editor_picker(tx);
+            tx.instant();
+        })
+        .id("app-editor-picker"),
     );
 
     // File menu.
@@ -94,7 +110,28 @@ pub fn build_native_menu_items_with_quick_access(
             tx.instant();
         },
     ));
+    items.push(menu_item_with_shortcut(
+        "New File",
+        "file-new-file",
+        "File",
+        "alt+cmd+n",
+        |state, tx| {
+            let _ = state.start_new_file(tx);
+            tx.instant();
+        },
+    ));
     items.push(MenuItem::separator().menu("File"));
+    let open_editor_title = editor::open_menu_title(editor_app);
+    items.push(menu_item_with_shortcut(
+        &open_editor_title,
+        "file-open-in-editor",
+        "File",
+        "f4",
+        |state, tx| {
+            let _ = state.open_active_selection_in_editor(tx);
+            tx.instant();
+        },
+    ));
     let open_terminal_title = terminal_app.open_menu_title();
     items.push(menu_item_with_shortcut(
         &open_terminal_title,
@@ -366,6 +403,7 @@ mod tests {
 
     #[test]
     fn menu_items_attach_expected_keys_first_shortcuts() {
+        use crate::editor::KnownEditor;
         use crate::terminal::KnownTerminal;
 
         let default_term = TerminalPreference::default();
@@ -374,11 +412,14 @@ mod tests {
             &sample_quick_access(),
             &[],
             &default_term,
+            None,
         );
 
         let expected_shortcuts = [
             ("file-new-window", "File", "super+n"),
             ("file-new-folder", "File", "shift+super+n"),
+            ("file-new-file", "File", "alt+super+n"),
+            ("file-open-in-editor", "File", "f4"),
             ("file-open-in-terminal", "File", "ctrl+super+t"),
             ("file-reveal-in-finder", "File", "alt+super+r"),
             ("edit-copy-path", "Edit", "alt+super+c"),
@@ -411,7 +452,11 @@ mod tests {
                 Some(expected)
             );
             assert!(item.is_keys_first());
-            if id == "file-open-in-terminal" {
+            if id == "file-open-in-editor" {
+                assert_eq!(item.title(), "Open in Editor…");
+            } else if id == "file-new-file" {
+                assert_eq!(item.title(), "New File");
+            } else if id == "file-open-in-terminal" {
                 assert_eq!(item.title(), "Open in Terminal");
             } else if id == "file-reveal-in-finder" {
                 assert_eq!(item.title(), "Reveal in Finder");
@@ -429,6 +474,13 @@ mod tests {
         assert_eq!(app_picker.location(), &MenuLocation::App);
         assert_eq!(app_picker.title(), "Terminal App…");
 
+        let editor_picker = items
+            .iter()
+            .find(|i| i.item_id() == "app-editor-picker")
+            .expect("app-editor-picker item");
+        assert_eq!(editor_picker.location(), &MenuLocation::App);
+        assert_eq!(editor_picker.title(), "Editor App…");
+
         for (id, expected_title) in [("file-compress", "Compress"), ("file-extract", "Extract")] {
             let item = items
                 .iter()
@@ -442,19 +494,26 @@ mod tests {
             );
         }
 
-        // Dynamic terminal title updates cleanly when configured to another app.
+        // Dynamic terminal and editor titles update cleanly when configured to other apps.
         let ghostty = TerminalPreference::Known(KnownTerminal::Ghostty);
-        let ghostty_items = build_native_menu_items_with_quick_access(
+        let zed = EditorPreference::Known(KnownEditor::Zed);
+        let configured_items = build_native_menu_items_with_quick_access(
             Some(Path::new("/Users/demo")),
             &sample_quick_access(),
             &[],
             &ghostty,
+            Some(&zed),
         );
-        let ghostty_open = ghostty_items
+        let ghostty_open = configured_items
             .iter()
             .find(|i| i.item_id() == "file-open-in-terminal")
             .expect("ghostty open item");
         assert_eq!(ghostty_open.title(), "Open in Ghostty");
+        let zed_open = configured_items
+            .iter()
+            .find(|i| i.item_id() == "file-open-in-editor")
+            .expect("zed open item");
+        assert_eq!(zed_open.title(), "Open in Zed");
 
         assert_eq!(
             items.iter().filter(|i| i.is_about()).count(),
@@ -470,6 +529,7 @@ mod tests {
             &sample_quick_access(),
             &[],
             &TerminalPreference::default(),
+            None,
         );
         let dock_items: Vec<_> = items
             .iter()
@@ -512,6 +572,7 @@ mod tests {
             &sample_quick_access(),
             &bookmarks,
             &TerminalPreference::default(),
+            None,
         );
 
         // Verify global ID uniqueness across all non-separator items (menu bar + Dock).

@@ -17,14 +17,14 @@ use crate::theme::{self, Palette};
 
 use overlays::{
     bookmarks_backdrop, bookmarks_popover_card, conflict_banner, connect_server_backdrop,
-    connect_server_popover_card, remote_delete_banner, terminal_picker_backdrop,
-    terminal_picker_card,
+    connect_server_popover_card, editor_picker_backdrop, editor_picker_card, remote_delete_banner,
+    terminal_picker_backdrop, terminal_picker_card,
 };
 use pane::{pane_body, pane_header};
 use preview::preview_pane_shell;
 
 /// Bottom status bar shortcut hint text in normal browsing mode on local panes.
-pub const STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane  [Space] Quick Look  [F2] Rename  [F5] Copy  [F6] Move  [F7] New Folder  [F8 / ⌘⌫] Trash";
+pub const STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane  [Space] Quick Look  [F2] Rename  [F4] Edit  [F5] Copy  [F6] Move  [F7] New Folder  [F8 / ⌘⌫] Trash";
 
 /// Bottom status bar shortcut hint text in normal browsing mode on remote SSH panes.
 pub const REMOTE_STATUS_SHORTCUT_HINTS: &str = "[Tab] Switch Pane  [Space] Quick Look  [F2] Rename  [F5] Copy  [F6] Move  [F7] New Folder  [F8 / ⌘⌫] Delete";
@@ -91,6 +91,12 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root
             .child(terminal_picker_backdrop())
             .child(terminal_picker_card(p, state, picker, hair));
+    }
+
+    if let Some(picker) = &state.editor_picker {
+        root = root
+            .child(editor_picker_backdrop())
+            .child(editor_picker_card(p, state, picker, hair));
     }
 
     root

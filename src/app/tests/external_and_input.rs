@@ -14,10 +14,11 @@ use crate::terminal::{TerminalLaunchError, TerminalOption, TerminalPreference};
 use super::super::external::FinderDispatch;
 use super::super::input::{
     CTX_CLEAR_SELECTION, CTX_COMPRESS, CTX_COPY_CLIPBOARD, CTX_COPY_OPPOSITE, CTX_COPY_PANE_PATH,
-    CTX_COPY_PATH, CTX_EXTRACT, CTX_NEW_FOLDER, CTX_OPEN, CTX_OPEN_FINDER_PANE, CTX_OPEN_PARENT,
-    CTX_OPEN_TERMINAL_ENTRY, CTX_OPEN_TERMINAL_PANE, CTX_PASTE_COPY, CTX_PASTE_MOVE,
-    CTX_QUICK_LOOK, CTX_REFRESH, CTX_RENAME, CTX_REVEAL_IN_FINDER, CTX_SORT_ASC, CTX_SORT_DESC,
-    CTX_SORT_NAME, CTX_SORT_SIZE, CTX_TOGGLE_HIDDEN, CTX_TRASH,
+    CTX_COPY_PATH, CTX_EXTRACT, CTX_NEW_FOLDER, CTX_OPEN, CTX_OPEN_EDITOR_ENTRY,
+    CTX_OPEN_EDITOR_PANE, CTX_OPEN_FINDER_PANE, CTX_OPEN_PARENT, CTX_OPEN_TERMINAL_ENTRY,
+    CTX_OPEN_TERMINAL_PANE, CTX_PASTE_COPY, CTX_PASTE_MOVE, CTX_QUICK_LOOK, CTX_REFRESH,
+    CTX_RENAME, CTX_REVEAL_IN_FINDER, CTX_SORT_ASC, CTX_SORT_DESC, CTX_SORT_NAME, CTX_SORT_SIZE,
+    CTX_TOGGLE_HIDDEN, CTX_TRASH,
 };
 use super::super::*;
 use super::{
@@ -1472,5 +1473,494 @@ fn context_menu_dispatch_runs_compress_and_extract_end_to_end() {
     assert_eq!(
         rt.state.left.selected_entry().map(|e| e.name.as_str()),
         Some("report 2.txt")
+    );
+}
+
+#[test]
+fn editor_picker_saves_preference_launches_pending_targets_and_handles_choose_other_and_errors() {
+    use crate::editor::{EditorLaunchError, EditorOption, EditorPreference, KnownEditor};
+
+    let (root, left, _right) = temp_workspace("editor-picker");
+    let state_file = root.join("app-support").join("state.conf");
+    let target_file = left.join("notes.md");
+    std::fs::write(&target_file, "# Notes\n").expect("write notes.md");
+    let custom_app = root.join("CustomEditor.app");
+    let invalid_file = root.join("not_an_app.txt");
+    std::fs::create_dir_all(&custom_app).expect("fake custom .app");
+    std::fs::write(&invalid_file, "nope").expect("plain file");
+
+    let mut rt = runtime_with_keys(AppState::from_persisted(
+        left.clone(),
+        Some(root.to_path_buf()),
+        None,
+        PersistedState::default(),
+        Some(state_file.clone()),
+    ));
+
+    // Startup defaults to unconfigured (`None`) and keeps picker closed (zero startup scan).
+    assert_eq!(rt.state.editor_app, None);
+    assert!(rt.state.editor_picker.is_none());
+
+    // 1. Direct `zeropane > Editor App…` saves preference without launching any file, and reopens
+    // from closed standby cleanly.
+    rt.state
+        .undo_stack
+        .push_back(crate::ops::UndoEntry::CreateFolder {
+            path: left.join("demo-dir"),
+        });
+    rt.state.window_closed = true;
+    rt.update(|s, tx| {
+        assert!(s.open_editor_picker(tx));
+    });
+    assert!(!rt.state.window_closed);
+    assert!(rt.state.editor_picker.is_some());
+    assert_eq!(
+        rt.state.standard_undo_state(),
+        rune::StandardUndoState {
+            undo: rune::StandardUndoItem::disabled(),
+            redo: rune::StandardUndoItem::disabled(),
+        },
+        "modal editor picker must disable file Undo/Redo"
+    );
+
+    // Stale scan generation is ignored; matching generation replaces items.
+    let active_gen = rt
+        .state
+        .editor_picker
+        .as_ref()
+        .expect("picker open")
+        .scan_generation;
+    rt.state.apply_editor_scan_results(active_gen + 42, vec![]);
+    assert!(
+        !rt.state
+            .editor_picker
+            .as_ref()
+            .expect("picker")
+            .items
+            .is_empty()
+    );
+
+    let scanned = vec![
+        EditorOption {
+            preference: EditorPreference::Known(KnownEditor::VsCode),
+            display_name: "Visual Studio Code".to_owned(),
+            app_path: Some(PathBuf::from("/Applications/Visual Studio Code.app")),
+            available: true,
+        },
+        EditorOption {
+            preference: EditorPreference::Known(KnownEditor::Zed),
+            display_name: "Zed".to_owned(),
+            app_path: Some(PathBuf::from("/Applications/Zed.app")),
+            available: true,
+        },
+    ];
+    rt.state
+        .apply_editor_scan_results(active_gen, scanned.clone());
+
+    assert!(rt.state.editor_picker_move_down());
+    rt.update(|s, tx| {
+        assert!(s.activate_editor_picker_selected(tx));
+    });
+    assert_eq!(
+        rt.state.editor_app,
+        Some(EditorPreference::Known(KnownEditor::Zed))
+    );
+    assert!(rt.state.editor_picker.is_none());
+    assert!(rt.state.last_editor_launch.is_none());
+    assert_eq!(rt.state.status_notice.as_deref(), Some("Editor set to Zed"));
+    assert_eq!(
+        state_store::load_from_path(&state_file).editor_app,
+        Some(EditorPreference::Known(KnownEditor::Zed))
+    );
+
+    // 2. First-use pending launch: when unconfigured, picking an editor immediately persists and
+    // launches the pending target(s).
+    rt.state.editor_app = None;
+    rt.update(|s, tx| {
+        assert!(s.launch_paths_in_editor(vec![target_file.clone()], tx));
+    });
+    assert!(rt.state.last_editor_launch.is_none());
+    assert_eq!(
+        rt.state
+            .editor_picker
+            .as_ref()
+            .and_then(|p| p.pending_launch.as_ref()),
+        Some(&vec![target_file.clone()])
+    );
+    let pending_gen = rt
+        .state
+        .editor_picker
+        .as_ref()
+        .expect("pending picker")
+        .scan_generation;
+    rt.state.apply_editor_scan_results(pending_gen, scanned);
+    rt.update(|s, tx| {
+        assert!(s.select_editor_picker_index(1, tx));
+    });
+    assert_eq!(
+        rt.state.editor_app,
+        Some(EditorPreference::Known(KnownEditor::Zed))
+    );
+    assert!(rt.state.editor_picker.is_none());
+    assert_eq!(
+        rt.state.last_editor_launch,
+        Some((
+            EditorPreference::Known(KnownEditor::Zed),
+            vec![target_file.clone()]
+        ))
+    );
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Opened \"notes.md\" in Zed")
+    );
+
+    // 3. Closing the picker discards pending targets cleanly without mutating preference or launching.
+    rt.state.editor_app = None;
+    rt.state.last_editor_launch = None;
+    rt.update(|s, tx| {
+        assert!(s.launch_paths_in_editor(vec![target_file.clone()], tx));
+    });
+    assert!(rt.state.close_editor_picker());
+    assert!(rt.state.editor_picker.is_none());
+    assert!(rt.state.editor_app.is_none());
+    assert!(rt.state.last_editor_launch.is_none());
+
+    // 4. Choose Other… with pending launch: invalid file keeps picker open without launching;
+    // valid `.app` persists and immediately launches pending target(s).
+    rt.update(|s, tx| {
+        assert!(s.launch_paths_in_editor(vec![target_file.clone()], tx));
+    });
+    rt.update(|s, tx| s.choose_custom_editor_app(tx));
+    rt.frame(0.0);
+    assert!(rt.file_dialog().is_some());
+    rt.resolve_file_dialog(Some(invalid_file))
+        .expect("resolve invalid file");
+    rt.frame(0.0);
+    assert!(rt.state.editor_app.is_none());
+    assert!(rt.state.editor_picker.is_some());
+    assert!(rt.state.last_editor_launch.is_none());
+    assert!(
+        rt.state
+            .status_notice
+            .as_deref()
+            .is_some_and(|n| n.contains(".app"))
+    );
+
+    rt.update(|s, tx| s.choose_custom_editor_app(tx));
+    rt.frame(0.0);
+    rt.resolve_file_dialog(Some(custom_app.clone()))
+        .expect("resolve custom app");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.editor_app,
+        Some(EditorPreference::Custom(custom_app.clone()))
+    );
+    assert!(rt.state.editor_picker.is_none());
+    assert_eq!(
+        rt.state.last_editor_launch,
+        Some((
+            EditorPreference::Custom(custom_app.clone()),
+            vec![target_file.clone()]
+        ))
+    );
+    assert_eq!(
+        state_store::load_from_path(&state_file).editor_app,
+        Some(EditorPreference::Custom(custom_app))
+    );
+
+    // 5. Missing configured app launch error surfaces explicit guidance without fallback.
+    rt.state.finish_editor_launch(
+        &EditorPreference::Known(KnownEditor::Zed),
+        std::slice::from_ref(&target_file),
+        Err(EditorLaunchError::AppNotFound {
+            display_name: "Zed".to_owned(),
+        }),
+    );
+    let notice = rt.state.status_notice.as_deref().expect("missing notice");
+    assert!(notice.contains("Zed"));
+    assert!(notice.contains("Editor App"));
+}
+
+#[test]
+fn open_in_editor_enforces_local_eligibility_app_bundle_filtering_batch_cap_and_remote_zip_guards()
+{
+    use crate::editor::{EditorPreference, KnownEditor, MAX_EDITOR_OPEN_BATCH};
+    use crate::location::{SshTarget, ZipPath};
+
+    let (_root, left, right) = temp_workspace("editor-targeting");
+    let file_path = left.join("main.rs");
+    let dir_path = left.join("subdir");
+    let app_path = left.join("Demo.app");
+    std::fs::write(&file_path, "fn main() {}\n").expect("write main.rs");
+    std::fs::create_dir_all(&dir_path).expect("create subdir");
+    std::fs::create_dir_all(&app_path).expect("create Demo.app");
+
+    let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+    rt.state.editor_app = Some(EditorPreference::Known(KnownEditor::VsCode));
+
+    // 1. Single regular file launches cleanly.
+    let file_idx = entry_index(&rt.state.left, "main.rs");
+    rt.state.left.select_index(file_idx);
+    rt.update(|s, tx| {
+        assert!(s.open_active_selection_in_editor(tx));
+    });
+    assert_eq!(
+        rt.state.last_editor_launch,
+        Some((
+            EditorPreference::Known(KnownEditor::VsCode),
+            vec![file_path.clone()]
+        ))
+    );
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Opened \"main.rs\" in Visual Studio Code")
+    );
+
+    // 2. Single regular directory launches cleanly.
+    let dir_idx = entry_index(&rt.state.left, "subdir");
+    rt.state.left.select_index(dir_idx);
+    rt.update(|s, tx| {
+        assert!(s.open_active_selection_in_editor(tx));
+    });
+    assert_eq!(
+        rt.state.last_editor_launch,
+        Some((
+            EditorPreference::Known(KnownEditor::VsCode),
+            vec![dir_path.clone()]
+        ))
+    );
+
+    // 3. Mixed multi-selection filters out `.app` bundles while passing regular files & dirs.
+    rt.state.last_editor_launch = None;
+    assert!(rt.state.left.select_all());
+    rt.update(|s, tx| {
+        assert!(s.open_active_selection_in_editor(tx));
+    });
+    let launched_paths = rt
+        .state
+        .last_editor_launch
+        .as_ref()
+        .map(|(_, paths)| paths.clone())
+        .expect("mixed launch recorded");
+    assert_eq!(launched_paths.len(), 2);
+    assert!(launched_paths.contains(&dir_path));
+    assert!(launched_paths.contains(&file_path));
+    assert!(!launched_paths.contains(&app_path));
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Opened 2 items in Visual Studio Code")
+    );
+
+    // 4. Selecting only a `.app` bundle is refused with explicit feedback.
+    rt.state.last_editor_launch = None;
+    let app_idx = entry_index(&rt.state.left, "Demo.app");
+    rt.state.left.select_index(app_idx);
+    rt.update(|s, tx| {
+        assert!(!s.open_active_selection_in_editor(tx));
+    });
+    assert!(rt.state.last_editor_launch.is_none());
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Cannot open .app bundles in editor")
+    );
+
+    // 5. Cursor on `..` is refused without opening parent or cwd.
+    rt.state.left.select_index(0);
+    rt.update(|s, tx| {
+        assert!(!s.open_active_selection_in_editor(tx));
+    });
+    assert!(rt.state.last_editor_launch.is_none());
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Select a file or folder to open in editor")
+    );
+
+    // 6. Empty pane background action opens the pane's current local directory.
+    rt.update(|s, tx| {
+        assert!(s.open_pane_in_editor(PaneSide::Left, tx));
+    });
+    assert_eq!(
+        rt.state.last_editor_launch,
+        Some((
+            EditorPreference::Known(KnownEditor::VsCode),
+            vec![left.clone()]
+        ))
+    );
+
+    // 7. Batch selection exceeding MAX_EDITOR_OPEN_BATCH is refused safely.
+    rt.state.last_editor_launch = None;
+    let mut many_entries = vec![DirEntry::parent_row(
+        left.parent().unwrap_or(&left).to_path_buf(),
+    )];
+    for idx in 0..=MAX_EDITOR_OPEN_BATCH {
+        let name = format!("f-{idx:03}.txt");
+        many_entries.push(DirEntry::from_parts(
+            name.clone(),
+            left.join(&name),
+            EntryKind::File,
+            Some(4),
+            "—".to_owned(),
+        ));
+    }
+    rt.state.left = PaneState::with_entries(left.clone(), many_entries, 1);
+    assert!(rt.state.left.select_all());
+    rt.update(|s, tx| {
+        assert!(!s.open_active_selection_in_editor(tx));
+    });
+    assert!(rt.state.last_editor_launch.is_none());
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Too many items selected to open in editor (max 100)")
+    );
+
+    // 8. Error pane is refused.
+    rt.state.left.load_state = PaneLoadState::Error("Permission denied".to_owned());
+    rt.update(|s, tx| {
+        assert!(!s.open_active_selection_in_editor(tx));
+    });
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Cannot open in editor: directory unavailable")
+    );
+    rt.update(|s, tx| {
+        assert!(!s.open_pane_in_editor(PaneSide::Left, tx));
+    });
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Cannot open in editor: directory unavailable")
+    );
+
+    // 9. Remote SSH pane is refused with explicit notice.
+    let remote_loc = Location::ssh(SshTarget::new("prod-web"), "/srv/app");
+    rt.state.left = PaneState::with_entries(
+        remote_loc,
+        vec![DirEntry::from_parts(
+            "app.conf".to_owned(),
+            Location::ssh(SshTarget::new("prod-web"), "/srv/app/app.conf"),
+            EntryKind::File,
+            Some(32),
+            "1m ago".to_owned(),
+        )],
+        0,
+    );
+    rt.update(|s, tx| {
+        assert!(!s.open_active_selection_in_editor(tx));
+    });
+    assert!(rt.state.last_editor_launch.is_none());
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Open in Editor is only available for local files and folders")
+    );
+    rt.update(|s, tx| {
+        assert!(!s.open_pane_in_editor(PaneSide::Left, tx));
+    });
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Open in Editor is only available for local files and folders")
+    );
+
+    // 10. Virtual `.zip` pane is refused with explicit notice.
+    let zip_root = Location::Zip(ZipPath::root(left.join("bundle.zip")));
+    rt.state.left = PaneState::with_entries(
+        zip_root,
+        vec![DirEntry::from_parts(
+            "readme.txt".to_owned(),
+            Location::Zip(ZipPath::new(left.join("bundle.zip"), "readme.txt")),
+            EntryKind::File,
+            Some(12),
+            "1m ago".to_owned(),
+        )],
+        0,
+    );
+    rt.update(|s, tx| {
+        assert!(!s.open_active_selection_in_editor(tx));
+    });
+    assert!(rt.state.last_editor_launch.is_none());
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Open in Editor is only available for local files and folders")
+    );
+}
+
+#[test]
+fn f4_shortcut_routes_first_use_picker_multi_selection_context_menu_and_modal_guards() {
+    use crate::editor::{EditorPreference, KnownEditor};
+
+    let (_root, left, right) = temp_workspace("f4-shortcut");
+    let notes = left.join("notes.md");
+    let app = left.join("Tool.app");
+    std::fs::write(&notes, "hello\n").expect("write notes.md");
+    std::fs::create_dir_all(&app).expect("create Tool.app");
+
+    let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+    let notes_idx = entry_index(&rt.state.left, "notes.md");
+    rt.state.left.select_index(notes_idx);
+
+    // First-use F4 when unconfigured opens picker with pending target, then Enter launches immediately.
+    send_key(&mut rt, Key::Function(4), Mods::default());
+    assert!(rt.state.editor_picker.is_some());
+    assert!(rt.state.last_editor_launch.is_none());
+    send_key(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.editor_picker.is_none());
+    assert_eq!(
+        rt.state.last_editor_launch,
+        Some((
+            EditorPreference::Known(KnownEditor::VsCode),
+            vec![notes.clone()]
+        ))
+    );
+
+    // Batch context menu includes `Open 2 Items in Visual Studio Code` when mixed with `.app`,
+    // and omits it when only `.app` bundles are multi-selected.
+    assert!(rt.state.left.select_all());
+    let batch_menu = rt.state.build_batch_context_menu(2);
+    assert_eq!(
+        batch_menu.find(CTX_OPEN_EDITOR_ENTRY).map(|i| i.title()),
+        Some("Open 2 Items in Visual Studio Code")
+    );
+
+    let app2 = left.join("Other.app");
+    std::fs::create_dir_all(&app2).expect("create Other.app");
+    let mut only_apps_entries = vec![DirEntry::parent_row(
+        left.parent().unwrap_or(&left).to_path_buf(),
+    )];
+    only_apps_entries.push(DirEntry::from_parts(
+        "Tool.app".to_owned(),
+        app,
+        EntryKind::AppBundle,
+        None,
+        "—".to_owned(),
+    ));
+    only_apps_entries.push(DirEntry::from_parts(
+        "Other.app".to_owned(),
+        app2,
+        EntryKind::AppBundle,
+        None,
+        "—".to_owned(),
+    ));
+    rt.state.left = PaneState::with_entries(left.clone(), only_apps_entries, 1);
+    assert!(rt.state.left.select_all());
+    assert!(
+        rt.state
+            .build_batch_context_menu(2)
+            .find(CTX_OPEN_EDITOR_ENTRY)
+            .is_none()
+    );
+
+    // F4 is blocked while Bookmarks popover is open.
+    rt.state.last_editor_launch = None;
+    rt.update(|s, tx| {
+        let _ = s.open_bookmarks_popover(tx);
+    });
+    send_key(&mut rt, Key::Function(4), Mods::default());
+    assert!(rt.state.last_editor_launch.is_none());
+    rt.state.close_bookmarks_popover();
+
+    // Context menu action on empty pane background activates pane and opens its cwd.
+    rt.update(|s, tx| s.handle_context_menu_action(PaneSide::Right, CTX_OPEN_EDITOR_PANE, tx));
+    assert_eq!(rt.state.active, PaneSide::Right);
+    assert_eq!(
+        rt.state.last_editor_launch,
+        Some((EditorPreference::Known(KnownEditor::VsCode), vec![right]))
     );
 }

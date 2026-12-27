@@ -4,6 +4,7 @@ mod app;
 mod archive;
 mod branding;
 mod dir_size;
+mod editor;
 mod finder;
 mod fs;
 mod location;
@@ -125,6 +126,7 @@ fn main() {
         home_dir.as_deref(),
         &persisted.bookmarks,
         &persisted.terminal_app,
+        persisted.editor_app.as_ref(),
     ) {
         app = app.menu_item(item);
     }

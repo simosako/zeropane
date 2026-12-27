@@ -1,15 +1,34 @@
-//! External macOS app integrations: Open in Terminal, Terminal App picker, Reveal/Open in Finder, and Copy Path.
+//! External macOS app integrations: Open in Editor, Editor App picker, Open in Terminal,
+//! Terminal App picker, Reveal/Open in Finder, and Copy Path.
 
 use std::path::{Path, PathBuf};
 
 use rune::{FileDialogOptions, FileDialogResult, Tx};
 
+use crate::editor::{
+    self, EditorLaunchError, EditorOption, EditorPreference, KnownEditor, MAX_EDITOR_OPEN_BATCH,
+};
 use crate::finder::{self, FinderLaunchError, MAX_REVEAL_BATCH};
-use crate::fs;
+use crate::fs::{self, EntryKind};
 use crate::pane::{PaneLoadState, PaneSide};
 use crate::terminal::{self, TerminalLaunchError, TerminalOption, TerminalPreference};
 
 use super::AppState;
+
+/// Active state for the on-demand Editor App picker popover (`zeropane > Editor App…` or first-use `F4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorPickerState {
+    /// `true` while the on-demand off-UI-thread editor scan is still running.
+    pub loading: bool,
+    /// Detected editors (plus the configured editor marked unavailable if missing on disk).
+    pub items: Vec<EditorOption>,
+    /// Highlighted row index inside `items`.
+    pub selected: usize,
+    /// Generation counter used to discard stale scan completions.
+    pub scan_generation: u64,
+    /// Optional pending local path(s) to launch immediately once the user picks an editor.
+    pub pending_launch: Option<Vec<PathBuf>>,
+}
 
 /// Active state for the on-demand Terminal App picker popover (`zeropane > Terminal App…`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +65,366 @@ pub(super) enum FinderDispatch {
 }
 
 impl AppState {
+    /// Opens the on-demand Editor App picker popover (`zeropane > Editor App…`), scanning
+    /// standard macOS application directories off the UI thread only when invoked.
+    pub fn open_editor_picker(&mut self, tx: &mut Tx) -> bool {
+        self.open_editor_picker_with_pending(None, tx)
+    }
+
+    /// Opens the on-demand Editor App picker popover, optionally retaining `pending_launch`
+    /// path(s) to open immediately once the user picks an editor.
+    pub fn open_editor_picker_with_pending(
+        &mut self,
+        pending_launch: Option<Vec<PathBuf>>,
+        tx: &mut Tx,
+    ) -> bool {
+        if self.window_closed {
+            self.reopen_window(tx);
+        }
+        if self.has_modal_banner() {
+            return false;
+        }
+        self.dismiss_transient_ui(tx);
+        self.close_empty_filter_bar(self.active);
+        tx.blur();
+
+        self.editor_scan_gen = self.editor_scan_gen.wrapping_add(1);
+        let generation = self.editor_scan_gen;
+
+        if let Some(handle) = self.app_handle.clone() {
+            let current = self.editor_app.clone();
+            let home_dir = self.home_dir.clone();
+            self.editor_picker = Some(EditorPickerState {
+                loading: true,
+                items: Vec::new(),
+                selected: 0,
+                scan_generation: generation,
+                pending_launch,
+            });
+            let _ = rune::task::spawn("zeropane-editor-scan", move || {
+                let items = editor::scan_installed_editors(current.as_ref(), home_dir.as_deref());
+                handle.update(move |s, tx| {
+                    s.apply_editor_scan_results(generation, items);
+                    tx.instant();
+                });
+            });
+        } else {
+            // Headless runs and tests stay deterministic without scanning host `/Applications`.
+            let mut items = vec![
+                EditorOption {
+                    preference: EditorPreference::Known(KnownEditor::VsCode),
+                    display_name: KnownEditor::VsCode.display_name().to_owned(),
+                    app_path: Some(PathBuf::from("/Applications/Visual Studio Code.app")),
+                    available: true,
+                },
+                EditorOption {
+                    preference: EditorPreference::Known(KnownEditor::TextEdit),
+                    display_name: KnownEditor::TextEdit.display_name().to_owned(),
+                    app_path: Some(PathBuf::from("/System/Applications/TextEdit.app")),
+                    available: true,
+                },
+            ];
+            if let Some(current) = self.editor_app.as_ref()
+                && !items.iter().any(|item| &item.preference == current)
+            {
+                items.push(EditorOption {
+                    preference: current.clone(),
+                    display_name: current.display_name().to_owned(),
+                    app_path: None,
+                    available: false,
+                });
+            }
+            let selected = self
+                .editor_app
+                .as_ref()
+                .and_then(|current| items.iter().position(|item| &item.preference == current))
+                .unwrap_or(0);
+            self.editor_picker = Some(EditorPickerState {
+                loading: false,
+                items,
+                selected,
+                scan_generation: generation,
+                pending_launch,
+            });
+        }
+        self.sync_standard_undo_menu();
+        true
+    }
+
+    /// Opens the Editor App picker with deterministic items (for headless scenes and tests).
+    #[cfg(any(test, feature = "devtools"))]
+    pub fn open_editor_picker_with_items(&mut self, items: Vec<EditorOption>) {
+        self.editor_scan_gen = self.editor_scan_gen.wrapping_add(1);
+        let selected = self
+            .editor_app
+            .as_ref()
+            .and_then(|current| items.iter().position(|item| &item.preference == current))
+            .unwrap_or(0);
+        self.editor_picker = Some(EditorPickerState {
+            loading: false,
+            items,
+            selected,
+            scan_generation: self.editor_scan_gen,
+            pending_launch: None,
+        });
+        self.sync_standard_undo_menu();
+    }
+
+    /// Applies an off-thread editor scan result when `generation` matches the open picker.
+    pub fn apply_editor_scan_results(&mut self, generation: u64, items: Vec<EditorOption>) {
+        let Some(picker) = self.editor_picker.as_mut() else {
+            return;
+        };
+        if picker.scan_generation != generation {
+            return;
+        }
+        let selected = self
+            .editor_app
+            .as_ref()
+            .and_then(|current| items.iter().position(|item| &item.preference == current))
+            .unwrap_or(0);
+        picker.loading = false;
+        picker.items = items;
+        picker.selected = selected;
+    }
+
+    /// Closes the Editor App picker popover, discarding transient scan results and any pending
+    /// launch targets from memory.
+    pub fn close_editor_picker(&mut self) -> bool {
+        let closed = self.editor_picker.take().is_some();
+        if closed {
+            self.sync_standard_undo_menu();
+        }
+        closed
+    }
+
+    /// Moves selection down inside the open Editor App picker popover.
+    pub fn editor_picker_move_down(&mut self) -> bool {
+        let Some(picker) = self.editor_picker.as_mut() else {
+            return false;
+        };
+        if picker.items.is_empty() {
+            return false;
+        }
+        let next = (picker.selected + 1).min(picker.items.len() - 1);
+        let changed = next != picker.selected;
+        picker.selected = next;
+        changed
+    }
+
+    /// Moves selection up inside the open Editor App picker popover.
+    pub fn editor_picker_move_up(&mut self) -> bool {
+        let Some(picker) = self.editor_picker.as_mut() else {
+            return false;
+        };
+        let next = picker.selected.saturating_sub(1);
+        let changed = next != picker.selected;
+        picker.selected = next;
+        changed
+    }
+
+    /// Activates item `index` inside the Editor App picker popover.
+    pub fn select_editor_picker_index(&mut self, index: usize, tx: &mut Tx) -> bool {
+        let target = self
+            .editor_picker
+            .as_ref()
+            .and_then(|picker| picker.items.get(index))
+            .map(|item| item.preference.clone());
+        let Some(pref) = target else {
+            return false;
+        };
+        self.set_editor_preference(pref, tx);
+        true
+    }
+
+    /// Activates the currently highlighted entry inside the Editor App picker popover.
+    pub fn activate_editor_picker_selected(&mut self, tx: &mut Tx) -> bool {
+        let Some(selected) = self.editor_picker.as_ref().map(|picker| picker.selected) else {
+            return false;
+        };
+        self.select_editor_picker_index(selected, tx)
+    }
+
+    /// Updates the preferred editor application, persists `state.conf`, refreshes native menu
+    /// titles, closes the Editor App picker popover, and immediately launches any pending targets
+    /// captured from a first-use `F4` / `Open in Editor…` action.
+    pub fn set_editor_preference(&mut self, pref: EditorPreference, tx: &mut Tx) {
+        let pending = self
+            .editor_picker
+            .take()
+            .and_then(|picker| picker.pending_launch);
+        let display_name = pref.display_name().to_owned();
+        self.editor_app = Some(pref);
+        self.flush_persisted_state();
+        self.sync_native_menus();
+        self.sync_standard_undo_menu();
+        if let Some(paths) = pending
+            && !paths.is_empty()
+        {
+            self.launch_paths_in_editor(paths, tx);
+        } else {
+            self.status_notice = Some(format!("Editor set to {display_name}"));
+        }
+    }
+
+    /// Opens the native macOS `NSOpenPanel` so the user can choose a custom `.app` editor.
+    pub fn choose_custom_editor_app(&mut self, tx: &mut Tx) {
+        let options = FileDialogOptions {
+            title: "Choose Editor Application".to_owned(),
+            directory: Some(PathBuf::from("/Applications")),
+            filters: vec![("Applications".to_owned(), vec!["app".to_owned()])],
+            add_to_recent: false,
+            ..FileDialogOptions::default()
+        };
+        tx.open_file(options, |s: &mut AppState, result: FileDialogResult, tx| {
+            s.handle_custom_editor_dialog_result(result, tx);
+        });
+    }
+
+    /// Processes the native file dialog answer from `Choose Other…` in the Editor App picker.
+    pub fn handle_custom_editor_dialog_result(&mut self, result: FileDialogResult, tx: &mut Tx) {
+        match result {
+            Ok(Some(path)) => {
+                match editor::normalize_selected_app(&path, self.home_dir.as_deref()) {
+                    Ok(pref) => self.set_editor_preference(pref, tx),
+                    Err(err) => {
+                        self.status_notice = Some(err);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.status_notice = Some(format!("Could not choose application: {err}"));
+            }
+        }
+    }
+
+    /// Opens the active pane's selected regular file(s) and/or regular directory(ies) in the
+    /// configured macOS editor (`F4` / `File -> Open in <Editor>`), opening the on-demand Editor
+    /// App picker with those targets pending when no editor is configured yet.
+    pub fn open_active_selection_in_editor(&mut self, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
+        self.open_pane_selection_in_editor(self.active, tx)
+    }
+
+    /// Opens `side`'s selected regular file(s) and/or regular directory(ies) in the configured
+    /// macOS editor, excluding `.app` bundles, `..`, remote SSH panes, and `.zip` panes.
+    pub fn open_pane_selection_in_editor(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
+        if !self.pane(side).cwd.is_local() {
+            self.status_notice =
+                Some("Open in Editor is only available for local files and folders".to_owned());
+            return false;
+        }
+        if matches!(self.pane(side).load_state, PaneLoadState::Error(_)) {
+            self.status_notice = Some("Cannot open in editor: directory unavailable".to_owned());
+            return false;
+        }
+        let targets: Vec<&fs::DirEntry> = self.pane(side).action_target_entries().collect();
+        if targets.is_empty() {
+            self.status_notice = Some("Select a file or folder to open in editor".to_owned());
+            return false;
+        }
+        let eligible: Vec<PathBuf> = targets
+            .into_iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::File | EntryKind::Directory))
+            .filter_map(|entry| entry.as_local_path().map(Path::to_path_buf))
+            .collect();
+        if eligible.is_empty() {
+            self.status_notice = Some("Cannot open .app bundles in editor".to_owned());
+            return false;
+        }
+        if eligible.len() > MAX_EDITOR_OPEN_BATCH {
+            self.status_notice = Some(format!(
+                "Too many items selected to open in editor (max {MAX_EDITOR_OPEN_BATCH})"
+            ));
+            return false;
+        }
+        self.launch_paths_in_editor(eligible, tx)
+    }
+
+    /// Opens `side`'s current local directory in the configured macOS editor (used by the empty
+    /// pane background context menu).
+    pub fn open_pane_in_editor(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
+        let Some(dir) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
+            self.status_notice =
+                Some("Open in Editor is only available for local files and folders".to_owned());
+            return false;
+        };
+        if matches!(self.pane(side).load_state, PaneLoadState::Error(_)) {
+            self.status_notice = Some("Cannot open in editor: directory unavailable".to_owned());
+            return false;
+        }
+        self.launch_paths_in_editor(vec![dir], tx)
+    }
+
+    /// Launches the configured macOS editor targeting `paths` off the UI thread, or opens the
+    /// on-demand Editor App picker with `paths` pending when no editor is configured yet.
+    ///
+    /// Headless runs and automated tests record the request and report status without spawning
+    /// external macOS editor processes.
+    pub(super) fn launch_paths_in_editor(&mut self, paths: Vec<PathBuf>, tx: &mut Tx) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let Some(pref) = self.editor_app.clone() else {
+            return self.open_editor_picker_with_pending(Some(paths), tx);
+        };
+        self.dismiss_transient_ui(tx);
+
+        if let Some(handle) = self.app_handle.clone() {
+            let home_dir = self.home_dir.clone();
+            let _ = rune::task::spawn("zeropane-editor-launch", move || {
+                let outcome = editor::launch_in_editor(&pref, &paths, home_dir.as_deref());
+                handle.update(move |s, tx| {
+                    s.finish_editor_launch(&pref, &paths, outcome);
+                    tx.instant();
+                });
+            });
+        } else {
+            #[cfg(test)]
+            {
+                self.last_editor_launch = Some((pref.clone(), paths.clone()));
+            }
+            self.finish_editor_launch(&pref, &paths, Ok(()));
+        }
+        true
+    }
+
+    /// Updates `status_notice` after an off-thread editor launch completes or fails.
+    pub fn finish_editor_launch(
+        &mut self,
+        pref: &EditorPreference,
+        paths: &[PathBuf],
+        outcome: Result<(), EditorLaunchError>,
+    ) {
+        match outcome {
+            Ok(()) => {
+                let display_name = pref.display_name();
+                if paths.len() == 1 {
+                    let target = paths[0].file_name().and_then(|n| n.to_str()).map_or_else(
+                        || fs::abbreviate_home(&paths[0], self.home_dir.as_deref()),
+                        |name| format!("\"{name}\""),
+                    );
+                    self.status_notice = Some(format!("Opened {target} in {display_name}"));
+                } else {
+                    self.status_notice =
+                        Some(format!("Opened {} items in {display_name}", paths.len()));
+                }
+            }
+            Err(err) => {
+                self.status_notice = Some(err.to_string());
+            }
+        }
+    }
+
     /// Opens the on-demand Terminal App picker popover (`zeropane > Terminal App…`), scanning
     /// standard macOS application directories off the UI thread only when invoked.
     pub fn open_terminal_picker(&mut self, tx: &mut Tx) -> bool {
@@ -55,12 +434,7 @@ impl AppState {
         if self.has_modal_banner() {
             return false;
         }
-        self.clear_type_ahead();
-        self.close_bookmarks_popover();
-        let _ = self.close_connect_server_popover(Some(tx));
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_transient_ui(tx);
         self.close_empty_filter_bar(self.active);
         tx.blur();
 
@@ -277,14 +651,7 @@ impl AppState {
     /// Headless runs and automated tests record the request and report status without spawning
     /// external macOS terminal processes.
     pub fn open_directory_in_terminal(&mut self, dir: PathBuf, tx: &mut Tx) -> bool {
-        self.clear_type_ahead();
-        self.close_bookmarks_popover();
-        let _ = self.close_connect_server_popover(Some(tx));
-        self.close_terminal_picker();
-        let _ = self.close_connect_server_popover(Some(tx));
-        self.cancel_path_jump(tx);
-        self.cancel_rename(tx);
-        self.cancel_new_folder(tx);
+        self.dismiss_transient_ui(tx);
 
         let pref = self.terminal_app.clone();
         if let Some(handle) = self.app_handle.clone() {

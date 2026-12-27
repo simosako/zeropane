@@ -14,8 +14,8 @@ use rune::{
 };
 
 use crate::app::{
-    AppState, DropTarget, FileDragPayload, NEW_FOLDER_INPUT_KEY, NewFolderMeta,
-    PATH_JUMP_INPUT_KEY, PathJumpMeta, RENAME_INPUT_KEY, RenameMeta,
+    AppState, DropTarget, FileDragPayload, NEW_FILE_INPUT_KEY, NEW_FOLDER_INPUT_KEY, NewFileMeta,
+    NewFolderMeta, PATH_JUMP_INPUT_KEY, PathJumpMeta, RENAME_INPUT_KEY, RenameMeta,
 };
 use crate::fs::{DirEntry, EntryKind, SortColumn, SortSpec};
 use crate::pane::{PaneLoadState, PaneSide, ROW_HEIGHT};
@@ -322,6 +322,10 @@ pub(super) fn pane_body(
         body = body.child(new_folder_bar(p, state, meta, hair));
     }
 
+    if let Some(meta) = state.new_file.as_ref().filter(|nf| nf.side == side) {
+        body = body.child(new_file_bar(p, state, meta, hair));
+    }
+
     body.child(pane_content(p, state, side, is_active))
 }
 
@@ -601,6 +605,81 @@ fn new_folder_bar(p: &'static Palette, state: &AppState, meta: &NewFolderMeta, h
         .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
         .on_background_press(|_: &mut AppState, tx: &mut rune::Tx| {
             tx.focus(NEW_FOLDER_INPUT_KEY, false);
+        })
+        .child(input_box)
+}
+
+fn new_file_bar(p: &'static Palette, state: &AppState, meta: &NewFileMeta, hair: f32) -> El {
+    let border_color = if meta.error.is_some() {
+        p.error_border
+    } else {
+        p.active_accent
+    };
+
+    let mut input_box = row()
+        .key("new-file-box")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(24.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(5.0)
+        .fill(p.pane_bg)
+        .border(1.0, border_color)
+        .child(theme::file_icon(p.icon_file))
+        .child(
+            text_input(&state.new_file_edit, theme::FONT_BODY)
+                .key(NEW_FILE_INPUT_KEY)
+                .label("New file name")
+                .single_line()
+                .placeholder("New file name (e.g. notes.md)", p.text_muted)
+                .color(p.text_primary)
+                .caret(p.active_accent, p.row_selected_active.alpha(0.45))
+                .grow(1.0)
+                .min_w(0.0)
+                .on_edit(|s: &mut AppState| &mut s.new_file_edit)
+                .on_input_change(|s: &mut AppState, _| s.clear_new_file_error())
+                .on_submit(|s: &mut AppState, tx| {
+                    let _ = s.submit_new_file(tx);
+                })
+                .on_input_key(|s: &mut AppState, ev, tx| {
+                    if ev.key == Key::Escape {
+                        s.cancel_new_file(tx);
+                        true
+                    } else {
+                        false
+                    }
+                }),
+        );
+
+    if let Some(err) = &meta.error {
+        input_box = input_box.child(
+            text(err)
+                .key("new-file-error")
+                .font(theme::FONT_META)
+                .color(p.error_text)
+                .truncate(),
+        );
+    } else {
+        input_box = input_box.child(
+            text("[Return] Create  [Esc] Cancel")
+                .key("new-file-hints")
+                .font(theme::FONT_META)
+                .color(p.text_muted),
+        );
+    }
+
+    row()
+        .key("new-file-bar")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .center_y()
+        .fill(p.pane_header_bg)
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .on_background_press(|_: &mut AppState, tx: &mut rune::Tx| {
+            tx.focus(NEW_FILE_INPUT_KEY, false);
         })
         .child(input_box)
 }

@@ -4,8 +4,9 @@ use rune::{Align, Color, El, ScrollSpec, Side, col, el, row, text, text_input};
 
 use crate::app::{
     AppState, BookmarksPopoverState, CONNECT_SERVER_INPUT_KEY, ConflictPrompt,
-    ConnectServerPopoverState, RemoteDeletePrompt, TerminalPickerState,
+    ConnectServerPopoverState, EditorPickerState, RemoteDeletePrompt, TerminalPickerState,
 };
+use crate::editor::EditorPreference;
 use crate::fs::{self, EntryKind};
 use crate::ops::{ConflictResolution, TransferKind};
 use crate::pane::PaneSide;
@@ -453,6 +454,228 @@ pub(super) fn bookmarks_popover_card(
         .border(1.0, p.border)
         .shadow(12.0, 28.0, Color::srgb(0x000000).alpha(0.45))
         .anchored_fit("bookmarks-trigger", Side::Bottom, Align::End, 6.0)
+        .child(header)
+        .child(list)
+        .child(footer)
+}
+
+pub(super) fn editor_picker_backdrop() -> El {
+    el().key("editor-picker-backdrop")
+        .w_full()
+        .h_full()
+        .anchored_backdrop("titlebar")
+        .on_press(|s: &mut AppState| {
+            let _ = s.close_editor_picker();
+        })
+}
+
+pub(super) fn editor_picker_card(
+    p: &'static Palette,
+    state: &AppState,
+    picker: &EditorPickerState,
+    hair: f32,
+) -> El {
+    let header = row()
+        .key("editor-picker-header")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .center_y()
+        .justify_between()
+        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
+        .child(
+            text("Editor App")
+                .font(theme::FONT_TITLE)
+                .color(p.text_primary),
+        )
+        .child(
+            text("[Return] Select  [Esc]")
+                .font(theme::FONT_META)
+                .color(p.text_muted),
+        );
+
+    let body_height = if picker.loading || picker.items.is_empty() {
+        44.0
+    } else {
+        let rows_h: f32 = picker
+            .items
+            .iter()
+            .map(|item| {
+                if matches!(item.preference, EditorPreference::Custom(_)) {
+                    38.0
+                } else {
+                    30.0
+                }
+            })
+            .sum();
+        (24.0 + rows_h + 14.0).min(300.0)
+    };
+
+    let mut list = col()
+        .key("editor-picker-scroll")
+        .w_full()
+        .h(body_height)
+        .shrink()
+        .min_h(0.0)
+        .py(6.0)
+        .gap(2.0)
+        .scroll(ScrollSpec::default());
+
+    if picker.loading {
+        list = list.child(popover_empty_row(
+            p,
+            "editor-picker-loading",
+            "Scanning installed editors…",
+        ));
+    } else if picker.items.is_empty() {
+        list = list.child(popover_empty_row(
+            p,
+            "editor-picker-empty",
+            "No editors found",
+        ));
+    } else {
+        list = list.child(popover_section_label(p, "INSTALLED EDITORS"));
+        for (idx, item) in picker.items.iter().enumerate() {
+            let is_selected = picker.selected == idx;
+            let is_active = state.editor_app.as_ref() == Some(&item.preference);
+            let row_bg = if is_selected {
+                p.row_selected_active
+            } else {
+                Color::TRANSPARENT
+            };
+            let title_color = if is_selected {
+                p.text_on_accent
+            } else if item.available {
+                p.text_primary
+            } else {
+                p.text_muted
+            };
+            let meta_color = if is_selected {
+                p.text_on_accent.alpha(0.82)
+            } else if !item.available {
+                p.error_text
+            } else {
+                p.text_muted
+            };
+
+            let check_col = el().w(14.0).center().child(
+                text(if is_active { "✓" } else { "" })
+                    .font(theme::FONT_LABEL)
+                    .color(if is_selected {
+                        p.text_on_accent
+                    } else {
+                        p.active_accent
+                    })
+                    .a11y_hidden(),
+            );
+
+            let label_block = match &item.preference {
+                EditorPreference::Custom(path) => {
+                    let sub_path = fs::abbreviate_home(path, state.home_dir.as_deref());
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(&item.display_name)
+                                .font(theme::FONT_LABEL)
+                                .color(title_color)
+                                .truncate(),
+                        )
+                        .child(
+                            text(sub_path)
+                                .font(theme::FONT_META)
+                                .color(if is_selected {
+                                    p.text_on_accent.alpha(0.78)
+                                } else {
+                                    p.text_muted
+                                })
+                                .truncate(),
+                        )
+                }
+                EditorPreference::Known(_) => col().grow(1.0).min_w(0.0).child(
+                    text(&item.display_name)
+                        .font(theme::FONT_BODY)
+                        .color(title_color)
+                        .truncate(),
+                ),
+            };
+
+            let row_height = if matches!(item.preference, EditorPreference::Custom(_)) {
+                36.0
+            } else {
+                28.0
+            };
+
+            let mut item_row = row()
+                .key(format!("editor-picker-item-{idx}"))
+                .role("button")
+                .label(format!("Select editor {}", item.display_name))
+                .checked(is_active)
+                .w_full()
+                .h(row_height)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .radius(5.0)
+                .fill(row_bg)
+                .hover(if is_selected {
+                    p.row_selected_active
+                } else {
+                    p.row_hover
+                })
+                .press(p.row_press)
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    let _ = s.select_editor_picker_index(idx, tx);
+                })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(8.0)
+                        .child(check_col)
+                        .child(label_block),
+                );
+
+            if !item.available {
+                item_row = item_row.child(
+                    text("not found")
+                        .font(theme::FONT_META)
+                        .color(meta_color)
+                        .a11y_hidden(),
+                );
+            }
+
+            list = list.child(el().w_full().px(6.0).child(item_row));
+        }
+    }
+
+    let footer = popover_footer_button(
+        p,
+        "editor-picker-footer",
+        "editor-picker-choose-other",
+        "Choose Other Application",
+        text("Choose Other…")
+            .font(theme::FONT_META)
+            .color(p.text_primary),
+        ".app",
+        hair,
+        AppState::choose_custom_editor_app,
+    );
+
+    col()
+        .key("editor-picker-popover")
+        .role("dialog")
+        .label("Editor App")
+        .w(320.0)
+        .max_h(390.0)
+        .radius(8.0)
+        .fill(p.toolbar_bg)
+        .border(1.0, p.border)
+        .shadow(12.0, 28.0, Color::srgb(0x000000).alpha(0.45))
+        .anchored_fit("titlebar", Side::Bottom, Align::Center, 12.0)
         .child(header)
         .child(list)
         .child(footer)

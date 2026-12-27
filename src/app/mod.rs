@@ -29,7 +29,7 @@ pub use drag_drop::{
 };
 #[cfg(test)]
 pub use external::FinderLaunchRequest;
-pub use external::TerminalPickerState;
+pub use external::{EditorPickerState, TerminalPickerState};
 #[cfg(test)]
 pub use operations::PROGRESS_SHOW_DELAY;
 pub use operations::{
@@ -55,6 +55,7 @@ use rune::{AppHandle, ImageCache, Latest, Mods, TextEdit, Tx, Waker, WindowGeome
 use rune_kit_core::ansi_log::AnsiLog;
 use rune_kit_core::diff::DiffState;
 
+use crate::editor::EditorPreference;
 use crate::fs::{self, EntryKind};
 use crate::location::Location;
 use crate::ops::UndoEntry;
@@ -99,6 +100,9 @@ pub const RENAME_INPUT_KEY: &str = "inline-rename-input";
 /// Stable element key for the inline new-folder creation text input inside the active pane.
 pub const NEW_FOLDER_INPUT_KEY: &str = "new-folder-input";
 
+/// Stable element key for the inline new-file creation text input inside the active pane.
+pub const NEW_FILE_INPUT_KEY: &str = "new-file-input";
+
 /// Active direct path navigation session shown in the top bar (`⇧⌘G` / `⌘L`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathJumpMeta {
@@ -119,6 +123,14 @@ pub struct RenameMeta {
 /// Active inline new-folder creation session shown beneath the active pane's column headers (`⇧⌘N` / `F7`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewFolderMeta {
+    pub side: PaneSide,
+    pub parent_dir: Location,
+    pub error: Option<String>,
+}
+
+/// Active inline new-file creation session shown beneath the active pane's column headers (`⌥⌘N` / `⇧F4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewFileMeta {
     pub side: PaneSide,
     pub parent_dir: Location,
     pub error: Option<String>,
@@ -147,6 +159,8 @@ pub struct AppState {
     pub preview_wrap: bool,
     /// Preferred macOS terminal application used by `Open in <Terminal>` (defaults to `Terminal.app`).
     pub terminal_app: TerminalPreference,
+    /// Preferred macOS GUI editor application used by `F4` / `Open in <Editor>` (defaults to `None`).
+    pub editor_app: Option<EditorPreference>,
     pub home_dir: Option<PathBuf>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub status_notice: Option<String>,
@@ -159,6 +173,9 @@ pub struct AppState {
     /// Active on-demand Terminal App picker popover state (when open via `zeropane > Terminal App…`).
     pub terminal_picker: Option<TerminalPickerState>,
     terminal_scan_gen: u64,
+    /// Active on-demand Editor App picker popover state (when open via `zeropane > Editor App…` or first-use `F4`).
+    pub editor_picker: Option<EditorPickerState>,
+    editor_scan_gen: u64,
     /// Active on-demand Connect to Server popover state (when open via `⌘K` or titlebar `SSH`).
     pub connect_server: Option<ConnectServerPopoverState>,
     /// Owned single-line text editor state bound to `connect_server`.
@@ -177,6 +194,8 @@ pub struct AppState {
     last_local_dirs: [PathBuf; 2],
     #[cfg(test)]
     pub last_terminal_launch: Option<(TerminalPreference, PathBuf)>,
+    #[cfg(test)]
+    pub last_editor_launch: Option<(EditorPreference, Vec<PathBuf>)>,
     #[cfg(test)]
     pub last_finder_launch: Option<FinderLaunchRequest>,
     /// Last non-maximized/non-fullscreen logical window size reported by `App::on_window_geometry`.
@@ -238,6 +257,10 @@ pub struct AppState {
     pub new_folder: Option<NewFolderMeta>,
     /// Owned single-line text editor state bound to `new_folder` so `on_edit` never panics.
     pub new_folder_edit: TextEdit,
+    /// Active inline new-file creation session metadata (when open via `⌥⌘N` / `⇧F4`).
+    pub new_file: Option<NewFileMeta>,
+    /// Owned single-line text editor state bound to `new_file` so `on_edit` never panics.
+    pub new_file_edit: TextEdit,
     /// Owned single-line text editor state for the left pane's inline quick filter (`⌘F`).
     pub left_filter_edit: TextEdit,
     /// Owned single-line text editor state for the right pane's inline quick filter (`⌘F`).
@@ -321,6 +344,7 @@ impl AppState {
             show_hidden: persisted.show_hidden,
             preview_wrap: persisted.preview_wrap,
             terminal_app: persisted.terminal_app,
+            editor_app: persisted.editor_app,
             home_dir,
             app_handle,
             status_notice: None,
@@ -329,6 +353,8 @@ impl AppState {
             bookmarks_popover: None,
             terminal_picker: None,
             terminal_scan_gen: 0,
+            editor_picker: None,
+            editor_scan_gen: 0,
             connect_server: None,
             connect_server_edit: TextEdit::default(),
             ssh_config_scan_gen: 0,
@@ -340,6 +366,8 @@ impl AppState {
             last_local_dirs,
             #[cfg(test)]
             last_terminal_launch: None,
+            #[cfg(test)]
+            last_editor_launch: None,
             #[cfg(test)]
             last_finder_launch: None,
             window_size: persisted.window_size,
@@ -375,6 +403,8 @@ impl AppState {
             rename_edit: TextEdit::default(),
             new_folder: None,
             new_folder_edit: TextEdit::default(),
+            new_file: None,
+            new_file_edit: TextEdit::default(),
             left_filter_edit: TextEdit::default(),
             right_filter_edit: TextEdit::default(),
             diff_preview_state: DiffState::default(),
@@ -461,6 +491,7 @@ impl AppState {
         self.show_hidden = true;
         self.preview_wrap = true;
         self.terminal_app = TerminalPreference::default();
+        self.editor_app = None;
         self.status_notice = None;
         self.preview = None;
         self.active_op = None;
@@ -479,12 +510,15 @@ impl AppState {
         self.rename_edit = TextEdit::default();
         self.new_folder = None;
         self.new_folder_edit = TextEdit::default();
+        self.new_file = None;
+        self.new_file_edit = TextEdit::default();
         self.left_filter_edit = TextEdit::default();
         self.right_filter_edit = TextEdit::default();
         self.bookmarks.clear();
         self.canonical_bookmarks.clear();
         self.bookmarks_popover = None;
         self.terminal_picker = None;
+        self.editor_picker = None;
         self.connect_server = None;
         self.connect_server_edit = TextEdit::default();
         self.type_ahead = None;
@@ -603,11 +637,13 @@ impl AppState {
         self.cancel_path_jump(tx);
         self.cancel_rename(tx);
         self.cancel_new_folder(tx);
+        self.cancel_new_file(tx);
     }
 
     fn dismiss_popovers(&mut self) {
         self.close_bookmarks_popover();
         self.close_terminal_picker();
+        self.close_editor_picker();
         let _ = self.close_connect_server_popover(None);
     }
 
@@ -686,6 +722,9 @@ impl AppState {
         if self.new_folder.take().is_some() {
             self.new_folder_edit = TextEdit::default();
         }
+        if self.new_file.take().is_some() {
+            self.new_file_edit = TextEdit::default();
+        }
         self.active_drag = None;
         self.external_drop = None;
         self.pending_remote_delete = None;
@@ -757,7 +796,7 @@ impl AppState {
     }
 
     /// Synchronizes the native macOS menu bar and Dock bookmarks menu with the latest bookmarks
-    /// and preferred terminal application.
+    /// and preferred terminal/editor applications.
     pub fn sync_native_menus(&self) {
         let Some(handle) = self.app_handle.as_ref() else {
             return;
@@ -766,6 +805,7 @@ impl AppState {
             self.home_dir.as_deref(),
             &self.bookmarks,
             &self.terminal_app,
+            self.editor_app.as_ref(),
         );
         let _ = handle.set_menu(items);
         self.sync_standard_undo_menu();
@@ -830,6 +870,7 @@ impl AppState {
         self.path_jump.is_some()
             || self.rename.as_ref().is_some_and(|r| r.side == side)
             || self.new_folder.as_ref().is_some_and(|nf| nf.side == side)
+            || self.new_file.as_ref().is_some_and(|nf| nf.side == side)
     }
 
     fn refresh_pane_quietly(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
@@ -861,6 +902,7 @@ impl AppState {
             show_hidden: self.show_hidden,
             preview_wrap: self.preview_wrap,
             terminal_app: self.terminal_app.clone(),
+            editor_app: self.editor_app.clone(),
             left_dir: Some(
                 self.left
                     .local_cwd()

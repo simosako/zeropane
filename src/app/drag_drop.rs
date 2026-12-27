@@ -424,9 +424,11 @@ impl AppState {
             && !self.has_modal_banner()
             && self.rename.is_none()
             && self.new_folder.is_none()
+            && self.new_file.is_none()
             && self.path_jump.is_none()
             && self.bookmarks_popover.is_none()
             && self.terminal_picker.is_none()
+            && self.editor_picker.is_none()
             && self.connect_server.is_none()
     }
 
