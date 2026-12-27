@@ -189,6 +189,9 @@ pub struct AppState {
     sync_remote_backend: bool,
     /// Cooperative cancellation flags for in-flight directory loads (`[Left, Right]`).
     pane_load_cancel: [Option<Arc<AtomicBool>>; 2],
+    /// Pending parsed SSH connect requests for in-flight `connect_ssh_pane` calls (`[Left, Right]`)
+    /// so swapping panes mid-handshake re-dispatches Home / `~`-relative targets accurately.
+    pending_ssh_connect: [Option<crate::location::ParsedSshLocation>; 2],
     /// Last known local directory per pane (`[Left, Right]`), persisted to `state.conf` so app
     /// startup never initiates automatic SSH network connections.
     last_local_dirs: [PathBuf; 2],
@@ -363,6 +366,7 @@ impl AppState {
             #[cfg(test)]
             sync_remote_backend: false,
             pane_load_cancel: [None, None],
+            pending_ssh_connect: [None, None],
             last_local_dirs,
             #[cfg(test)]
             last_terminal_launch: None,

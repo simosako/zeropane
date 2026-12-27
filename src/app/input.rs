@@ -1045,8 +1045,12 @@ impl AppState {
         let allow_overwrite = conflict.info.allow_overwrite;
         let is_batch = conflict.is_batch();
         let has_remaining = !conflict.remaining.is_empty();
+        let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let cmd_shift_only = ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt;
         let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
-        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'n') {
+        if (cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'n'))
+            || ((cmd_only || cmd_shift_only) && is_letter_key(&ev.key, tx.key_base(), 'u'))
+        {
             return true;
         }
         if ev.mods.cmd {
@@ -1269,6 +1273,14 @@ impl AppState {
         }
         if self.pending_conflict.is_some() {
             return self.handle_conflict_key(ev, no_mods, tx);
+        }
+        if (cmd_only || cmd_shift_only) && is_letter_key(&ev.key, tx.key_base(), 'u') {
+            if cmd_shift_only {
+                let _ = self.match_opposite_pane(tx);
+            } else {
+                let _ = self.swap_panes(tx);
+            }
+            return true;
         }
         if self.connect_server.is_some() {
             return self.handle_connect_server_key(ev, tx) || !ev.mods.cmd;

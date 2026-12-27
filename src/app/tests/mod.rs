@@ -1,6 +1,7 @@
 mod dir_size;
 mod drag_drop;
 mod external_and_input;
+mod layout;
 mod operations;
 mod preview;
 mod ssh;

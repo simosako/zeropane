@@ -136,6 +136,8 @@ xattr -dr com.apple.quarantine /Applications/zeropane.app
 | `⇧⌘.` | Toggle dotfiles (hidden files) visibility across both panes |
 | `⌃⌘1` / `⌃⌘2` / `⌃⌘3` | Sort active pane by Name / Size / Date Modified (press again to reverse) |
 | `⌃⌘S` | Calculate active local folder size on demand (status bar total + immediate subfolder sizes) |
+| `⌘U` | Swap left and right panes in place |
+| `⇧⌘U` | Match opposite pane to the active pane's current location |
 | `⌘R` | Refresh active pane in place (and reload open Quick Look) |
 | `⇧⌘R` | Refresh both panes simultaneously |
 | `⌘N` | Reopen or bring the zeropane window to the front |

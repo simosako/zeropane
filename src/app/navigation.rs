@@ -10,7 +10,7 @@ use rune::{Key, KeyEvent, TextEdit, Tx};
 #[cfg(test)]
 use crate::fs::DirEntry;
 use crate::fs::{self, EntryKind, JumpTarget, SortColumn, SortDirection, SortSpec};
-use crate::location::{self, Location, ZipPath};
+use crate::location::{self, Location, ParsedSshLocation, ZipPath};
 use crate::ops;
 use crate::pane::{PaneLoadState, PaneSide};
 use crate::preview::PreviewContent;
@@ -22,6 +22,13 @@ use super::{
     PATH_JUMP_INPUT_KEY, PathJumpMeta, RENAME_INPUT_KEY, RenameMeta, pane_side_index,
     read_directory_listing_safe,
 };
+
+struct SwappedPaneLoad {
+    cwd: Location,
+    is_loading: bool,
+    pending_select_name: Option<String>,
+    pending_ssh_connect: Option<ParsedSshLocation>,
+}
 
 impl AppState {
     /// Closes an empty quick-filter bar on `side` while preserving non-empty active filters.
@@ -41,6 +48,159 @@ impl AppState {
             self.close_preview(tx);
         }
         self.set_active_pane(self.active.opposite());
+    }
+
+    /// Exchanges the left and right panes instantaneously in memory (`⌘U`, `View -> Swap Panes`)
+    /// with zero disk or network I/O for ready panes, keeping active focus on the same physical
+    /// side and closing any open Quick Look preview first.
+    pub fn swap_panes(&mut self, tx: &mut Tx) -> bool {
+        if self.window_closed || self.has_modal_banner() {
+            return false;
+        }
+        self.dismiss_transient_ui(tx);
+        self.close_empty_filter_bar(PaneSide::Left);
+        self.close_empty_filter_bar(PaneSide::Right);
+        self.last_click = None;
+        if let Some(drag) = self.active_drag.as_mut() {
+            drag.hovered_target = None;
+        }
+        if let Some(ext) = self.external_drop.as_mut() {
+            ext.hovered_target = None;
+        }
+        tx.blur();
+        if self.preview.is_some() {
+            self.close_preview(tx);
+        }
+
+        let _ = self.cancel_pane_size_job(PaneSide::Left);
+        let _ = self.cancel_pane_size_job(PaneSide::Right);
+
+        let left_in_flight = self.capture_and_cancel_in_flight_load(PaneSide::Left);
+        let right_in_flight = self.capture_and_cancel_in_flight_load(PaneSide::Right);
+
+        std::mem::swap(&mut self.left, &mut self.right);
+        std::mem::swap(&mut self.left_filter_edit, &mut self.right_filter_edit);
+        self.last_local_dirs.swap(0, 1);
+        self.deferred_watch_refresh.swap(0, 1);
+
+        if let Some(op) = self.active_op.as_mut() {
+            if let Some(side) = op.source_pane.as_mut() {
+                *side = side.opposite();
+            }
+            if let Some(progress) = op.progress.as_mut()
+                && let Some(side) = progress.source_pane.as_mut()
+            {
+                *side = side.opposite();
+            }
+        }
+
+        // Fence out any pre-swap callbacks targeting either side even if both panes shared the
+        // same load_gen prior to swapping (including zip quiet refreshes and symlink stats).
+        let fenced_gen = self
+            .left
+            .load_gen
+            .max(self.right.load_gen)
+            .wrapping_add(1)
+            .max(1);
+        self.left.load_gen = fenced_gen;
+        self.right.load_gen = fenced_gen;
+
+        if let Some(load) = left_in_flight {
+            self.redispatch_swapped_load(PaneSide::Right, load, tx);
+        }
+        if let Some(load) = right_in_flight {
+            self.redispatch_swapped_load(PaneSide::Left, load, tx);
+        }
+
+        self.left.bump_revision();
+        self.right.bump_revision();
+        tx.scroll_to_instant(
+            PaneSide::Left.scroll_key(),
+            0.0,
+            self.left.current_scroll_y(),
+        );
+        tx.scroll_to_instant(
+            PaneSide::Right.scroll_key(),
+            0.0,
+            self.right.current_scroll_y(),
+        );
+        self.sync_directory_watcher();
+        self.status_notice = Some("Swapped panes".to_owned());
+        self.flush_persisted_state();
+        tx.instant();
+        true
+    }
+
+    fn capture_and_cancel_in_flight_load(&mut self, side: PaneSide) -> Option<SwappedPaneLoad> {
+        let idx = pane_side_index(side);
+        let had_cancel = self.pane_load_cancel[idx].take().is_some_and(|flag| {
+            flag.store(true, Ordering::Relaxed);
+            true
+        });
+        let pending_ssh_connect = self.pending_ssh_connect[idx].take();
+        let pane = self.pane(side);
+        let is_loading = matches!(pane.load_state, PaneLoadState::Loading);
+        if !had_cancel && !is_loading {
+            return None;
+        }
+        Some(SwappedPaneLoad {
+            cwd: pane.cwd.clone(),
+            is_loading,
+            pending_select_name: pane.pending_select_name.clone(),
+            pending_ssh_connect,
+        })
+    }
+
+    fn redispatch_swapped_load(&mut self, new_side: PaneSide, load: SwappedPaneLoad, tx: &mut Tx) {
+        if load.is_loading {
+            if let Some(parsed) = load.pending_ssh_connect {
+                self.connect_ssh_pane_with_history(new_side, parsed, false, tx);
+            } else {
+                self.navigate_pane_with_history(
+                    new_side,
+                    load.cwd,
+                    load.pending_select_name,
+                    false,
+                );
+            }
+        } else {
+            self.refresh_pane_with_options(new_side, load.pending_select_name, false, tx);
+        }
+    }
+
+    /// Navigates the opposite pane to the active pane's current location (`⇧⌘U`,
+    /// `View -> Match Opposite Pane`), closing Quick Look first, preserving active focus and the
+    /// opposite pane's sort order, and focusing the active pane's selected entry when present.
+    pub fn match_opposite_pane(&mut self, tx: &mut Tx) -> bool {
+        if self.window_closed || self.has_modal_banner() {
+            return false;
+        }
+        if matches!(self.active_pane().load_state, PaneLoadState::Error(_)) {
+            return false;
+        }
+        self.dismiss_transient_ui(tx);
+        self.close_empty_filter_bar(self.active);
+        self.last_click = None;
+        tx.blur();
+        if self.preview.is_some() {
+            self.close_preview(tx);
+        }
+
+        let opposite = self.active.opposite();
+        let target_dir = self.active_pane().cwd.clone();
+        if self.pane(opposite).cwd == target_dir {
+            self.status_notice = Some("Opposite pane already matches".to_owned());
+            tx.instant();
+            return true;
+        }
+
+        let select_name = self.selected_non_parent_name(self.active);
+        self.navigate_pane(opposite, target_dir, select_name);
+        if self.status_notice.is_none() {
+            self.status_notice = Some("Matched opposite pane".to_owned());
+        }
+        tx.instant();
+        true
     }
 
     /// Handles a primary click on empty pane space: dismisses active inline editors (such as
@@ -140,7 +300,12 @@ impl AppState {
         let _ = self
             .pane_mut(side)
             .begin_navigation(target_dir, select_child_name);
-        self.deferred_watch_refresh[pane_side_index(side)] = false;
+        let idx = pane_side_index(side);
+        if let Some(prev) = self.pane_load_cancel[idx].take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.pending_ssh_connect[idx] = None;
+        self.deferred_watch_refresh[idx] = false;
         self.sync_directory_watcher();
         self.reconcile_ssh_sessions();
         self.reconcile_zip_caches();
@@ -392,6 +557,9 @@ impl AppState {
             .pane_mut(side)
             .apply_listing_result(generation, result, show_hidden);
         if changed {
+            let idx = pane_side_index(side);
+            self.pane_load_cancel[idx] = None;
+            self.pending_ssh_connect[idx] = None;
             self.note_remote_truncation_if_needed(side);
         }
         changed

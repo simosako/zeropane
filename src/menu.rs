@@ -68,7 +68,7 @@ pub fn build_native_menu_items_with_quick_access(
     terminal_app: &TerminalPreference,
     editor_app: Option<&EditorPreference>,
 ) -> Vec<MenuItem<AppState>> {
-    let mut items = Vec::with_capacity(26 + quick_access.len() + bookmarks.len() + 1);
+    let mut items = Vec::with_capacity(29 + quick_access.len() + bookmarks.len() + 1);
 
     // Application menu (custom About replacement + on-demand Terminal/Editor App selectors).
     items.push(MenuItem::about("About zeropane", |_, _| {
@@ -221,6 +221,25 @@ pub fn build_native_menu_items_with_quick_access(
         |state, tx| {
             let _ = state.calculate_active_pane_size(tx);
             tx.instant();
+        },
+    ));
+    items.push(MenuItem::separator().menu("View"));
+    items.push(menu_item_with_shortcut(
+        "Swap Panes",
+        "view-swap-panes",
+        "View",
+        "cmd+u",
+        |state, tx| {
+            let _ = state.swap_panes(tx);
+        },
+    ));
+    items.push(menu_item_with_shortcut(
+        "Match Opposite Pane",
+        "view-match-opposite-pane",
+        "View",
+        "cmd+shift+u",
+        |state, tx| {
+            let _ = state.match_opposite_pane(tx);
         },
     ));
 
@@ -427,6 +446,8 @@ mod tests {
             ("view-toggle-hidden", "View", "shift+super+period"),
             ("view-toggle-preview-wrap", "View", "alt+z"),
             ("view-calculate-folder-size", "View", "ctrl+super+s"),
+            ("view-swap-panes", "View", "super+u"),
+            ("view-match-opposite-pane", "View", "shift+super+u"),
             ("go-back", "Go", "super+bracketleft"),
             ("go-forward", "Go", "super+bracketright"),
             ("go-bookmarks", "Go", "super+b"),
@@ -464,8 +485,26 @@ mod tests {
                 assert_eq!(item.title(), "Copy Path");
             } else if id == "view-calculate-folder-size" {
                 assert_eq!(item.title(), "Calculate Folder Size");
+            } else if id == "view-swap-panes" {
+                assert_eq!(item.title(), "Swap Panes");
+            } else if id == "view-match-opposite-pane" {
+                assert_eq!(item.title(), "Match Opposite Pane");
             }
         }
+
+        let view_items: Vec<_> = items
+            .iter()
+            .filter(|i| i.location() == &MenuLocation::Named("View".to_owned()))
+            .collect();
+        let swap_pos = view_items
+            .iter()
+            .position(|i| i.item_id() == "view-swap-panes")
+            .expect("view-swap-panes in View menu");
+        assert!(swap_pos > 0 && view_items[swap_pos - 1].is_separator());
+        assert_eq!(
+            view_items[swap_pos + 1].item_id(),
+            "view-match-opposite-pane"
+        );
 
         let app_picker = items
             .iter()

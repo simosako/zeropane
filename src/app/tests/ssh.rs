@@ -30,16 +30,16 @@ struct MockRemoteState {
 }
 
 #[derive(Clone, Default)]
-struct MockRemoteBackend {
+pub(super) struct MockRemoteBackend {
     inner: Arc<Mutex<MockRemoteState>>,
 }
 
 impl MockRemoteBackend {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::default()
     }
 
-    fn set_home(&self, target: SshTarget, home: &str) {
+    pub(super) fn set_home(&self, target: SshTarget, home: &str) {
         self.inner
             .lock()
             .expect("lock mock")
@@ -47,7 +47,7 @@ impl MockRemoteBackend {
             .insert(target, home.to_owned());
     }
 
-    fn set_listing(&self, remote: RemotePath, result: Result<DirListing, String>) {
+    pub(super) fn set_listing(&self, remote: RemotePath, result: Result<DirListing, String>) {
         self.inner
             .lock()
             .expect("lock mock")
@@ -83,7 +83,7 @@ impl MockRemoteBackend {
             .clone()
     }
 
-    fn active_targets_snapshot(&self) -> Vec<SshTarget> {
+    pub(super) fn active_targets_snapshot(&self) -> Vec<SshTarget> {
         let mut out: Vec<SshTarget> = self
             .inner
             .lock()
@@ -100,7 +100,7 @@ impl MockRemoteBackend {
         self.inner.lock().expect("lock mock").stat_calls.len()
     }
 
-    fn list_call_count(&self) -> usize {
+    pub(super) fn list_call_count(&self) -> usize {
         self.inner.lock().expect("lock mock").list_calls.len()
     }
 

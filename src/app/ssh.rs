@@ -320,6 +320,16 @@ impl AppState {
 
     /// Initiates a generation-fenced SSH/SFTP connection and directory listing on `side`.
     pub fn connect_ssh_pane(&mut self, side: PaneSide, parsed: ParsedSshLocation, tx: &mut Tx) {
+        self.connect_ssh_pane_with_history(side, parsed, true, tx);
+    }
+
+    pub(super) fn connect_ssh_pane_with_history(
+        &mut self,
+        side: PaneSide,
+        parsed: ParsedSshLocation,
+        record_history: bool,
+        tx: &mut Tx,
+    ) {
         let provisional_path = match &parsed.path {
             RemotePathSpec::Home => "/".to_owned(),
             RemotePathSpec::HomeRelative(sub) => format!("/~/{sub}"),
@@ -328,9 +338,10 @@ impl AppState {
         let provisional_loc =
             Location::Ssh(RemotePath::new(parsed.target.clone(), provisional_path));
 
-        self.prepare_pane_navigation(side, provisional_loc, None, true);
+        self.prepare_pane_navigation(side, provisional_loc, None, record_history);
         let generation = self.pane(side).load_gen;
         let cancel = self.reset_pane_load_cancel(side);
+        self.pending_ssh_connect[pane_side_index(side)] = Some(parsed.clone());
         let backend = Arc::clone(&self.ssh_backend);
         let label = parsed.target.display_label();
         self.status_notice = Some(format!("Connecting to {label}…"));
@@ -504,6 +515,7 @@ impl AppState {
                 flag.store(true, Ordering::Relaxed);
             }
         }
+        self.pending_ssh_connect = [None, None];
     }
 
     /// Reconciles active SSH sessions with `left.cwd` and `right.cwd`.
