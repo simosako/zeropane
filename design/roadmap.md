@@ -13,14 +13,16 @@ Visual reference: [`design/mock.jpg`](mock.jpg)
 - **Keyboard Shortcuts**: Follow **macOS standard conventions** — do not hijack system-standard shortcuts such as `⌘M` (Minimize Window), `⌘W` (Close Window), or `⌘Q` (Quit).
   - Active pane switch: `Tab`
   - Opposite-pane Quick Look toggle: `Space` (with `⌥Z` line wrap toggle, `←`/`→` PDF paging & media seek, `⇧Space` media play/pause)
-  - Cross-pane operations: `F5` (Copy to opposite pane), `F6` (Move to opposite pane), `F8` / `⌘⌫` (Move to macOS Trash), standard macOS clipboard workflow (`⌘C` / `⌘V` / `⌥⌘V`), plus native in-app and external macOS drag-and-drop.
+  - Remote SSH/SFTP connection: `⌘K` (Connect to Server popover) and `ssh://` inline path navigation
+  - Cross-pane operations: `F5` (Copy to opposite pane), `F6` (Move to opposite pane), `F8` / `⌘⌫` (Move to macOS Trash locally; confirmed permanent delete on SSH remotes), standard macOS clipboard workflow (`⌘C` / `⌘V` / `⌥⌘V`), plus native in-app and external macOS drag-and-drop.
 - **Lightweight First**:
   - Enforce `#![deny(unsafe_code)]` across the crate (confining required macOS FFI such as Darwin `clonefile(2)` / `renamex_np(2)` syscalls and `QLThumbnailGenerator` to small, well-tested FFI boundary modules) and keep dependencies minimal.
   - Use `El::virtual_rows` for directory lists and large previews so large folders and files remain fast and low-memory.
   - Perform filesystem reads, preview loading, and file operations off the UI thread (`rune::Latest<T>`, `rune::task::spawn`).
   - Keep idle CPU/GPU usage near zero (event-driven commits only, `GpuMemoryPolicy`, `rune::prewarm_gpu()`, and window-closed Dock standby via `App::keep_running` + `App::release_gpu_when_closed`).
 - **Quick Look Scope**:
-  - Bounded, off-UI-thread opposite-pane previews covering: **text/code** (with syntax highlighting and toggleable line wrapping), **images & `.icns`**, **rich Markdown** (with `Source`/`Rendered` toggle, GFM tables, bounded local images, and embedded Mermaid), **standalone Mermaid diagrams**, **Diff/Patch** (`Split`/`Unified`), **ANSI-colored logs**, **read-only `.zip` archive listings**, **on-demand PDF page rasterization**, **native AVFoundation video (poster-first) & audio (paused-by-default) playback**, and **progressive macOS `QLThumbnailGenerator` content thumbnails** for eligible unsupported regular files (Office, iWork, HEIF/AVIF/TIFF/PSD/RAW, fonts, 3D models, third-party Quick Look extensions).
+  - Bounded, off-UI-thread opposite-pane previews for **local files** covering: **text/code** (with syntax highlighting and toggleable line wrapping), **images & `.icns`**, **rich Markdown** (with `Source`/`Rendered` toggle, GFM tables, bounded local images, and embedded Mermaid), **standalone Mermaid diagrams**, **Diff/Patch** (`Split`/`Unified`), **ANSI-colored logs**, **read-only `.zip` archive listings**, **on-demand PDF page rasterization**, **native AVFoundation video (poster-first) & audio (paused-by-default) playback**, and **progressive macOS `QLThumbnailGenerator` content thumbnails** for eligible unsupported regular files (Office, iWork, HEIF/AVIF/TIFF/PSD/RAW, fonts, 3D models, third-party Quick Look extensions).
+  - Bounded, debounced (`150 ms`) on-demand previews for **remote SSH/SFTP files** via cancellable SFTP prefix reads covering **text/code/Markdown/Mermaid/Diff/ANSI logs** (`<= 256 KiB`, zero remote Markdown image fetches) and **in-memory images** (`<= 4 MiB`, zero local disk temp files), falling back to zero-download metadata for oversized/media/PDF/ZIP/other remote files.
   - Directories, `.app` bundles, skip-listed binary/system files, and native-preview error fallbacks display concise **metadata** (size, kind, modified date, permissions/item count).
 
 ---
@@ -274,15 +276,38 @@ Prioritized as **A (Change 9) → B (Change 10) → Context Menu (Change 11) →
 
 ---
 
+## Completed Changes (v0.5.0)
+
+*(Shared SSH/SFTP architecture: thin pure-Rust SFTP v3 client over macOS `/usr/bin/ssh -o BatchMode=yes -s sftp` with zero new dependencies — no `tokio` or crypto crates — reusing the user's pre-configured `~/.ssh/config`, keys, `ssh-agent`, `ProxyJump`, and `known_hosts`, with strict bandwidth caps, zero idle polling, and clean session teardown preserving sessions while shadowed behind opposite-pane Quick Look and closing them once unreferenced, explicitly disconnected, on `⌘W` standby, or on `⌘Q` quit.)*
+
+### Change 36: `ssh-remote-browsing` *(v0.5.0 — Completed & Archived)*
+**Goal**: Generic `Location` abstraction and read-only SSH/SFTP remote directory browsing without blocking the UI thread.
+- Introduced the generic `Location` abstraction (`Local` / `Ssh`, reusable for future virtual `.zip` browsing) across panes, history, and navigation.
+- Added on-demand `~/.ssh/config` host discovery (`src/ssh/config.rs`), the `⌘K` (`Go -> Connect to Server…`) popover, and `ssh://` inline path-bar navigation.
+- Added non-blocking read-only remote directory listing (with bounded entry cap and on-demand symlink resolution), zero-download metadata-only initial Quick Look (`Return`/double-click on remote files), `[SSH]` pane header badge with disconnect support, and clean session lifecycle management.
+
+### Maintenance: Off-UI-Thread FSEvents Registration *(v0.5.0 — Completed)*
+- Moved macOS FSEvents watcher registration and volume/path probing off the UI thread (`src/watcher.rs`) to eliminate startup and navigation latency on slow or unresponsive paths.
+
+### Change 37: `ssh-remote-file-ops` *(v0.5.0 — Completed & Archived)*
+**Goal**: Full SFTP remote file management and bidirectional Local ↔ Remote / Remote ↔ Remote transfers with cooperative cancellation.
+- Extended the pure-Rust SFTP v3 client with write primitives, OpenSSH extensions (`posix-rename@openssh.com`, `copy-data` with stream fallback), and bounded in-flight read/write pipelining (`32 KiB × 12`).
+- Enabled remote inline rename (`F2`), new folder (`F7` / `⇧⌘N`), confirmed permanent recursive deletion (`F8` / `⌘⌫` via inline dark `[D] Delete Permanently` / `[Esc] Cancel` banner ignoring `Return`), Local ↔ Remote and Remote ↔ Remote copy/move (`F5` / `F6`, staged overwrite safety, partial-artifact cleanup on `Escape` cancel), in-memory remote clipboard (`⌘C` / `⌘V` / `⌥⌘V` with macOS pasteboard precedence), remote in-app drag-and-drop (Finder volume/modifier rules), and remote-aware context menus/status-bar hints while keeping Undo/Redo and local-only macOS actions cleanly scoped.
+
+### Change 38: `ssh-remote-quick-look` *(v0.5.0 — Completed & Archived)*
+**Goal**: Bounded on-demand remote Quick Look previews, Finder drop-in uploads to SSH panes, and generalized local + SSH bookmarks.
+- Added bounded, cancellable SFTP prefix reads (`read_file_prefix`) powering debounced (`150 ms`) on-demand remote Quick Look previews for text/code/Markdown/Mermaid/Diff/ANSI logs (`<= 256 KiB`, zero remote Markdown image fetches) and in-memory images (`<= 4 MiB` via `ImageCache::load_scaled_with_limits` with zero local disk temp files and zero-download oversized/media/PDF/ZIP metadata fallbacks).
+- Enabled external macOS Finder drop-in uploads onto readable remote SSH panes/folders/`..` (cross-volume Copy default, `⌘` Move, `⌥`/`⌥+⌘` Copy, ephemeral Copy-only).
+- Generalized user bookmarks to `Location` across `⌘D`, the `[SSH]`-badged Bookmarks popover, backward-compatible `state.conf` persistence (keeping startup local-only), and the macOS Dock right-click menu.
+
+---
+
 ## Planned Roadmap (In Priority Order)
 
-1. **SSH Remote Directory Browsing & File Operations (3-Phase Rollout)**
-   - **Shared Architecture & Constraints**: Thin pure-Rust SFTP v3 client over macOS `/usr/bin/ssh -o BatchMode=yes -s sftp` (zero new dependencies, no `tokio` or crypto crates, reusing the user's pre-configured `~/.ssh/config`, keys, `ssh-agent`, `ProxyJump`, and `known_hosts`), strict network bandwidth caps, zero idle polling, and clean session teardown (preserving sessions while a remote pane is shadowed behind opposite-pane Quick Look, and closing them once unreferenced, explicitly disconnected, on `⌘W` standby, or on `⌘Q` quit).
-   - **Phase 1 — `ssh-remote-browsing` *(Completed & Archived)***: Introduced the generic `Location` abstraction (`Local` / `Ssh`, reusable for future virtual `.zip` browsing), on-demand `~/.ssh/config` discovery and `⌘K` Connect to Server popover, `ssh://` path-bar navigation, read-only remote directory browsing (with bounded listing cap and on-demand symlink resolution), zero-download metadata-only Quick Look (including `Return`/double-click on remote files), `[SSH]` pane header badge, and clean session lifecycle management.
-   - **Phase 2 — `ssh-remote-file-ops` *(Completed & Archived)***: Extended the pure-Rust SFTP v3 client with write primitives, OpenSSH extensions (`posix-rename@openssh.com`, `copy-data` with stream fallback), and bounded in-flight read/write pipelining (32 KiB × 12); enabled remote inline rename (`F2`), new folder (`F7` / `⇧⌘N`), confirmed permanent recursive deletion (`F8` / `⌘⌫` via inline dark `[D] Delete Permanently` / `[Esc] Cancel` banner ignoring `Return`), Local ↔ Remote and Remote ↔ Remote copy/move (`F5` / `F6`, staged overwrite safety, partial-artifact cleanup on `Escape` cancel), in-memory remote clipboard (`⌘C` / `⌘V` / `⌥⌘V` with macOS pasteboard precedence), remote in-app drag-and-drop (Finder volume/modifier rules), and updated remote context menus/status-bar hints while keeping Undo/Redo and macOS local-only actions cleanly scoped.
-   - **Phase 3 — `ssh-remote-quick-look` *(Completed & Archived)***: Added bounded, cancellable SFTP prefix reads (`read_file_prefix`) powering debounced (`150 ms`) on-demand remote Quick Look previews for text/code/Markdown/Mermaid/Diff/ANSI logs (`<= 256 KiB`, zero remote Markdown image fetches) and in-memory images (`<= 4 MiB` via `ImageCache::load_scaled_with_limits` with zero local disk temp files and zero-download oversized/media/PDF/ZIP metadata fallbacks), enabled external macOS Finder drop-in uploads onto readable remote SSH panes/folders/`..` (cross-volume Copy default, `⌘` Move, `⌥`/`⌥+⌘` Copy, ephemeral Copy-only), and generalized user bookmarks to `Location` across `⌘D`, the `[SSH]`-badged Bookmarks popover, backward-compatible `state.conf` persistence (keeping startup local-only), and the macOS Dock right-click menu. (SSH `Open in Terminal` remains deferred.)
-   - **Future Follow-up (As Needed)**: Interactive authentication prompts (`SSH_ASKPASS` for passwords/passphrases and first-time host-key verification) if needed beyond pre-configured non-interactive SSH setups.
-
-2. **Read-Only Virtual `.zip` Browsing & Selective Extraction**
+1. **Read-Only Virtual `.zip` Browsing & Selective Extraction**
    - Allow entering a `.zip` archive in a pane as a read-only virtual folder (Midnight Commander style) to browse subdirectories, Quick Look individual files inside the archive in the opposite pane, and copy selected files or subfolders directly to the opposite pane (`F5` / drag-and-drop) with conflict handling and cancellation.
-   - Build on the existing pure-Rust ZIP/ZIP64 Central Directory parser and the generic `Location` abstraction introduced in SSH Phase 1 (`ssh-remote-browsing`), with bounded on-demand single-entry decompression and strict read-only guards for mutating operations.
+   - Build on the existing pure-Rust ZIP/ZIP64 Central Directory parser and the generic `Location` abstraction introduced in `ssh-remote-browsing`, with bounded on-demand single-entry decompression and strict read-only guards for mutating operations.
+
+2. **SSH Follow-ups (As Needed)**
+   - **Interactive Authentication Prompts**: Optional `SSH_ASKPASS` support for passwords/passphrases and first-time host-key verification if needed beyond pre-configured non-interactive `~/.ssh/config` setups.
+   - **SSH Open in Terminal**: Optional support for opening a remote SSH pane's host and directory directly in the user's configured macOS terminal app.
