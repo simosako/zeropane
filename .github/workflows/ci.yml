@@ -3,7 +3,23 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "openspec/**"
+      - "design/**"
+      - "**/*.md"
+      - "assets/zeropane-ogp-*.png"
+      - "assets/screenshot-*.png"
+      - ".agents/**"
+      - "skills-lock.json"
   pull_request:
+    paths-ignore:
+      - "openspec/**"
+      - "design/**"
+      - "**/*.md"
+      - "assets/zeropane-ogp-*.png"
+      - "assets/screenshot-*.png"
+      - ".agents/**"
+      - "skills-lock.json"
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}

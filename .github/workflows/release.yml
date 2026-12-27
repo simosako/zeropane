@@ -107,7 +107,7 @@ jobs:
             esac
           done
 
-          (cd dist && shasum -a 256 -c *.dmg.sha256)
+          (cd dist && shasum -a 256 -c ./*.dmg.sha256)
           ls -lh dist/*.dmg dist/*.dmg.sha256
 
       - name: Capture release version and SHA-256 checksums
@@ -133,9 +133,11 @@ jobs:
 
           SHA256_ARM64="$(read_sha256 arm64)"
           SHA256_X86_64="$(read_sha256 x86_64)"
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "sha256_arm64=${SHA256_ARM64}" >> "${GITHUB_OUTPUT}"
-          echo "sha256_x86_64=${SHA256_X86_64}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "version=${VERSION}"
+            echo "sha256_arm64=${SHA256_ARM64}"
+            echo "sha256_x86_64=${SHA256_X86_64}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
