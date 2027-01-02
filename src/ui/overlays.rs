@@ -79,6 +79,10 @@ pub(super) fn bookmarks_backdrop() -> El {
         })
 }
 
+fn count_f32(n: usize) -> f32 {
+    f32::from(u16::try_from(n).unwrap_or(u16::MAX))
+}
+
 pub(super) fn bookmarks_popover_card(
     p: &'static Palette,
     state: &AppState,
@@ -118,24 +122,12 @@ pub(super) fn bookmarks_popover_card(
     let qa_height = if popover.quick_access.is_empty() {
         0.0
     } else {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "quick access list has at most 5 items"
-        )]
-        {
-            24.0 + (popover.quick_access.len() as f32) * 30.0
-        }
+        24.0 + count_f32(popover.quick_access.len()) * 30.0
     };
     let bm_height = if state.bookmarks.is_empty() {
         34.0
     } else {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "bookmarks list is bounded by MAX_BOOKMARKS (32)"
-        )]
-        {
-            (state.bookmarks.len() as f32) * 36.0
-        }
+        count_f32(state.bookmarks.len()) * 36.0
     };
     let list_height = (qa_height + 36.0 + bm_height + 16.0).min(360.0);
 
@@ -152,7 +144,11 @@ pub(super) fn bookmarks_popover_card(
     const POPOVER_DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
     if !popover.quick_access.is_empty() {
-        list = list.child(popover_section_label(p, "QUICK ACCESS"));
+        list = list.child(popover_section_label(
+            p,
+            "bookmarks-section-qa",
+            "QUICK ACCESS",
+        ));
         for (idx, item) in popover.quick_access.iter().enumerate() {
             let is_selected = popover.selected == idx;
             let digit_badge = POPOVER_DIGITS.get(idx).copied();
@@ -239,7 +235,11 @@ pub(super) fn bookmarks_popover_card(
                 .child(el().w_full().h(hair).fill(p.border_subtle))
                 .a11y_hidden(),
         )
-        .child(popover_section_label(p, "BOOKMARKS"));
+        .child(popover_section_label(
+            p,
+            "bookmarks-section-bm",
+            "BOOKMARKS",
+        ));
 
     if state.bookmarks.is_empty() {
         list = list.child(popover_empty_row(
@@ -469,14 +469,39 @@ pub(super) fn editor_picker_backdrop() -> El {
         })
 }
 
-pub(super) fn editor_picker_card(
-    p: &'static Palette,
-    state: &AppState,
-    picker: &EditorPickerState,
-    hair: f32,
-) -> El {
+struct AppPickerRow<'a> {
+    display_name: &'a str,
+    custom_subtitle: Option<String>,
+    is_active: bool,
+    available: bool,
+    is_default: bool,
+}
+
+struct AppPickerSpec<'a> {
+    popover_key: &'static str,
+    header_key: &'static str,
+    scroll_key: &'static str,
+    loading_key: &'static str,
+    empty_key: &'static str,
+    section_key: &'static str,
+    item_key_prefix: &'static str,
+    footer_key: &'static str,
+    choose_other_key: &'static str,
+    title: &'static str,
+    loading_label: &'static str,
+    empty_label: &'static str,
+    section_label: &'static str,
+    select_a11y_noun: &'static str,
+    loading: bool,
+    selected: usize,
+    rows: Vec<AppPickerRow<'a>>,
+    on_select: fn(&mut AppState, usize, &mut rune::Tx),
+    on_choose_other: fn(&mut AppState, &mut rune::Tx),
+}
+
+fn app_picker_card(p: &'static Palette, spec: AppPickerSpec<'_>, hair: f32) -> El {
     let header = row()
-        .key("editor-picker-header")
+        .key(spec.header_key)
         .w_full()
         .h(34.0)
         .px(12.0)
@@ -484,7 +509,7 @@ pub(super) fn editor_picker_card(
         .justify_between()
         .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
         .child(
-            text("Editor App")
+            text(spec.title)
                 .font(theme::FONT_TITLE)
                 .color(p.text_primary),
         )
@@ -494,14 +519,14 @@ pub(super) fn editor_picker_card(
                 .color(p.text_muted),
         );
 
-    let body_height = if picker.loading || picker.items.is_empty() {
+    let body_height = if spec.loading || spec.rows.is_empty() {
         44.0
     } else {
-        let rows_h: f32 = picker
-            .items
+        let rows_h: f32 = spec
+            .rows
             .iter()
-            .map(|item| {
-                if matches!(item.preference, EditorPreference::Custom(_)) {
+            .map(|row| {
+                if row.custom_subtitle.is_some() {
                     38.0
                 } else {
                     30.0
@@ -512,7 +537,7 @@ pub(super) fn editor_picker_card(
     };
 
     let mut list = col()
-        .key("editor-picker-scroll")
+        .key(spec.scroll_key)
         .w_full()
         .h(body_height)
         .shrink()
@@ -521,23 +546,19 @@ pub(super) fn editor_picker_card(
         .gap(2.0)
         .scroll(ScrollSpec::default());
 
-    if picker.loading {
-        list = list.child(popover_empty_row(
-            p,
-            "editor-picker-loading",
-            "Scanning installed editors…",
-        ));
-    } else if picker.items.is_empty() {
-        list = list.child(popover_empty_row(
-            p,
-            "editor-picker-empty",
-            "No editors found",
-        ));
+    if spec.loading {
+        list = list.child(popover_empty_row(p, spec.loading_key, spec.loading_label));
+    } else if spec.rows.is_empty() {
+        list = list.child(popover_empty_row(p, spec.empty_key, spec.empty_label));
     } else {
-        list = list.child(popover_section_label(p, "INSTALLED EDITORS"));
-        for (idx, item) in picker.items.iter().enumerate() {
-            let is_selected = picker.selected == idx;
-            let is_active = state.editor_app.as_ref() == Some(&item.preference);
+        list = list.child(popover_section_label(
+            p,
+            spec.section_key,
+            spec.section_label,
+        ));
+        let on_select = spec.on_select;
+        for (idx, item) in spec.rows.into_iter().enumerate() {
+            let is_selected = spec.selected == idx;
             let row_bg = if is_selected {
                 p.row_selected_active
             } else {
@@ -559,7 +580,7 @@ pub(super) fn editor_picker_card(
             };
 
             let check_col = el().w(14.0).center().child(
-                text(if is_active { "✓" } else { "" })
+                text(if item.is_active { "✓" } else { "" })
                     .font(theme::FONT_LABEL)
                     .color(if is_selected {
                         p.text_on_accent
@@ -569,49 +590,45 @@ pub(super) fn editor_picker_card(
                     .a11y_hidden(),
             );
 
-            let label_block = match &item.preference {
-                EditorPreference::Custom(path) => {
-                    let sub_path = fs::abbreviate_home(path, state.home_dir.as_deref());
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(&item.display_name)
-                                .font(theme::FONT_LABEL)
-                                .color(title_color)
-                                .truncate(),
-                        )
-                        .child(
-                            text(sub_path)
-                                .font(theme::FONT_META)
-                                .color(if is_selected {
-                                    p.text_on_accent.alpha(0.78)
-                                } else {
-                                    p.text_muted
-                                })
-                                .truncate(),
-                        )
-                }
-                EditorPreference::Known(_) => col().grow(1.0).min_w(0.0).child(
-                    text(&item.display_name)
+            let has_subtitle = item.custom_subtitle.is_some();
+            let label_block = match item.custom_subtitle {
+                Some(sub_path) => col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(item.display_name)
+                            .font(theme::FONT_LABEL)
+                            .color(title_color)
+                            .truncate(),
+                    )
+                    .child(
+                        text(sub_path)
+                            .font(theme::FONT_META)
+                            .color(if is_selected {
+                                p.text_on_accent.alpha(0.78)
+                            } else {
+                                p.text_muted
+                            })
+                            .truncate(),
+                    ),
+                None => col().grow(1.0).min_w(0.0).child(
+                    text(item.display_name)
                         .font(theme::FONT_BODY)
                         .color(title_color)
                         .truncate(),
                 ),
             };
 
-            let row_height = if matches!(item.preference, EditorPreference::Custom(_)) {
-                36.0
-            } else {
-                28.0
-            };
-
+            let row_height = if has_subtitle { 36.0 } else { 28.0 };
             let mut item_row = row()
-                .key(format!("editor-picker-item-{idx}"))
+                .key(format!("{}-{idx}", spec.item_key_prefix))
                 .role("button")
-                .label(format!("Select editor {}", item.display_name))
-                .checked(is_active)
+                .label(format!(
+                    "Select {} {}",
+                    spec.select_a11y_noun, item.display_name
+                ))
+                .checked(item.is_active)
                 .w_full()
                 .h(row_height)
                 .px(10.0)
@@ -627,229 +644,7 @@ pub(super) fn editor_picker_card(
                 })
                 .press(p.row_press)
                 .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                    let _ = s.select_editor_picker_index(idx, tx);
-                })
-                .child(
-                    row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .center_y()
-                        .gap(8.0)
-                        .child(check_col)
-                        .child(label_block),
-                );
-
-            if !item.available {
-                item_row = item_row.child(
-                    text("not found")
-                        .font(theme::FONT_META)
-                        .color(meta_color)
-                        .a11y_hidden(),
-                );
-            }
-
-            list = list.child(el().w_full().px(6.0).child(item_row));
-        }
-    }
-
-    let footer = popover_footer_button(
-        p,
-        "editor-picker-footer",
-        "editor-picker-choose-other",
-        "Choose Other Application",
-        text("Choose Other…")
-            .font(theme::FONT_META)
-            .color(p.text_primary),
-        ".app",
-        hair,
-        AppState::choose_custom_editor_app,
-    );
-
-    col()
-        .key("editor-picker-popover")
-        .role("dialog")
-        .label("Editor App")
-        .w(320.0)
-        .max_h(390.0)
-        .radius(8.0)
-        .fill(p.toolbar_bg)
-        .border(1.0, p.border)
-        .shadow(12.0, 28.0, Color::srgb(0x000000).alpha(0.45))
-        .anchored_fit("titlebar", Side::Bottom, Align::Center, 12.0)
-        .child(header)
-        .child(list)
-        .child(footer)
-}
-
-pub(super) fn terminal_picker_backdrop() -> El {
-    el().key("terminal-picker-backdrop")
-        .w_full()
-        .h_full()
-        .anchored_backdrop("titlebar")
-        .on_press(|s: &mut AppState| {
-            let _ = s.close_terminal_picker();
-        })
-}
-
-pub(super) fn terminal_picker_card(
-    p: &'static Palette,
-    state: &AppState,
-    picker: &TerminalPickerState,
-    hair: f32,
-) -> El {
-    let header = row()
-        .key("terminal-picker-header")
-        .w_full()
-        .h(34.0)
-        .px(12.0)
-        .center_y()
-        .justify_between()
-        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
-        .child(
-            text("Terminal App")
-                .font(theme::FONT_TITLE)
-                .color(p.text_primary),
-        )
-        .child(
-            text("[Return] Select  [Esc]")
-                .font(theme::FONT_META)
-                .color(p.text_muted),
-        );
-
-    let body_height = if picker.loading || picker.items.is_empty() {
-        44.0
-    } else {
-        let rows_h: f32 = picker
-            .items
-            .iter()
-            .map(|item| {
-                if matches!(item.preference, TerminalPreference::Custom(_)) {
-                    38.0
-                } else {
-                    30.0
-                }
-            })
-            .sum();
-        (24.0 + rows_h + 14.0).min(300.0)
-    };
-
-    let mut list = col()
-        .key("terminal-picker-scroll")
-        .w_full()
-        .h(body_height)
-        .shrink()
-        .min_h(0.0)
-        .py(6.0)
-        .gap(2.0)
-        .scroll(ScrollSpec::default());
-
-    if picker.loading {
-        list = list.child(popover_empty_row(
-            p,
-            "terminal-picker-loading",
-            "Scanning installed terminals…",
-        ));
-    } else if picker.items.is_empty() {
-        list = list.child(popover_empty_row(
-            p,
-            "terminal-picker-empty",
-            "No terminals found",
-        ));
-    } else {
-        list = list.child(popover_section_label(p, "INSTALLED TERMINALS"));
-        for (idx, item) in picker.items.iter().enumerate() {
-            let is_selected = picker.selected == idx;
-            let is_active = item.preference == state.terminal_app;
-            let row_bg = if is_selected {
-                p.row_selected_active
-            } else {
-                Color::TRANSPARENT
-            };
-            let title_color = if is_selected {
-                p.text_on_accent
-            } else if item.available {
-                p.text_primary
-            } else {
-                p.text_muted
-            };
-            let meta_color = if is_selected {
-                p.text_on_accent.alpha(0.82)
-            } else if !item.available {
-                p.error_text
-            } else {
-                p.text_muted
-            };
-
-            let check_col = el().w(14.0).center().child(
-                text(if is_active { "✓" } else { "" })
-                    .font(theme::FONT_LABEL)
-                    .color(if is_selected {
-                        p.text_on_accent
-                    } else {
-                        p.active_accent
-                    })
-                    .a11y_hidden(),
-            );
-
-            let label_block = match &item.preference {
-                TerminalPreference::Custom(path) => {
-                    let sub_path = fs::abbreviate_home(path, state.home_dir.as_deref());
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(&item.display_name)
-                                .font(theme::FONT_LABEL)
-                                .color(title_color)
-                                .truncate(),
-                        )
-                        .child(
-                            text(sub_path)
-                                .font(theme::FONT_META)
-                                .color(if is_selected {
-                                    p.text_on_accent.alpha(0.78)
-                                } else {
-                                    p.text_muted
-                                })
-                                .truncate(),
-                        )
-                }
-                TerminalPreference::Known(_) => col().grow(1.0).min_w(0.0).child(
-                    text(&item.display_name)
-                        .font(theme::FONT_BODY)
-                        .color(title_color)
-                        .truncate(),
-                ),
-            };
-
-            let row_height = if matches!(item.preference, TerminalPreference::Custom(_)) {
-                36.0
-            } else {
-                28.0
-            };
-
-            let mut item_row = row()
-                .key(format!("terminal-picker-item-{idx}"))
-                .role("button")
-                .label(format!("Select terminal {}", item.display_name))
-                .checked(is_active)
-                .w_full()
-                .h(row_height)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .justify_between()
-                .radius(5.0)
-                .fill(row_bg)
-                .hover(if is_selected {
-                    p.row_selected_active
-                } else {
-                    p.row_hover
-                })
-                .press(p.row_press)
-                .on_press(move |s: &mut AppState| {
-                    let _ = s.select_terminal_picker_index(idx);
+                    on_select(s, idx, tx);
                 })
                 .child(
                     row()
@@ -877,27 +672,32 @@ pub(super) fn terminal_picker_card(
                 );
             }
 
-            list = list.child(el().w_full().px(6.0).child(item_row));
+            list = list.child(
+                el().key(format!("{}-wrap-{idx}", spec.item_key_prefix))
+                    .w_full()
+                    .px(6.0)
+                    .child(item_row),
+            );
         }
     }
 
     let footer = popover_footer_button(
         p,
-        "terminal-picker-footer",
-        "terminal-picker-choose-other",
+        spec.footer_key,
+        spec.choose_other_key,
         "Choose Other Application",
         text("Choose Other…")
             .font(theme::FONT_META)
             .color(p.text_primary),
         ".app",
         hair,
-        AppState::choose_custom_terminal_app,
+        spec.on_choose_other,
     );
 
     col()
-        .key("terminal-picker-popover")
+        .key(spec.popover_key)
         .role("dialog")
-        .label("Terminal App")
+        .label(spec.title)
         .w(320.0)
         .max_h(390.0)
         .radius(8.0)
@@ -910,8 +710,120 @@ pub(super) fn terminal_picker_card(
         .child(footer)
 }
 
-fn popover_section_label(p: &'static Palette, label: &'static str) -> El {
-    row().w_full().px(14.0).pt(4.0).pb(2.0).child(
+pub(super) fn editor_picker_card(
+    p: &'static Palette,
+    state: &AppState,
+    picker: &EditorPickerState,
+    hair: f32,
+) -> El {
+    let rows = picker
+        .items
+        .iter()
+        .map(|item| AppPickerRow {
+            display_name: &item.display_name,
+            custom_subtitle: match &item.preference {
+                EditorPreference::Custom(path) => {
+                    Some(fs::abbreviate_home(path, state.home_dir.as_deref()))
+                }
+                EditorPreference::Known(_) => None,
+            },
+            is_active: state.editor_app.as_ref() == Some(&item.preference),
+            available: item.available,
+            is_default: false,
+        })
+        .collect();
+    app_picker_card(
+        p,
+        AppPickerSpec {
+            popover_key: "editor-picker-popover",
+            header_key: "editor-picker-header",
+            scroll_key: "editor-picker-scroll",
+            loading_key: "editor-picker-loading",
+            empty_key: "editor-picker-empty",
+            section_key: "editor-picker-section",
+            item_key_prefix: "editor-picker-item",
+            footer_key: "editor-picker-footer",
+            choose_other_key: "editor-picker-choose-other",
+            title: "Editor App",
+            loading_label: "Scanning installed editors…",
+            empty_label: "No editors found",
+            section_label: "INSTALLED EDITORS",
+            select_a11y_noun: "editor",
+            loading: picker.loading,
+            selected: picker.selected,
+            rows,
+            on_select: |s, idx, tx| {
+                let _ = s.select_editor_picker_index(idx, tx);
+            },
+            on_choose_other: AppState::choose_custom_editor_app,
+        },
+        hair,
+    )
+}
+
+pub(super) fn terminal_picker_backdrop() -> El {
+    el().key("terminal-picker-backdrop")
+        .w_full()
+        .h_full()
+        .anchored_backdrop("titlebar")
+        .on_press(|s: &mut AppState| {
+            let _ = s.close_terminal_picker();
+        })
+}
+
+pub(super) fn terminal_picker_card(
+    p: &'static Palette,
+    state: &AppState,
+    picker: &TerminalPickerState,
+    hair: f32,
+) -> El {
+    let rows = picker
+        .items
+        .iter()
+        .map(|item| AppPickerRow {
+            display_name: &item.display_name,
+            custom_subtitle: match &item.preference {
+                TerminalPreference::Custom(path) => {
+                    Some(fs::abbreviate_home(path, state.home_dir.as_deref()))
+                }
+                TerminalPreference::Known(_) => None,
+            },
+            is_active: item.preference == state.terminal_app,
+            available: item.available,
+            is_default: item.is_default,
+        })
+        .collect();
+    app_picker_card(
+        p,
+        AppPickerSpec {
+            popover_key: "terminal-picker-popover",
+            header_key: "terminal-picker-header",
+            scroll_key: "terminal-picker-scroll",
+            loading_key: "terminal-picker-loading",
+            empty_key: "terminal-picker-empty",
+            section_key: "terminal-picker-section",
+            item_key_prefix: "terminal-picker-item",
+            footer_key: "terminal-picker-footer",
+            choose_other_key: "terminal-picker-choose-other",
+            title: "Terminal App",
+            loading_label: "Scanning installed terminals…",
+            empty_label: "No terminals found",
+            section_label: "INSTALLED TERMINALS",
+            select_a11y_noun: "terminal",
+            loading: picker.loading,
+            selected: picker.selected,
+            rows,
+            on_select: |s, idx, _| {
+                let _ = s.select_terminal_picker_index(idx);
+            },
+            on_choose_other: AppState::choose_custom_terminal_app,
+        },
+        hair,
+    )
+}
+
+fn popover_section_label(p: &'static Palette, key: &'static str, label: &'static str) -> El {
+    row().key(key).w_full().px(14.0).pt(4.0).pb(2.0).child(
         text(label)
             .font(theme::FONT_HEADER)
             .color(p.text_muted)
@@ -1464,13 +1376,7 @@ pub(super) fn connect_server_popover_card(
     let active_height = if active_targets.is_empty() {
         0.0
     } else {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "active SSH target count is tiny (at most 2 panes)"
-        )]
-        {
-            28.0 + (active_targets.len() as f32) * 32.0 + 10.0
-        }
+        28.0 + count_f32(active_targets.len()) * 32.0 + 10.0
     };
     let hosts_height = if popover.loading || filtered_hosts.is_empty() {
         56.0
@@ -1494,7 +1400,11 @@ pub(super) fn connect_server_popover_card(
         .scroll(ScrollSpec::default());
 
     if !active_targets.is_empty() {
-        list = list.child(popover_section_label(p, "ACTIVE CONNECTIONS"));
+        list = list.child(popover_section_label(
+            p,
+            "connect-server-section-active",
+            "ACTIVE CONNECTIONS",
+        ));
         for (idx, target) in active_targets.iter().enumerate() {
             let label = target.display_label();
             let target_for_disconnect = target.clone();
@@ -1550,10 +1460,16 @@ pub(super) fn connect_server_popover_card(
                                 .a11y_hidden(),
                         ),
                 );
-            list = list.child(el().w_full().px(6.0).child(active_row));
+            list = list.child(
+                el().key(format!("ssh-active-wrap-{idx}"))
+                    .w_full()
+                    .px(6.0)
+                    .child(active_row),
+            );
         }
         list = list.child(
-            el().w_full()
+            el().key("connect-server-active-divider")
+                .w_full()
                 .px(12.0)
                 .py(4.0)
                 .child(el().w_full().h(hair).fill(p.border_subtle))
@@ -1561,7 +1477,11 @@ pub(super) fn connect_server_popover_card(
         );
     }
 
-    list = list.child(popover_section_label(p, "SSH CONFIG HOSTS"));
+    list = list.child(popover_section_label(
+        p,
+        "connect-server-section-hosts",
+        "SSH CONFIG HOSTS",
+    ));
 
     if popover.loading {
         list = list.child(popover_empty_row(
@@ -1668,7 +1588,12 @@ pub(super) fn connect_server_popover_card(
                 );
             }
 
-            list = list.child(el().w_full().px(6.0).child(host_row));
+            list = list.child(
+                el().key(format!("ssh-host-wrap-{idx}"))
+                    .w_full()
+                    .px(6.0)
+                    .child(host_row),
+            );
         }
     }
 
