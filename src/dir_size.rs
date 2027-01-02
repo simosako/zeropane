@@ -108,80 +108,85 @@ impl<'a, F: FnMut(DirSizeProgress)> ProgressTracker<'a, F> {
     }
 }
 
-/// Shared iterative DFS walker over `root_dir`, accumulating into `local` (with `local_inodes`
-/// hardlink dedup) and optionally into `pane_total` (with `pane_inodes` global hardlink dedup).
+struct WalkContext<'a, 'b, F: FnMut(DirSizeProgress)> {
+    root_dev: u64,
+    control: &'a TransferControl,
+    local: &'a mut DirSizeResult,
+    local_inodes: &'a mut HashSet<(u64, u64)>,
+    pane_total: Option<(&'a mut DirSizeResult, &'a mut HashSet<(u64, u64)>)>,
+    bytes_offset: u64,
+    files_offset: u64,
+    tracker: &'a mut ProgressTracker<'b, F>,
+}
+
+impl<F: FnMut(DirSizeProgress)> WalkContext<'_, '_, F> {
+    fn record_skipped(&mut self) {
+        self.local.skipped_dirs = self.local.skipped_dirs.saturating_add(1);
+        if let Some((total, _)) = self.pane_total.as_mut() {
+            total.skipped_dirs = total.skipped_dirs.saturating_add(1);
+        }
+    }
+
+    fn tick_progress(&mut self) {
+        let (cur_bytes, cur_files) = match self.pane_total.as_ref() {
+            Some((total, _)) => (total.bytes, total.file_count),
+            None => (
+                self.bytes_offset.saturating_add(self.local.bytes),
+                self.files_offset.saturating_add(self.local.file_count),
+            ),
+        };
+        self.tracker.tick(cur_bytes, cur_files);
+    }
+}
+
+/// Shared iterative DFS walker over `root_dir`, accumulating into `ctx.local` (with
+/// `ctx.local_inodes` hardlink dedup) and optionally into `ctx.pane_total` (with global hardlink
+/// dedup).
 ///
 /// Uses `DirEntry::file_type()` and `DirEntry::metadata()` (which calls `lstat` on macOS without
 /// allocating a `PathBuf`), allocating a `PathBuf` only for same-device subdirectories pushed onto
 /// the DFS stack.
-#[allow(clippy::too_many_arguments)]
-fn walk_directory_subtree<F>(
+fn walk_directory_subtree<F: FnMut(DirSizeProgress)>(
     root_dir: PathBuf,
-    root_dev: u64,
-    control: &TransferControl,
-    local: &mut DirSizeResult,
-    local_inodes: &mut HashSet<(u64, u64)>,
-    mut pane_total: Option<(&mut DirSizeResult, &mut HashSet<(u64, u64)>)>,
-    bytes_offset: u64,
-    files_offset: u64,
-    tracker: &mut ProgressTracker<'_, F>,
-) -> Option<()>
-where
-    F: FnMut(DirSizeProgress),
-{
+    ctx: &mut WalkContext<'_, '_, F>,
+) -> Option<()> {
     let mut stack: Vec<PathBuf> = vec![root_dir];
 
     while let Some(dir) = stack.pop() {
-        if control.is_cancelled() {
+        if ctx.control.is_cancelled() {
             return None;
         }
 
         let Ok(entries) = fs::read_dir(&dir) else {
-            local.skipped_dirs = local.skipped_dirs.saturating_add(1);
-            if let Some((total, _)) = pane_total.as_mut() {
-                total.skipped_dirs = total.skipped_dirs.saturating_add(1);
-            }
+            ctx.record_skipped();
             continue;
         };
 
         for entry_res in entries {
-            if control.is_cancelled() {
+            if ctx.control.is_cancelled() {
                 return None;
             }
 
             let Ok(entry) = entry_res else {
-                local.skipped_dirs = local.skipped_dirs.saturating_add(1);
-                if let Some((total, _)) = pane_total.as_mut() {
-                    total.skipped_dirs = total.skipped_dirs.saturating_add(1);
-                }
+                ctx.record_skipped();
                 continue;
             };
 
             // Fast path: `dirent.d_type` skips symlinks with zero syscalls and zero allocations.
             if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
-                let (cur_bytes, cur_files) = match pane_total.as_ref() {
-                    Some((total, _)) => (total.bytes, total.file_count),
-                    None => (
-                        bytes_offset.saturating_add(local.bytes),
-                        files_offset.saturating_add(local.file_count),
-                    ),
-                };
-                tracker.tick(cur_bytes, cur_files);
+                ctx.tick_progress();
                 continue;
             }
 
             // `DirEntry::metadata()` uses `lstat` on Unix/macOS without allocating a `PathBuf`.
             let Ok(meta) = entry.metadata() else {
-                local.skipped_dirs = local.skipped_dirs.saturating_add(1);
-                if let Some((total, _)) = pane_total.as_mut() {
-                    total.skipped_dirs = total.skipped_dirs.saturating_add(1);
-                }
+                ctx.record_skipped();
                 continue;
             };
 
             let ft = meta.file_type();
             if ft.is_dir() {
-                if meta.dev() == root_dev {
+                if meta.dev() == ctx.root_dev {
                     stack.push(entry.path());
                 }
             } else if ft.is_file() {
@@ -189,11 +194,11 @@ where
                 let nlink = meta.nlink();
                 let inode_key = (meta.dev(), meta.ino());
 
-                if nlink == 1 || local_inodes.insert(inode_key) {
-                    local.bytes = local.bytes.saturating_add(len);
-                    local.file_count = local.file_count.saturating_add(1);
+                if nlink == 1 || ctx.local_inodes.insert(inode_key) {
+                    ctx.local.bytes = ctx.local.bytes.saturating_add(len);
+                    ctx.local.file_count = ctx.local.file_count.saturating_add(1);
                 }
-                if let Some((total, total_inodes)) = pane_total.as_mut()
+                if let Some((total, total_inodes)) = ctx.pane_total.as_mut()
                     && (nlink == 1 || total_inodes.insert(inode_key))
                 {
                     total.bytes = total.bytes.saturating_add(len);
@@ -201,14 +206,7 @@ where
                 }
             }
 
-            let (cur_bytes, cur_files) = match pane_total.as_ref() {
-                Some((total, _)) => (total.bytes, total.file_count),
-                None => (
-                    bytes_offset.saturating_add(local.bytes),
-                    files_offset.saturating_add(local.file_count),
-                ),
-            };
-            tracker.tick(cur_bytes, cur_files);
+            ctx.tick_progress();
         }
     }
 
@@ -256,17 +254,17 @@ where
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut tracker = ProgressTracker::new(last_emit, on_progress);
 
-    walk_directory_subtree(
-        root.to_path_buf(),
+    let mut walk_ctx = WalkContext {
         root_dev,
         control,
-        &mut result,
-        &mut seen_inodes,
-        None,
+        local: &mut result,
+        local_inodes: &mut seen_inodes,
+        pane_total: None,
         bytes_offset,
         files_offset,
-        &mut tracker,
-    )?;
+        tracker: &mut tracker,
+    };
+    walk_directory_subtree(root.to_path_buf(), &mut walk_ctx)?;
 
     Some(result)
 }
@@ -396,17 +394,17 @@ where
     // so completed child buckets retain zero extra tracking memory.
     for (child_path, bucket) in &mut child_buckets {
         child_seen_inodes.clear();
-        walk_directory_subtree(
-            child_path.clone(),
+        let mut walk_ctx = WalkContext {
             root_dev,
             control,
-            bucket,
-            &mut child_seen_inodes,
-            Some((&mut total, &mut total_seen_inodes)),
-            0,
-            0,
-            &mut tracker,
-        )?;
+            local: bucket,
+            local_inodes: &mut child_seen_inodes,
+            pane_total: Some((&mut total, &mut total_seen_inodes)),
+            bytes_offset: 0,
+            files_offset: 0,
+            tracker: &mut tracker,
+        };
+        walk_directory_subtree(child_path.clone(), &mut walk_ctx)?;
     }
 
     Some(PaneDirSizeResult {
@@ -501,9 +499,6 @@ mod tests {
 
         let control = TransferControl::new();
         let res = calculate_dir_size(&dir, &control, |_| {}).expect("completed");
-
-        // Restore permissions before assertions so cleanup always succeeds.
-        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
 
         assert_eq!(res.bytes, 250);
         assert_eq!(res.file_count, 1);

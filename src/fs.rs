@@ -510,13 +510,15 @@ pub fn resolve_jump_path(
     };
 
     let resolved = normalize_lexical(&expanded);
-    let metadata = fs::metadata(&resolved).map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => format!("Path not found: {}", resolved.display()),
-        std::io::ErrorKind::PermissionDenied => {
-            format!("Permission denied: {}", resolved.display())
-        }
-        _ => format!("Cannot open {}: {err}", resolved.display()),
-    })?;
+    let metadata = fs::metadata(&resolved)
+        .or_else(|_| fs::symlink_metadata(&resolved))
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => format!("Path not found: {}", resolved.display()),
+            std::io::ErrorKind::PermissionDenied => {
+                format!("Permission denied: {}", resolved.display())
+            }
+            _ => format!("Cannot open {}: {err}", resolved.display()),
+        })?;
 
     let entry_name = resolved
         .file_name()
@@ -599,7 +601,13 @@ pub fn read_directory_listing(dir: &Path, now: SystemTime) -> Result<DirListing,
         };
         let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
         let modified_label = format_modified(modified, now);
-        let entry_dev_id = metadata.as_ref().map(MetadataExt::dev);
+        // Symlink entries reside on `dir`'s own filesystem volume (matching `device_id`), not on
+        // the symlink target's volume.
+        let entry_dev_id = if is_symlink {
+            dev_id.or_else(|| fs::symlink_metadata(&path).ok().map(|m| m.dev()))
+        } else {
+            metadata.as_ref().map(MetadataExt::dev)
+        };
         let mode = metadata.as_ref().map(MetadataExt::mode);
         let entry = DirEntry::from_parts(name, path, kind, size_bytes, modified_label)
             .with_symlink(is_symlink)

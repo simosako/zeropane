@@ -101,8 +101,8 @@ impl ThumbnailCancelHandle {
             .inner
             .in_flight
             .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(in_flight) = in_flight {
             let _ = in_flight.wake_tx.try_send(None);
             cancel_ql_request(&in_flight.request.0);
@@ -114,9 +114,11 @@ impl ThumbnailCancelHandle {
         request: Retained<QLThumbnailGenerationRequest>,
         wake_tx: mpsc::SyncSender<Option<ThumbnailPixels>>,
     ) -> bool {
-        let Ok(mut guard) = self.inner.in_flight.lock() else {
-            return false;
-        };
+        let mut guard = self
+            .inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.inner.cancelled.load(Ordering::Acquire) {
             return false;
         }
@@ -128,9 +130,11 @@ impl ThumbnailCancelHandle {
     }
 
     fn clear(&self) {
-        if let Ok(mut guard) = self.inner.in_flight.lock() {
-            *guard = None;
-        }
+        *self
+            .inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -242,6 +246,10 @@ pub fn generate_thumbnail(
             },
         );
 
+        if !cancel.attach(request.clone(), tx) {
+            return None;
+        }
+
         #[expect(
             unsafe_code,
             reason = "Dispatch asynchronous Quick Look thumbnail generation on sharedGenerator"
@@ -252,8 +260,9 @@ pub fn generate_thumbnail(
             generator.generateBestRepresentationForRequest_completionHandler(&request, &completion);
         }
 
-        if !cancel.attach(request.clone(), tx) {
+        if cancel.is_cancelled() {
             cancel_ql_request(&request);
+            cancel.clear();
             return None;
         }
 
