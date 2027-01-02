@@ -60,20 +60,34 @@ impl SshHostEntry {
         if query_lower.is_empty() {
             return true;
         }
-        self.alias.to_lowercase().contains(query_lower)
+        contains_lower_query(&self.alias, query_lower)
             || self
                 .hostname
                 .as_deref()
-                .is_some_and(|h| h.to_lowercase().contains(query_lower))
+                .is_some_and(|h| contains_lower_query(h, query_lower))
             || self
                 .user
                 .as_deref()
-                .is_some_and(|u| u.to_lowercase().contains(query_lower))
+                .is_some_and(|u| contains_lower_query(u, query_lower))
             || self
                 .proxy_jump
                 .as_deref()
-                .is_some_and(|j| j.to_lowercase().contains(query_lower))
+                .is_some_and(|j| contains_lower_query(j, query_lower))
     }
+}
+
+fn contains_lower_query(haystack: &str, query_lower: &str) -> bool {
+    if haystack.is_ascii() && query_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let q = query_lower.as_bytes();
+        if q.len() > h.len() {
+            return false;
+        }
+        return h
+            .windows(q.len())
+            .any(|win| win.iter().zip(q).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    haystack.to_lowercase().contains(query_lower)
 }
 
 /// Discovers concrete SSH `Host` aliases from `<home>/.ssh/config` and its bounded `Include` files.
@@ -101,6 +115,9 @@ pub fn parse_ssh_config_file(
     state.entries
 }
 
+/// Maximum total config files read across `Include` directives to prevent unbounded I/O.
+const MAX_INCLUDED_FILES: usize = 64;
+
 #[derive(Default)]
 struct ParseState {
     entries: Vec<SshHostEntry>,
@@ -117,7 +134,7 @@ fn parse_file_recursive(
     depth: usize,
     state: &mut ParseState,
 ) {
-    if depth > MAX_INCLUDE_DEPTH {
+    if depth > MAX_INCLUDE_DEPTH || state.visited_files.len() >= MAX_INCLUDED_FILES {
         return;
     }
     let visit_key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -144,11 +161,19 @@ fn parse_file_recursive(
         };
 
         if keyword.eq_ignore_ascii_case("include") {
+            // Isolate `active_hosts` across included files so a `Host` section at the end of an
+            // included file does not leak into subsequent directives of the parent file.
+            let saved_active_hosts = std::mem::take(&mut state.active_hosts);
             for pattern in split_ssh_tokens(args_str) {
                 for included in expand_include_pattern(&pattern, ssh_dir, home_dir) {
+                    if state.visited_files.len() >= MAX_INCLUDED_FILES {
+                        break;
+                    }
+                    state.active_hosts.clear();
                     parse_file_recursive(&included, ssh_dir, home_dir, depth + 1, state);
                 }
             }
+            state.active_hosts = saved_active_hosts;
             continue;
         }
 
@@ -159,69 +184,75 @@ fn parse_file_recursive(
         }
 
         if keyword.eq_ignore_ascii_case("host") {
-            state.active_hosts.clear();
-            for pattern in split_ssh_tokens(args_str) {
-                if !is_concrete_host_alias(&pattern) {
-                    continue;
-                }
-                let idx = if let Some(&existing) = state.index_by_alias.get(&pattern) {
-                    existing
-                } else {
-                    let next_idx = state.entries.len();
-                    state.index_by_alias.insert(pattern.clone(), next_idx);
-                    state.entries.push(SshHostEntry {
-                        alias: pattern,
-                        hostname: None,
-                        user: None,
-                        port: None,
-                        proxy_jump: None,
-                    });
-                    next_idx
-                };
-                if !state.active_hosts.contains(&idx) {
-                    state.active_hosts.push(idx);
-                }
-            }
+            apply_host_directive(args_str, state);
             continue;
         }
 
-        if state.active_hosts.is_empty() {
+        apply_host_option(keyword, args_str, state);
+    }
+}
+
+fn apply_host_directive(args_str: &str, state: &mut ParseState) {
+    state.active_hosts.clear();
+    for pattern in split_ssh_tokens(args_str) {
+        if !is_concrete_host_alias(&pattern) {
             continue;
         }
-
-        let Some(first_value) = split_ssh_tokens(args_str).into_iter().next() else {
-            continue;
+        let idx = if let Some(&existing) = state.index_by_alias.get(&pattern) {
+            existing
+        } else {
+            let next_idx = state.entries.len();
+            state.index_by_alias.insert(pattern.clone(), next_idx);
+            state.entries.push(SshHostEntry {
+                alias: pattern,
+                hostname: None,
+                user: None,
+                port: None,
+                proxy_jump: None,
+            });
+            next_idx
         };
+        if !state.active_hosts.contains(&idx) {
+            state.active_hosts.push(idx);
+        }
+    }
+}
 
-        if keyword.eq_ignore_ascii_case("hostname") {
-            for &idx in &state.active_hosts {
-                if state.entries[idx].hostname.is_none() {
-                    state.entries[idx].hostname = Some(first_value.clone());
-                }
+fn apply_host_option(keyword: &str, args_str: &str, state: &mut ParseState) {
+    if state.active_hosts.is_empty() {
+        return;
+    }
+    let Some(first_value) = split_ssh_tokens(args_str).into_iter().next() else {
+        return;
+    };
+
+    if keyword.eq_ignore_ascii_case("hostname") {
+        for &idx in &state.active_hosts {
+            if state.entries[idx].hostname.is_none() {
+                state.entries[idx].hostname = Some(first_value.clone());
             }
-        } else if keyword.eq_ignore_ascii_case("user") {
-            for &idx in &state.active_hosts {
-                if state.entries[idx].user.is_none() {
-                    state.entries[idx].user = Some(first_value.clone());
-                }
+        }
+    } else if keyword.eq_ignore_ascii_case("user") {
+        for &idx in &state.active_hosts {
+            if state.entries[idx].user.is_none() {
+                state.entries[idx].user = Some(first_value.clone());
             }
-        } else if keyword.eq_ignore_ascii_case("port") {
-            if let Ok(port) = first_value.parse::<u16>()
-                && port > 0
-            {
-                for &idx in &state.active_hosts {
-                    if state.entries[idx].port.is_none() {
-                        state.entries[idx].port = Some(port);
-                    }
-                }
-            }
-        } else if keyword.eq_ignore_ascii_case("proxyjump")
-            && !first_value.eq_ignore_ascii_case("none")
+        }
+    } else if keyword.eq_ignore_ascii_case("port") {
+        if let Ok(port) = first_value.parse::<u16>()
+            && port > 0
         {
             for &idx in &state.active_hosts {
-                if state.entries[idx].proxy_jump.is_none() {
-                    state.entries[idx].proxy_jump = Some(first_value.clone());
+                if state.entries[idx].port.is_none() {
+                    state.entries[idx].port = Some(port);
                 }
+            }
+        }
+    } else if keyword.eq_ignore_ascii_case("proxyjump") && !first_value.eq_ignore_ascii_case("none")
+    {
+        for &idx in &state.active_hosts {
+            if state.entries[idx].proxy_jump.is_none() {
+                state.entries[idx].proxy_jump = Some(first_value.clone());
             }
         }
     }
@@ -231,9 +262,11 @@ fn is_concrete_host_alias(pattern: &str) -> bool {
     !pattern.is_empty()
         && !pattern.starts_with('!')
         && !pattern.starts_with('-')
-        && !pattern.contains('*')
-        && !pattern.contains('?')
-        && !pattern.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !pattern.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '*' | '?' | '@' | ':' | '/' | '[' | ']')
+        })
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -466,5 +499,54 @@ Host dev-box
         let dir = TestDir::new("ssh-config-missing");
         assert!(discover_ssh_hosts(Some(dir.path())).is_empty());
         assert!(discover_ssh_hosts(None).is_empty());
+    }
+
+    #[test]
+    fn include_does_not_leak_host_context_and_rejects_metacharacter_aliases() {
+        let dir = TestDir::new("ssh-config-include-isolation");
+        let ssh_dir = dir.join(".ssh");
+        fs::create_dir_all(&ssh_dir).expect("mkdir .ssh");
+
+        fs::write(
+            ssh_dir.join("child.conf"),
+            "Host child-box\n  HostName 10.0.0.2\n",
+        )
+        .expect("write child.conf");
+
+        let cfg = ssh_dir.join("config");
+        fs::write(
+            &cfg,
+            "\
+Host parent-box
+  HostName 10.0.0.1
+Include child.conf
+  User parent-user
+Host bad@alias bad:port bad/path [bracket] good-alias
+  HostName 10.0.0.9
+",
+        )
+        .expect("write config");
+
+        let hosts = parse_ssh_config_file(&cfg, &ssh_dir, Some(dir.path()));
+        let aliases: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
+        assert_eq!(aliases, vec!["parent-box", "child-box", "good-alias"]);
+
+        let parent = hosts
+            .iter()
+            .find(|h| h.alias == "parent-box")
+            .expect("parent");
+        let child = hosts
+            .iter()
+            .find(|h| h.alias == "child-box")
+            .expect("child");
+        assert_eq!(
+            parent.user.as_deref(),
+            Some("parent-user"),
+            "options after Include must remain attached to parent Host block"
+        );
+        assert_eq!(
+            child.user, None,
+            "options in parent after Include must not leak into included Host block"
+        );
     }
 }

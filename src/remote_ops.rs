@@ -8,7 +8,7 @@
 
 use std::fs::{self, File};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
@@ -141,7 +141,7 @@ pub fn execute_remote_create_file(
         permissions: Some(0o644),
         mtime: None,
     };
-    match backend.upload_reader(&mut empty, &target, attrs, true, &|| false, &mut |_| {}) {
+    match backend.upload_reader(&mut empty, &target, attrs, &|| false, &mut |_| {}) {
         Ok(_) => OpOutcome::CreatedFile {
             path: Location::Ssh(target),
         },
@@ -309,7 +309,10 @@ pub(crate) fn remove_remote_tree_best_effort(backend: &dyn RemoteFsBackend, targ
 
 /// Executes a copy or move transfer across any combination of local, remote SSH, and read-only
 /// virtual `.zip` source locations.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public transfer dispatch boundary across local/remote/zip backends"
+)]
 #[must_use]
 pub fn execute_location_transfer_with_progress<F>(
     backend: &dyn RemoteFsBackend,
@@ -448,9 +451,9 @@ fn execute_upload(
         }
         (Some(_), Some(ConflictResolution::KeepBoth)) => {
             let is_dir = !src_meta.file_type().is_symlink() && src_meta.is_dir();
-            match unique_remote_sibling(backend, dst_dir, &target_name, is_dir) {
+            match unique_remote_sibling(backend, dst_dir, &target_name, is_dir, control) {
                 Ok(sibling) => (sibling, false),
-                Err(err) => return OpOutcome::Error(err),
+                Err(err) => return map_transfer_error(kind, &target_name, err),
             }
         }
         (Some(_), Some(ConflictResolution::Overwrite)) => (target, true),
@@ -478,37 +481,27 @@ fn execute_upload(
     };
     on_progress(&progress);
 
-    let upload_res = if overwritten {
-        let stage = make_remote_stage_path(dst_dir, &target_name);
-        let stage_res =
-            upload_entry_recursive(backend, src, &stage, control, &mut progress, on_progress);
-        match stage_res {
-            Ok(()) if control.is_cancelled() => {
-                remove_remote_tree_best_effort(backend, &stage);
-                Err(RemoteFsError::Cancelled)
-            }
-            Ok(()) => {
-                let stage_is_dir = !src_meta.file_type().is_symlink() && src_meta.is_dir();
-                swap_remote_stage_into_target(backend, &stage, &final_dst, stage_is_dir)
-                    .inspect_err(|_| remove_remote_tree_best_effort(backend, &stage))
-                    .map_err(RemoteFsError::Message)
-            }
-            Err(err) => {
-                remove_remote_tree_best_effort(backend, &stage);
-                Err(err)
-            }
-        }
-    } else {
-        upload_entry_recursive(
-            backend,
-            src,
-            &final_dst,
-            control,
-            &mut progress,
-            on_progress,
-        )
-        .inspect_err(|_| remove_remote_tree_best_effort(backend, &final_dst))
-    };
+    let stage_is_dir = !src_meta.file_type().is_symlink() && src_meta.is_dir();
+    let upload_res = run_remote_staged_or_fresh(
+        backend,
+        dst_dir,
+        &final_dst,
+        &target_name,
+        overwritten,
+        stage_is_dir,
+        control,
+        |target_dst, created_root| {
+            upload_entry_iterative(
+                backend,
+                src,
+                target_dst,
+                control,
+                &mut progress,
+                on_progress,
+                created_root,
+            )
+        },
+    );
 
     if let Err(err) = upload_res {
         return map_transfer_error(kind, &target_name, err);
@@ -516,6 +509,9 @@ fn execute_upload(
 
     if kind == TransferKind::Move {
         if control.is_cancelled() {
+            if !overwritten {
+                remove_remote_tree_best_effort(backend, &final_dst);
+            }
             return OpOutcome::Cancelled;
         }
         if let Err(err) = ops::remove_partial_entry(src) {
@@ -534,90 +530,183 @@ fn execute_upload(
     }
 }
 
-fn upload_entry_recursive(
+/// Runs a remote transfer either into a fresh temporary staging path (followed by atomic/backup
+/// swap on `overwritten == true`) or directly into `final_dst` (`overwritten == false`).
+///
+/// Tracks `created_root` so failed fresh transfers only clean up `final_dst` if this operation
+/// actually created it, never deleting a pre-existing entry on TOCTOU `AlreadyExists` collisions.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared staging harness parameterized by remote destination and transfer closure"
+)]
+pub(crate) fn run_remote_staged_or_fresh<E, F>(
     backend: &dyn RemoteFsBackend,
-    local_src: &Path,
-    remote_dst: &RemotePath,
+    dst_dir: &RemotePath,
+    final_dst: &RemotePath,
+    target_name: &str,
+    overwritten: bool,
+    stage_is_dir: bool,
+    control: &TransferControl,
+    mut run: F,
+) -> Result<(), E>
+where
+    E: From<RemoteFsError>,
+    F: FnMut(&RemotePath, &mut bool) -> Result<(), E>,
+{
+    let mut created_root = false;
+    if overwritten {
+        let stage = make_remote_stage_path(dst_dir, target_name);
+        let stage_res = run(&stage, &mut created_root);
+        match stage_res {
+            Ok(()) if control.is_cancelled() => {
+                if created_root {
+                    remove_remote_tree_best_effort(backend, &stage);
+                }
+                Err(RemoteFsError::Cancelled.into())
+            }
+            Ok(()) => swap_remote_stage_into_target(backend, &stage, final_dst, stage_is_dir)
+                .inspect_err(|_| remove_remote_tree_best_effort(backend, &stage))
+                .map_err(|msg| RemoteFsError::Message(msg).into()),
+            Err(err) => {
+                if created_root {
+                    remove_remote_tree_best_effort(backend, &stage);
+                }
+                Err(err)
+            }
+        }
+    } else {
+        let res = run(final_dst, &mut created_root);
+        if res.is_err() && created_root {
+            remove_remote_tree_best_effort(backend, final_dst);
+        }
+        res
+    }
+}
+
+fn upload_entry_iterative(
+    backend: &dyn RemoteFsBackend,
+    local_root: &Path,
+    remote_root: &RemotePath,
     control: &TransferControl,
     progress: &mut TransferProgress,
     on_progress: &mut dyn FnMut(&TransferProgress),
+    created_root: &mut bool,
 ) -> Result<(), RemoteFsError> {
-    if control.is_cancelled() {
-        return Err(RemoteFsError::Cancelled);
-    }
-    let meta = fs::symlink_metadata(local_src)
-        .map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
-    let file_type = meta.file_type();
-
-    if file_type.is_symlink() {
-        let link_target = fs::read_link(local_src)
-            .map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
-        let target_str = link_target.to_string_lossy();
-        backend
-            .symlink(&target_str, remote_dst)
-            .map_err(RemoteFsError::Message)?;
-        progress.files_done = progress.files_done.saturating_add(1);
-        progress.current_entry_name = Some(entry_display_name(local_src));
-        on_progress(progress);
-        return Ok(());
+    enum UploadTask {
+        Visit {
+            local_src: PathBuf,
+            remote_dst: RemotePath,
+            is_top_level: bool,
+        },
+        FinishDir {
+            remote_dst: RemotePath,
+            attrs: SftpAttrs,
+        },
     }
 
-    if is_local_special_file(&meta) {
-        return Err(RemoteFsError::Message(format!(
-            "cannot copy special file \"{}\"",
-            entry_display_name(local_src)
-        )));
-    }
+    let mut stack = vec![UploadTask::Visit {
+        local_src: local_root.to_path_buf(),
+        remote_dst: remote_root.clone(),
+        is_top_level: true,
+    }];
 
-    if file_type.is_dir() {
-        // Create directory with writable owner bits first so read-only folders can be populated.
-        let orig_mode = meta.permissions().mode() & 0o7777;
-        backend
-            .mkdir(remote_dst, Some(orig_mode | 0o700))
-            .map_err(RemoteFsError::Message)?;
-        let entries = fs::read_dir(local_src)
-            .map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
-        for entry_res in entries {
-            if control.is_cancelled() {
-                return Err(RemoteFsError::Cancelled);
-            }
-            let entry =
-                entry_res.map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
-            let child_name = entry.file_name().to_string_lossy().into_owned();
-            let child_dst = remote_dst.join(&child_name);
-            upload_entry_recursive(
-                backend,
-                &entry.path(),
-                &child_dst,
-                control,
-                progress,
-                on_progress,
-            )?;
+    while let Some(task) = stack.pop() {
+        if control.is_cancelled() {
+            return Err(RemoteFsError::Cancelled);
         }
-        let dir_attrs = local_meta_to_sftp_attrs(&meta);
-        backend
-            .setstat_best_effort(remote_dst, dir_attrs)
-            .map_err(RemoteFsError::Message)?;
-        return Ok(());
+        match task {
+            UploadTask::FinishDir { remote_dst, attrs } => {
+                backend
+                    .setstat_best_effort(&remote_dst, attrs)
+                    .map_err(RemoteFsError::Message)?;
+            }
+            UploadTask::Visit {
+                local_src,
+                remote_dst,
+                is_top_level,
+            } => {
+                let meta = fs::symlink_metadata(&local_src)
+                    .map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
+                let file_type = meta.file_type();
+
+                if file_type.is_symlink() {
+                    let link_target = fs::read_link(&local_src)
+                        .map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
+                    let target_str = link_target.to_string_lossy();
+                    backend
+                        .symlink(&target_str, &remote_dst)
+                        .map_err(RemoteFsError::Message)?;
+                    if is_top_level {
+                        *created_root = true;
+                    }
+                    progress.files_done = progress.files_done.saturating_add(1);
+                    progress.current_entry_name = Some(entry_display_name(&local_src));
+                    on_progress(progress);
+                } else if is_local_special_file(&meta) {
+                    return Err(RemoteFsError::Message(format!(
+                        "cannot copy special file \"{}\"",
+                        entry_display_name(&local_src)
+                    )));
+                } else if file_type.is_dir() {
+                    let orig_mode = meta.permissions().mode() & 0o7777;
+                    backend
+                        .mkdir(&remote_dst, Some(orig_mode | 0o700))
+                        .map_err(RemoteFsError::Message)?;
+                    if is_top_level {
+                        *created_root = true;
+                    }
+                    let dir_attrs = local_meta_to_sftp_attrs(&meta);
+                    stack.push(UploadTask::FinishDir {
+                        remote_dst: remote_dst.clone(),
+                        attrs: dir_attrs,
+                    });
+                    let entries = fs::read_dir(&local_src)
+                        .map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
+                    let mut children = Vec::new();
+                    for entry_res in entries {
+                        if control.is_cancelled() {
+                            return Err(RemoteFsError::Cancelled);
+                        }
+                        let entry = entry_res
+                            .map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
+                        let child_name = entry.file_name().to_string_lossy().into_owned();
+                        children.push((entry.path(), remote_dst.join(&child_name)));
+                    }
+                    for (child_src, child_dst) in children.into_iter().rev() {
+                        stack.push(UploadTask::Visit {
+                            local_src: child_src,
+                            remote_dst: child_dst,
+                            is_top_level: false,
+                        });
+                    }
+                } else {
+                    let entry_name = entry_display_name(&local_src);
+                    progress.current_entry_name = Some(entry_name);
+                    let attrs = local_meta_to_sftp_attrs(&meta);
+                    let mut wrote_any = false;
+                    let mut chunk_cb = |delta: u64| {
+                        wrote_any = true;
+                        progress.bytes_done = progress.bytes_done.saturating_add(delta);
+                        on_progress(progress);
+                    };
+                    let res = backend.upload_file(
+                        &local_src,
+                        &remote_dst,
+                        attrs,
+                        &|| control.is_cancelled(),
+                        &mut chunk_cb,
+                    );
+                    if is_top_level && (res.is_ok() || wrote_any) {
+                        *created_root = true;
+                    }
+                    res?;
+                    progress.files_done = progress.files_done.saturating_add(1);
+                    on_progress(progress);
+                }
+            }
+        }
     }
 
-    let entry_name = entry_display_name(local_src);
-    progress.current_entry_name = Some(entry_name);
-    let attrs = local_meta_to_sftp_attrs(&meta);
-    let mut chunk_cb = |delta: u64| {
-        progress.bytes_done = progress.bytes_done.saturating_add(delta);
-        on_progress(progress);
-    };
-    backend.upload_file(
-        local_src,
-        remote_dst,
-        attrs,
-        true,
-        &|| control.is_cancelled(),
-        &mut chunk_cb,
-    )?;
-    progress.files_done = progress.files_done.saturating_add(1);
-    on_progress(progress);
     Ok(())
 }
 
@@ -707,17 +796,20 @@ fn execute_download(
     };
     on_progress(&progress);
 
+    let mut created_root = false;
     let download_res = if overwritten {
         let mut stage = ops::TempPathGuard::new(ops::unique_temp_path(dst_dir, ".zeropane-stage"));
         let backup = ops::unique_temp_path(dst_dir, ".zeropane-backup");
-        match download_entry_recursive(
+        match download_entry_iterative(
             backend,
             src,
+            RemoteNodeKind::from_attrs(src_attrs),
             src_attrs,
             stage.path(),
             control,
             &mut progress,
             on_progress,
+            &mut created_root,
         ) {
             Ok(()) if control.is_cancelled() => Err(RemoteFsError::Cancelled),
             Ok(()) => ops::replace_with_backup(&final_dst, &backup, || {
@@ -728,18 +820,21 @@ fn execute_download(
             Err(err) => Err(err),
         }
     } else {
-        download_entry_recursive(
+        let res = download_entry_iterative(
             backend,
             src,
+            RemoteNodeKind::from_attrs(src_attrs),
             src_attrs,
             &final_dst,
             control,
             &mut progress,
             on_progress,
-        )
-        .inspect_err(|_| {
+            &mut created_root,
+        );
+        if res.is_err() && created_root {
             let _ = ops::remove_partial_entry(&final_dst);
-        })
+        }
+        res
     };
 
     if let Err(err) = download_res {
@@ -748,6 +843,9 @@ fn execute_download(
 
     if kind == TransferKind::Move {
         if control.is_cancelled() {
+            if !overwritten {
+                let _ = ops::remove_partial_entry(&final_dst);
+            }
             return OpOutcome::Cancelled;
         }
         let mut del_progress = TransferProgress::default();
@@ -770,85 +868,180 @@ fn execute_download(
     }
 }
 
-fn download_entry_recursive(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteNodeKind {
+    Symlink,
+    Special,
+    Directory,
+    File,
+}
+
+impl RemoteNodeKind {
+    const fn from_attrs(attrs: SftpAttrs) -> Self {
+        if attrs.is_symlink() {
+            Self::Symlink
+        } else if attrs.is_special_file() {
+            Self::Special
+        } else if attrs.is_dir() {
+            Self::Directory
+        } else {
+            Self::File
+        }
+    }
+
+    fn from_raw_entry(raw: &crate::ssh::sftp::SftpRawEntry) -> Self {
+        if raw.is_symlink() {
+            Self::Symlink
+        } else if raw.attrs.is_special_file() {
+            Self::Special
+        } else if raw.is_dir() {
+            Self::Directory
+        } else {
+            Self::File
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "iterative remote-to-local walker mirrors transfer progress context"
+)]
+fn download_entry_iterative(
     backend: &dyn RemoteFsBackend,
-    remote_src: &RemotePath,
-    attrs: SftpAttrs,
-    local_dst: &Path,
+    remote_root: &RemotePath,
+    root_kind: RemoteNodeKind,
+    root_attrs: SftpAttrs,
+    local_root: &Path,
     control: &TransferControl,
     progress: &mut TransferProgress,
     on_progress: &mut dyn FnMut(&TransferProgress),
+    created_root: &mut bool,
 ) -> Result<(), RemoteFsError> {
-    if control.is_cancelled() {
-        return Err(RemoteFsError::Cancelled);
+    enum DownloadTask {
+        Visit {
+            remote_src: RemotePath,
+            kind: RemoteNodeKind,
+            attrs: SftpAttrs,
+            local_dst: PathBuf,
+            is_top_level: bool,
+        },
+        FinishDir {
+            local_dst: PathBuf,
+            attrs: SftpAttrs,
+        },
     }
 
-    if attrs.is_symlink() {
-        let link_target = backend
-            .readlink(remote_src)
-            .map_err(RemoteFsError::Message)?;
-        std::os::unix::fs::symlink(&link_target, local_dst)
-            .map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
-        progress.files_done = progress.files_done.saturating_add(1);
-        progress.current_entry_name = Some(remote_src.display_name().to_owned());
-        on_progress(progress);
-        return Ok(());
-    }
+    let mut stack = vec![DownloadTask::Visit {
+        remote_src: remote_root.clone(),
+        kind: root_kind,
+        attrs: root_attrs,
+        local_dst: local_root.to_path_buf(),
+        is_top_level: true,
+    }];
 
-    if attrs.is_special_file() {
-        return Err(RemoteFsError::Message(format!(
-            "cannot copy special file \"{}\"",
-            remote_src.display_name()
-        )));
-    }
-
-    if attrs.is_dir() {
-        fs::create_dir(local_dst)
-            .map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
-        let entries = backend.read_dir_raw(remote_src, &|| control.is_cancelled())?;
-        for raw in entries {
-            if control.is_cancelled() {
-                return Err(RemoteFsError::Cancelled);
-            }
-            if raw.filename == "." || raw.filename == ".." {
-                continue;
-            }
-            if !is_safe_entry_name(&raw.filename) {
-                return Err(RemoteFsError::Message(
-                    SftpError::invalid_entry_name(&raw.filename).display_message(),
-                ));
-            }
-            let child_src = remote_src.join(&raw.filename);
-            let child_dst = local_dst.join(&raw.filename);
-            download_entry_recursive(
-                backend,
-                &child_src,
-                raw.attrs,
-                &child_dst,
-                control,
-                progress,
-                on_progress,
-            )?;
+    while let Some(task) = stack.pop() {
+        if control.is_cancelled() {
+            return Err(RemoteFsError::Cancelled);
         }
-        apply_local_attrs_best_effort(local_dst, attrs, true);
-        return Ok(());
+        match task {
+            DownloadTask::FinishDir { local_dst, attrs } => {
+                apply_local_attrs_best_effort(&local_dst, attrs, true);
+            }
+            DownloadTask::Visit {
+                remote_src,
+                kind,
+                attrs,
+                local_dst,
+                is_top_level,
+            } => match kind {
+                RemoteNodeKind::Symlink => {
+                    let link_target = backend
+                        .readlink(&remote_src)
+                        .map_err(RemoteFsError::Message)?;
+                    std::os::unix::fs::symlink(&link_target, &local_dst)
+                        .map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
+                    if is_top_level {
+                        *created_root = true;
+                    }
+                    progress.files_done = progress.files_done.saturating_add(1);
+                    progress.current_entry_name = Some(remote_src.display_name().to_owned());
+                    on_progress(progress);
+                }
+                RemoteNodeKind::Special => {
+                    return Err(RemoteFsError::Message(format!(
+                        "cannot copy special file \"{}\"",
+                        remote_src.display_name()
+                    )));
+                }
+                RemoteNodeKind::Directory => {
+                    fs::create_dir(&local_dst)
+                        .map_err(|err| RemoteFsError::Message(ops::concise_io_error(&err)))?;
+                    if is_top_level {
+                        *created_root = true;
+                    }
+                    stack.push(DownloadTask::FinishDir {
+                        local_dst: local_dst.clone(),
+                        attrs,
+                    });
+                    let entries = backend.read_dir_raw(&remote_src, &|| control.is_cancelled())?;
+                    for raw in entries.into_iter().rev() {
+                        if control.is_cancelled() {
+                            return Err(RemoteFsError::Cancelled);
+                        }
+                        if raw.filename == "." || raw.filename == ".." {
+                            continue;
+                        }
+                        if !is_safe_entry_name(&raw.filename) {
+                            return Err(RemoteFsError::Message(
+                                SftpError::invalid_entry_name(&raw.filename).display_message(),
+                            ));
+                        }
+                        let child_kind = RemoteNodeKind::from_raw_entry(&raw);
+                        let child_src = remote_src.join(&raw.filename);
+                        let child_dst = local_dst.join(&raw.filename);
+                        stack.push(DownloadTask::Visit {
+                            remote_src: child_src,
+                            kind: child_kind,
+                            attrs: raw.attrs,
+                            local_dst: child_dst,
+                            is_top_level: false,
+                        });
+                    }
+                }
+                RemoteNodeKind::File => {
+                    progress.current_entry_name = Some(remote_src.display_name().to_owned());
+                    let mut wrote_any = false;
+                    let mut chunk_cb = |delta: u64| {
+                        wrote_any = true;
+                        progress.bytes_done = progress.bytes_done.saturating_add(delta);
+                        on_progress(progress);
+                    };
+                    let res = backend.download_file(
+                        &remote_src,
+                        &local_dst,
+                        attrs.size,
+                        attrs.mtime,
+                        &|| control.is_cancelled(),
+                        &mut chunk_cb,
+                    );
+                    if is_top_level && (res.is_ok() || wrote_any) {
+                        *created_root = true;
+                    } else if is_top_level
+                        && let Err(RemoteFsError::Message(ref msg)) = res
+                        && !msg.starts_with("Failed to create ")
+                    {
+                        // File was created exclusively by `download_file` before the read failed.
+                        *created_root = true;
+                    }
+                    res?;
+                    apply_local_attrs_best_effort(&local_dst, attrs, false);
+                    progress.files_done = progress.files_done.saturating_add(1);
+                    on_progress(progress);
+                }
+            },
+        }
     }
 
-    progress.current_entry_name = Some(remote_src.display_name().to_owned());
-    let mut chunk_cb = |delta: u64| {
-        progress.bytes_done = progress.bytes_done.saturating_add(delta);
-        on_progress(progress);
-    };
-    backend.download_file(
-        remote_src,
-        local_dst,
-        attrs.size,
-        &|| control.is_cancelled(),
-        &mut chunk_cb,
-    )?;
-    apply_local_attrs_best_effort(local_dst, attrs, false);
-    progress.files_done = progress.files_done.saturating_add(1);
-    on_progress(progress);
     Ok(())
 }
 
@@ -949,9 +1142,9 @@ fn execute_remote_to_remote(
             });
         }
         (Some(_), Some(ConflictResolution::KeepBoth)) => {
-            match unique_remote_sibling(backend, dst_dir, &target_name, src_is_dir) {
+            match unique_remote_sibling(backend, dst_dir, &target_name, src_is_dir, control) {
                 Ok(sibling) => (sibling, false),
-                Err(err) => return OpOutcome::Error(err),
+                Err(err) => return map_transfer_error(kind, &target_name, err),
             }
         }
         (Some(_), Some(ConflictResolution::Overwrite)) => (target, true),
@@ -990,44 +1183,29 @@ fn execute_remote_to_remote(
     };
     on_progress(&progress);
 
-    let copy_res = if overwritten {
-        let stage = make_remote_stage_path(dst_dir, &target_name);
-        let stage_res = copy_remote_entry_recursive(
-            backend,
-            src,
-            src_attrs,
-            &stage,
-            same_host,
-            control,
-            &mut progress,
-            on_progress,
-        );
-        match stage_res {
-            Ok(()) if control.is_cancelled() => {
-                remove_remote_tree_best_effort(backend, &stage);
-                Err(RemoteFsError::Cancelled)
-            }
-            Ok(()) => swap_remote_stage_into_target(backend, &stage, &final_dst, src_is_dir)
-                .inspect_err(|_| remove_remote_tree_best_effort(backend, &stage))
-                .map_err(RemoteFsError::Message),
-            Err(err) => {
-                remove_remote_tree_best_effort(backend, &stage);
-                Err(err)
-            }
-        }
-    } else {
-        copy_remote_entry_recursive(
-            backend,
-            src,
-            src_attrs,
-            &final_dst,
-            same_host,
-            control,
-            &mut progress,
-            on_progress,
-        )
-        .inspect_err(|_| remove_remote_tree_best_effort(backend, &final_dst))
-    };
+    let copy_res = run_remote_staged_or_fresh(
+        backend,
+        dst_dir,
+        &final_dst,
+        &target_name,
+        overwritten,
+        src_is_dir,
+        control,
+        |target_dst, created_root| {
+            copy_remote_entry_iterative(
+                backend,
+                src,
+                RemoteNodeKind::from_attrs(src_attrs),
+                src_attrs,
+                target_dst,
+                same_host,
+                control,
+                &mut progress,
+                on_progress,
+                created_root,
+            )
+        },
+    );
 
     if let Err(err) = copy_res {
         return map_transfer_error(kind, &target_name, err);
@@ -1036,6 +1214,9 @@ fn execute_remote_to_remote(
     // Cross-host Move removes source on Host A only after Host B copy succeeds 100%.
     if !same_host && kind == TransferKind::Move {
         if control.is_cancelled() {
+            if !overwritten {
+                remove_remote_tree_best_effort(backend, &final_dst);
+            }
             return OpOutcome::Cancelled;
         }
         let mut del_progress = TransferProgress::default();
@@ -1058,112 +1239,164 @@ fn execute_remote_to_remote(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn copy_remote_entry_recursive(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "iterative remote-to-remote walker mirrors transfer progress context"
+)]
+fn copy_remote_entry_iterative(
     backend: &dyn RemoteFsBackend,
-    src: &RemotePath,
-    attrs: SftpAttrs,
-    dst: &RemotePath,
+    src_root: &RemotePath,
+    root_kind: RemoteNodeKind,
+    root_attrs: SftpAttrs,
+    dst_root: &RemotePath,
     same_host: bool,
     control: &TransferControl,
     progress: &mut TransferProgress,
     on_progress: &mut dyn FnMut(&TransferProgress),
+    created_root: &mut bool,
 ) -> Result<(), RemoteFsError> {
-    if control.is_cancelled() {
-        return Err(RemoteFsError::Cancelled);
+    enum RemoteCopyTask {
+        Visit {
+            src: RemotePath,
+            kind: RemoteNodeKind,
+            attrs: SftpAttrs,
+            dst: RemotePath,
+            is_top_level: bool,
+        },
+        FinishDir {
+            dst: RemotePath,
+            attrs: SftpAttrs,
+        },
     }
 
-    if attrs.is_symlink() {
-        let link_target = backend.readlink(src).map_err(RemoteFsError::Message)?;
-        backend
-            .symlink(&link_target, dst)
-            .map_err(RemoteFsError::Message)?;
-        progress.files_done = progress.files_done.saturating_add(1);
-        progress.current_entry_name = Some(src.display_name().to_owned());
-        on_progress(progress);
-        return Ok(());
-    }
+    let mut stack = vec![RemoteCopyTask::Visit {
+        src: src_root.clone(),
+        kind: root_kind,
+        attrs: root_attrs,
+        dst: dst_root.clone(),
+        is_top_level: true,
+    }];
 
-    if attrs.is_special_file() {
-        return Err(RemoteFsError::Message(format!(
-            "cannot copy special file \"{}\"",
-            src.display_name()
-        )));
-    }
-
-    if attrs.is_dir() {
-        let orig_mode = attrs.permissions.map(|m| m & 0o7777);
-        backend
-            .mkdir(dst, orig_mode.map(|m| m | 0o700))
-            .map_err(RemoteFsError::Message)?;
-        let entries = backend.read_dir_raw(src, &|| control.is_cancelled())?;
-        for raw in entries {
-            if control.is_cancelled() {
-                return Err(RemoteFsError::Cancelled);
-            }
-            if raw.filename == "." || raw.filename == ".." {
-                continue;
-            }
-            if !is_safe_entry_name(&raw.filename) {
-                return Err(RemoteFsError::Message(
-                    SftpError::invalid_entry_name(&raw.filename).display_message(),
-                ));
-            }
-            let child_src = src.join(&raw.filename);
-            let child_dst = dst.join(&raw.filename);
-            copy_remote_entry_recursive(
-                backend,
-                &child_src,
-                raw.attrs,
-                &child_dst,
-                same_host,
-                control,
-                progress,
-                on_progress,
-            )?;
+    while let Some(task) = stack.pop() {
+        if control.is_cancelled() {
+            return Err(RemoteFsError::Cancelled);
         }
-        let dir_meta = SftpAttrs {
-            size: None,
-            permissions: orig_mode,
-            mtime: attrs.mtime,
-        };
-        backend
-            .setstat_best_effort(dst, dir_meta)
-            .map_err(RemoteFsError::Message)?;
-        return Ok(());
+        match task {
+            RemoteCopyTask::FinishDir { dst, attrs } => {
+                backend
+                    .setstat_best_effort(&dst, attrs)
+                    .map_err(RemoteFsError::Message)?;
+            }
+            RemoteCopyTask::Visit {
+                src,
+                kind,
+                attrs,
+                dst,
+                is_top_level,
+            } => match kind {
+                RemoteNodeKind::Symlink => {
+                    let link_target = backend.readlink(&src).map_err(RemoteFsError::Message)?;
+                    backend
+                        .symlink(&link_target, &dst)
+                        .map_err(RemoteFsError::Message)?;
+                    if is_top_level {
+                        *created_root = true;
+                    }
+                    progress.files_done = progress.files_done.saturating_add(1);
+                    progress.current_entry_name = Some(src.display_name().to_owned());
+                    on_progress(progress);
+                }
+                RemoteNodeKind::Special => {
+                    return Err(RemoteFsError::Message(format!(
+                        "cannot copy special file \"{}\"",
+                        src.display_name()
+                    )));
+                }
+                RemoteNodeKind::Directory => {
+                    let orig_mode = attrs.permissions.map(|m| m & 0o7777);
+                    backend
+                        .mkdir(&dst, orig_mode.map(|m| m | 0o700))
+                        .map_err(RemoteFsError::Message)?;
+                    if is_top_level {
+                        *created_root = true;
+                    }
+                    let dir_meta = SftpAttrs {
+                        size: None,
+                        permissions: orig_mode,
+                        mtime: attrs.mtime,
+                    };
+                    stack.push(RemoteCopyTask::FinishDir {
+                        dst: dst.clone(),
+                        attrs: dir_meta,
+                    });
+                    let entries = backend.read_dir_raw(&src, &|| control.is_cancelled())?;
+                    for raw in entries.into_iter().rev() {
+                        if control.is_cancelled() {
+                            return Err(RemoteFsError::Cancelled);
+                        }
+                        if raw.filename == "." || raw.filename == ".." {
+                            continue;
+                        }
+                        if !is_safe_entry_name(&raw.filename) {
+                            return Err(RemoteFsError::Message(
+                                SftpError::invalid_entry_name(&raw.filename).display_message(),
+                            ));
+                        }
+                        let child_kind = RemoteNodeKind::from_raw_entry(&raw);
+                        let child_src = src.join(&raw.filename);
+                        let child_dst = dst.join(&raw.filename);
+                        stack.push(RemoteCopyTask::Visit {
+                            src: child_src,
+                            kind: child_kind,
+                            attrs: raw.attrs,
+                            dst: child_dst,
+                            is_top_level: false,
+                        });
+                    }
+                }
+                RemoteNodeKind::File => {
+                    progress.current_entry_name = Some(src.display_name().to_owned());
+                    let dst_attrs = SftpAttrs {
+                        size: None,
+                        permissions: attrs.permissions.map(|m| m & 0o7777),
+                        mtime: attrs.mtime,
+                    };
+                    let mut wrote_any = false;
+                    let mut chunk_cb = |delta: u64| {
+                        wrote_any = true;
+                        progress.bytes_done = progress.bytes_done.saturating_add(delta);
+                        on_progress(progress);
+                    };
+                    let res = if same_host {
+                        backend.copy_remote_file_same_host(
+                            &src,
+                            &dst,
+                            attrs.size,
+                            dst_attrs,
+                            &|| control.is_cancelled(),
+                            &mut chunk_cb,
+                        )
+                    } else {
+                        backend.copy_remote_file_cross_host(
+                            &src,
+                            &dst,
+                            attrs.size,
+                            dst_attrs,
+                            &|| control.is_cancelled(),
+                            &mut chunk_cb,
+                        )
+                    };
+                    if is_top_level && (res.is_ok() || wrote_any) {
+                        *created_root = true;
+                    }
+                    res?;
+                    progress.files_done = progress.files_done.saturating_add(1);
+                    on_progress(progress);
+                }
+            },
+        }
     }
 
-    progress.current_entry_name = Some(src.display_name().to_owned());
-    let dst_attrs = SftpAttrs {
-        size: None,
-        permissions: attrs.permissions.map(|m| m & 0o7777),
-        mtime: attrs.mtime,
-    };
-    let mut chunk_cb = |delta: u64| {
-        progress.bytes_done = progress.bytes_done.saturating_add(delta);
-        on_progress(progress);
-    };
-    if same_host {
-        backend.copy_remote_file_same_host(
-            src,
-            dst,
-            attrs.size.unwrap_or(0),
-            dst_attrs,
-            &|| control.is_cancelled(),
-            &mut chunk_cb,
-        )?;
-    } else {
-        backend.copy_remote_file_cross_host(
-            src,
-            dst,
-            attrs.size,
-            dst_attrs,
-            &|| control.is_cancelled(),
-            &mut chunk_cb,
-        )?;
-    }
-    progress.files_done = progress.files_done.saturating_add(1);
-    on_progress(progress);
     Ok(())
 }
 
@@ -1222,15 +1455,25 @@ pub(crate) fn unique_remote_sibling(
     dst_dir: &RemotePath,
     name: &str,
     is_dir: bool,
-) -> Result<RemotePath, String> {
+    control: &TransferControl,
+) -> Result<RemotePath, RemoteFsError> {
     let (stem, suffix) = ops::split_name_for_duplicate(name, is_dir);
     for counter in 2u32..10_000 {
+        if control.is_cancelled() {
+            return Err(RemoteFsError::Cancelled);
+        }
         let candidate = dst_dir.join(&format!("{stem} {counter}{suffix}"));
-        if backend.lstat(&candidate)?.is_none() {
+        if backend
+            .lstat(&candidate)
+            .map_err(RemoteFsError::Message)?
+            .is_none()
+        {
             return Ok(candidate);
         }
     }
-    Ok(dst_dir.join(&format!("{name} copy")))
+    Err(RemoteFsError::Message(format!(
+        "Could not find a unique destination name for \"{name}\""
+    )))
 }
 
 pub(crate) fn make_remote_stage_path(dst_dir: &RemotePath, name: &str) -> RemotePath {
@@ -1268,14 +1511,17 @@ fn local_meta_to_sftp_attrs(meta: &fs::Metadata) -> SftpAttrs {
 }
 
 fn apply_local_attrs_best_effort(local_path: &Path, attrs: SftpAttrs, is_dir: bool) {
-    if !is_dir
+    // File mtime is applied directly on the open descriptor inside `download_file`; directories
+    // receive their mtime after children finish populating, before applying restrictive modes.
+    if is_dir
         && let Some(mtime_secs) = attrs.mtime
-        && let Ok(file) = File::options().write(true).open(local_path)
+        && let Ok(dir_file) = File::open(local_path)
     {
-        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(mtime_secs)));
+        let _ = dir_file.set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(mtime_secs)));
     }
     if let Some(mode) = attrs.permissions {
-        let perms = fs::Permissions::from_mode(mode & 0o7777);
+        // Strip setuid/setgid/sticky bits from untrusted remote servers.
+        let perms = fs::Permissions::from_mode(mode & 0o777);
         let _ = fs::set_permissions(local_path, perms);
     }
 }
@@ -1445,6 +1691,19 @@ pub(crate) mod test_virtual_fs {
                 .entry(remote.target.clone())
                 .or_insert_with(|| HostTree::new("/home/deploy"));
             tree.ensure_dir_all(&remote.path);
+        }
+
+        pub(crate) fn put_dir_with_meta(&self, remote: &RemotePath, mode: u32, mtime: Option<u32>) {
+            let mut guard = self.inner.lock().expect("lock vfs");
+            let tree = guard
+                .hosts
+                .entry(remote.target.clone())
+                .or_insert_with(|| HostTree::new("/home/deploy"));
+            if let Some(parent) = remote.parent() {
+                tree.ensure_dir_all(&parent.path);
+            }
+            tree.nodes
+                .insert(remote.path.clone(), VirtualNode::Dir { mode, mtime });
         }
 
         pub(crate) fn put_file(
@@ -1858,7 +2117,6 @@ pub(crate) mod test_virtual_fs {
             reader: &mut dyn Read,
             remote_dst: &RemotePath,
             attrs: SftpAttrs,
-            exclusive: bool,
             is_cancelled: &(dyn Fn() -> bool + Send + Sync),
             on_progress: &mut dyn FnMut(u64),
         ) -> Result<u64, RemoteFsError> {
@@ -1874,11 +2132,10 @@ pub(crate) mod test_virtual_fs {
                         "Simulated upload I/O error".to_owned(),
                     ));
                 }
-                if exclusive
-                    && guard
-                        .hosts
-                        .get(&remote_dst.target)
-                        .is_some_and(|t| t.nodes.contains_key(&remote_dst.path))
+                if guard
+                    .hosts
+                    .get(&remote_dst.target)
+                    .is_some_and(|t| t.nodes.contains_key(&remote_dst.path))
                 {
                     return Err(RemoteFsError::Message("File exists".to_owned()));
                 }
@@ -1939,6 +2196,7 @@ pub(crate) mod test_virtual_fs {
             remote_src: &RemotePath,
             local_dst: &Path,
             _known_size: Option<u64>,
+            local_mtime: Option<u32>,
             is_cancelled: &(dyn Fn() -> bool + Send + Sync),
             on_progress: &mut dyn FnMut(u64),
         ) -> Result<u64, RemoteFsError> {
@@ -1984,6 +2242,11 @@ pub(crate) mod test_virtual_fs {
                 {
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
+            }
+            if let Some(mtime_secs) = local_mtime {
+                let _ = file.set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(mtime_secs)),
+                );
             }
             Ok(data.len() as u64)
         }
@@ -2078,7 +2341,7 @@ pub(crate) mod test_virtual_fs {
             &self,
             src: &RemotePath,
             dst: &RemotePath,
-            _total_bytes: u64,
+            _known_size: Option<u64>,
             dst_attrs: SftpAttrs,
             is_cancelled: &(dyn Fn() -> bool + Send + Sync),
             on_progress: &mut dyn FnMut(u64),
@@ -3228,6 +3491,74 @@ mod tests {
             !vfs.list_paths(&host_b)
                 .iter()
                 .any(|p| p.contains(".zeropane-stage"))
+        );
+    }
+
+    #[test]
+    fn download_strips_special_permission_bits_and_preserves_dir_mtime() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let local = TestDir::new("remote-ops-strip-suid");
+        let vfs = VirtualRemoteFs::new();
+        let zip_cache = Mutex::new(ZipIndexCache::default());
+        let host = SshTarget::new("alpha");
+        vfs.add_host(host.clone(), "/src");
+
+        let remote_dir = RemotePath::new(host.clone(), "/src/bundle");
+        let remote_bin = remote_dir.join("tool");
+        let target_mtime_secs: u32 = 1_700_000_000;
+        vfs.put_dir_with_meta(&remote_dir, 0o2755, Some(target_mtime_secs));
+        vfs.put_file(
+            &remote_bin,
+            b"#!/bin/sh\necho hi\n",
+            0o4755,
+            Some(target_mtime_secs),
+        );
+
+        let control = TransferControl::new();
+        let outcome = execute_location_transfer_with_progress(
+            &vfs,
+            &zip_cache,
+            TransferKind::Copy,
+            &Location::Ssh(remote_dir),
+            &Location::Local(local.path().to_path_buf()),
+            None,
+            &control,
+            |_| {},
+        );
+        assert!(
+            matches!(outcome, OpOutcome::Transferred { .. }),
+            "{outcome:?}"
+        );
+
+        let downloaded_dir = local.join("bundle");
+        let downloaded_bin = downloaded_dir.join("tool");
+
+        let bin_mode = fs::metadata(&downloaded_bin)
+            .expect("stat downloaded tool")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            bin_mode, 0o755,
+            "setuid/setgid/sticky bits must be stripped on downloaded files"
+        );
+
+        let dir_meta = fs::metadata(&downloaded_dir).expect("stat downloaded dir");
+        assert_eq!(
+            dir_meta.permissions().mode() & 0o7000,
+            0,
+            "special bits must be stripped on downloaded directories"
+        );
+        let dir_mtime = dir_meta
+            .modified()
+            .expect("dir mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("since epoch")
+            .as_secs();
+        assert!(
+            dir_mtime.abs_diff(u64::from(target_mtime_secs)) <= 2,
+            "downloaded directory mtime should be preserved after children are populated"
         );
     }
 }
