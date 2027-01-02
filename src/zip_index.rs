@@ -98,7 +98,7 @@ pub(crate) struct ZipIndexSummary {
     pub truncated: bool,
     pub cd_capped: bool,
     /// Offset delta applied when an SFX stub precedes the ZIP payload (`0` for standard `.zip`).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub sfx_delta: u64,
 }
 
@@ -123,8 +123,7 @@ struct ZipCentralDirectorySpec {
 #[must_use]
 pub(crate) fn inspect_zip_precheck(path: &Path) -> Option<ZipPrecheck> {
     let mut file = File::open(path).ok()?;
-    let summary =
-        read_zip_central_directory_with_limits(&mut file, 0, DEFAULT_CD_MAX_BYTES).ok()?;
+    let summary = read_zip_central_directory_ordered(&mut file, 0, DEFAULT_CD_MAX_BYTES).ok()?;
     Some(ZipPrecheck {
         is_empty: summary.total_entries == 0,
         has_encrypted: summary.has_encrypted,
@@ -175,6 +174,7 @@ fn read_zip_central_directory_from_spec(
             has_encrypted: false,
             truncated: false,
             cd_capped: false,
+            #[cfg(test)]
             sfx_delta: 0,
         });
     }
@@ -332,6 +332,7 @@ fn read_zip_central_directory_from_spec(
         has_encrypted,
         truncated,
         cd_capped,
+        #[cfg(test)]
         sfx_delta,
     })
 }
