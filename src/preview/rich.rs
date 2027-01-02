@@ -106,6 +106,18 @@ fn read_bounded_utf8_text(
     now: SystemTime,
     allow_thumbnail_fallback: bool,
 ) -> BoundedUtf8Outcome {
+    if super::is_non_regular_special_file(path) {
+        return BoundedUtf8Outcome::Fallback(Box::new(load_metadata_outcome(
+            path,
+            EntryKind::File,
+            "Special file",
+            home_dir,
+            now,
+            Some("Special files (pipes, sockets, or devices) cannot be previewed.".to_owned()),
+            false,
+        )));
+    }
+
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) => {
@@ -432,34 +444,38 @@ fn build_rich_outcome_from_source(
     }
 }
 
-/// Reads up to `TEXT_PREVIEW_MAX_BYTES` from a Markdown file and discovers bounded local images.
+/// Reads up to `TEXT_PREVIEW_MAX_BYTES` from a local text/rich-format file and builds the
+/// corresponding [`PreviewOutcome`] via [`build_rich_outcome_from_source`].
 #[must_use]
-pub(super) fn load_markdown_preview(
+pub(super) fn load_local_rich_preview(
     path: &Path,
-    kind_label: &'static str,
+    classified: PreviewKind,
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
-    match read_bounded_utf8_text(path, kind_label, home_dir, now, false) {
+    let kind_label = classified.label();
+    let allow_thumbnail_fallback =
+        matches!(classified, PreviewKind::PlainText { .. }) && !is_thumbnail_skipped(path);
+    match read_bounded_utf8_text(path, kind_label, home_dir, now, allow_thumbnail_fallback) {
         BoundedUtf8Outcome::Fallback(outcome) => *outcome,
         BoundedUtf8Outcome::Text {
             source,
             total_bytes,
             truncated,
         } => {
-            let local_images = extract_local_markdown_images(path.parent(), &source);
-            let shown_bytes = source.len();
-            PreviewOutcome::new(
-                path,
+            let local_images = if matches!(classified, PreviewKind::Markdown { .. }) {
+                extract_local_markdown_images(path.parent(), &source)
+            } else {
+                Vec::new()
+            };
+            build_rich_outcome_from_source(
+                Location::Local(path.to_path_buf()),
+                classified,
                 kind_label,
-                Some(total_bytes),
-                PreviewPayload::Markdown(MarkdownLoaded {
-                    source: Arc::from(source),
-                    total_bytes,
-                    shown_bytes,
-                    truncated,
-                    local_images,
-                }),
+                source,
+                total_bytes,
+                truncated,
+                local_images,
             )
         }
     }
@@ -612,155 +628,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
-    }
-}
-
-/// Reads up to `TEXT_PREVIEW_MAX_BYTES` from a standalone Mermaid file off the UI thread.
-#[must_use]
-pub(super) fn load_mermaid_preview(
-    path: &Path,
-    kind_label: &'static str,
-    home_dir: Option<&Path>,
-    now: SystemTime,
-) -> PreviewOutcome {
-    match read_bounded_utf8_text(path, kind_label, home_dir, now, false) {
-        BoundedUtf8Outcome::Fallback(outcome) => *outcome,
-        BoundedUtf8Outcome::Text {
-            source,
-            total_bytes,
-            truncated,
-        } => {
-            let shown_bytes = source.len();
-            PreviewOutcome::new(
-                path,
-                kind_label,
-                Some(total_bytes),
-                PreviewPayload::Mermaid(MermaidLoaded {
-                    source: Arc::from(source),
-                    total_bytes,
-                    shown_bytes,
-                    truncated,
-                }),
-            )
-        }
-    }
-}
-
-/// Reads and parses up to `TEXT_PREVIEW_MAX_BYTES` from a `.diff` / `.patch` file off the UI thread.
-///
-/// Falls back cleanly to syntax-highlighted text when the file parses to zero diff entries.
-#[must_use]
-pub(super) fn load_diff_preview(
-    path: &Path,
-    kind_label: &'static str,
-    home_dir: Option<&Path>,
-    now: SystemTime,
-) -> PreviewOutcome {
-    match read_bounded_utf8_text(path, kind_label, home_dir, now, false) {
-        BoundedUtf8Outcome::Fallback(outcome) => *outcome,
-        BoundedUtf8Outcome::Text {
-            source,
-            total_bytes,
-            truncated,
-        } => {
-            let files = diff::parse(&source);
-            if files.is_empty() {
-                let lang = Lang::from_name("diff").unwrap_or(Lang::PLAIN);
-                let preview = highlight_text_source(&source, lang, total_bytes, truncated);
-                return PreviewOutcome::new(
-                    path,
-                    kind_label,
-                    Some(total_bytes),
-                    PreviewPayload::Text(preview),
-                );
-            }
-            let file_count = files.len();
-            let (additions, deletions) = count_diff_lines(&files);
-            let shown_bytes = source.len();
-            PreviewOutcome::new(
-                path,
-                kind_label,
-                Some(total_bytes),
-                PreviewPayload::Diff(Box::new(DiffLoaded {
-                    files,
-                    file_count,
-                    additions,
-                    deletions,
-                    total_bytes,
-                    shown_bytes,
-                    truncated,
-                })),
-            )
-        }
-    }
-}
-
-fn build_ansi_log_outcome(
-    path: &Path,
-    kind_label: &str,
-    source: &str,
-    total_bytes: u64,
-    truncated: bool,
-) -> PreviewOutcome {
-    PreviewOutcome::new(
-        path,
-        kind_label,
-        Some(total_bytes),
-        PreviewPayload::AnsiLog(Box::new(AnsiLogLoaded {
-            log: AnsiLog::parse(source),
-            total_bytes,
-            shown_bytes: source.len(),
-            truncated,
-        })),
-    )
-}
-
-/// Reads and parses up to `TEXT_PREVIEW_MAX_BYTES` from an ANSI-colored log file off the UI thread.
-#[must_use]
-pub(super) fn load_ansi_log_preview(
-    path: &Path,
-    kind_label: &'static str,
-    home_dir: Option<&Path>,
-    now: SystemTime,
-) -> PreviewOutcome {
-    match read_bounded_utf8_text(path, kind_label, home_dir, now, false) {
-        BoundedUtf8Outcome::Fallback(outcome) => *outcome,
-        BoundedUtf8Outcome::Text {
-            source,
-            total_bytes,
-            truncated,
-        } => build_ansi_log_outcome(path, kind_label, &source, total_bytes, truncated),
-    }
-}
-
-/// Reads up to `TEXT_PREVIEW_MAX_BYTES` from `path`, falling back to binary metadata if needed.
-#[must_use]
-pub(super) fn load_text_or_binary_preview(
-    path: &Path,
-    lang: Lang,
-    kind_label: &'static str,
-    home_dir: Option<&Path>,
-    now: SystemTime,
-) -> PreviewOutcome {
-    let allow_thumbnail_fallback = lang == Lang::PLAIN && !is_thumbnail_skipped(path);
-    match read_bounded_utf8_text(path, kind_label, home_dir, now, allow_thumbnail_fallback) {
-        BoundedUtf8Outcome::Fallback(outcome) => *outcome,
-        BoundedUtf8Outcome::Text {
-            source,
-            total_bytes,
-            truncated,
-        } => {
-            if lang == Lang::PLAIN && contains_ansi_csi(&source) {
-                return build_ansi_log_outcome(path, "ANSI log", &source, total_bytes, truncated);
-            }
-            let preview = highlight_text_source(&source, lang, total_bytes, truncated);
-            PreviewOutcome::new(
-                path,
-                kind_label,
-                Some(total_bytes),
-                PreviewPayload::Text(preview),
-            )
-        }
     }
 }
 

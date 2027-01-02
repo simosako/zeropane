@@ -37,8 +37,7 @@ use crate::ssh::session::{RemoteFsBackend, RemoteFsError};
 
 use media::{load_image_handoff, load_media_preview, load_pdf_preview};
 use rich::{
-    build_remote_text_outcome, build_zip_text_outcome, load_ansi_log_preview, load_diff_preview,
-    load_markdown_preview, load_mermaid_preview, load_text_or_binary_preview, write_diff_summary,
+    build_remote_text_outcome, build_zip_text_outcome, load_local_rich_preview, write_diff_summary,
 };
 use zip::load_zip_preview;
 
@@ -610,6 +609,8 @@ impl MediaPreview {
     }
 
     /// Returns the known positive clip duration in seconds, preferring live player metadata.
+    ///
+    /// Clamped to `f32::MAX` so slider range casts in UI rendering can never produce `f32::INFINITY`.
     #[must_use]
     pub fn effective_duration(&self) -> Option<f64> {
         self.player
@@ -617,6 +618,7 @@ impl MediaPreview {
             .and_then(Player::duration)
             .or(self.duration)
             .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| d.min(f64::from(f32::MAX)))
     }
 
     /// Returns the upright video display dimensions `(width, height)` when available.
@@ -1098,7 +1100,7 @@ pub fn build_zip_metadata(
     let note = if node.is_some_and(|n| n.encrypted) {
         Some("Encrypted ZIP entry (metadata only; no archive payload decompressed).".to_owned())
     } else if let Some(n) = node.filter(|n| !n.is_dir && !matches!(n.compression_method, 0 | 8)) {
-        let method = crate::zip_fs::compression_method_label(n.compression_method);
+        let method = crate::zip_index::compression_method_name(n.compression_method);
         Some(format!(
             "Unsupported ZIP compression method ({method}) — metadata only."
         ))
@@ -1137,7 +1139,7 @@ pub(crate) fn build_zip_metadata_with_note(
         None => "--".to_owned(),
     };
     let packed_label = node.filter(|n| !n.is_dir).map(|n| {
-        let method = crate::zip_fs::compression_method_label(n.compression_method);
+        let method = crate::zip_index::compression_method_name(n.compression_method);
         let packed = zfs::format_bytes(n.compressed_size);
         if n.encrypted {
             format!("{packed} ({method} • Encrypted)")
@@ -1687,6 +1689,15 @@ pub fn load_remote_preview(
     }
 }
 
+/// Maximum file size for automatic local image Quick Look previews (`64 MiB`).
+pub const LOCAL_IMAGE_PREVIEW_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Returns `true` when `path` resolves to a non-regular special file (FIFO, Unix socket, char or
+/// block device) whose `File::open` could block indefinitely or behave unexpectedly.
+pub(super) fn is_non_regular_special_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
+}
+
 /// Runs off the UI thread to build the preview outcome for a selected entry.
 #[must_use]
 pub fn load_preview(
@@ -1695,25 +1706,27 @@ pub fn load_preview(
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
+    if entry_kind == EntryKind::File && is_non_regular_special_file(path) {
+        return load_metadata_outcome(
+            path,
+            EntryKind::File,
+            "Special file",
+            home_dir,
+            now,
+            Some("Special files (pipes, sockets, or devices) cannot be previewed.".to_owned()),
+            false,
+        );
+    }
+
     let classified = classify_path(path, entry_kind);
 
     match classified {
-        PreviewKind::Code { lang, kind_label } => {
-            load_text_or_binary_preview(path, lang, kind_label, home_dir, now)
-        }
-        PreviewKind::Markdown { kind_label } => {
-            load_markdown_preview(path, kind_label, home_dir, now)
-        }
-        PreviewKind::Mermaid { kind_label } => {
-            load_mermaid_preview(path, kind_label, home_dir, now)
-        }
-        PreviewKind::Diff { kind_label } => load_diff_preview(path, kind_label, home_dir, now),
-        PreviewKind::AnsiLog { kind_label } => {
-            load_ansi_log_preview(path, kind_label, home_dir, now)
-        }
-        PreviewKind::PlainText { kind_label } => {
-            load_text_or_binary_preview(path, Lang::PLAIN, kind_label, home_dir, now)
-        }
+        PreviewKind::Code { .. }
+        | PreviewKind::Markdown { .. }
+        | PreviewKind::Mermaid { .. }
+        | PreviewKind::Diff { .. }
+        | PreviewKind::AnsiLog { .. }
+        | PreviewKind::PlainText { .. } => load_local_rich_preview(path, classified, home_dir, now),
         PreviewKind::Image { kind_label } => load_image_handoff(path, kind_label, home_dir, now),
         PreviewKind::Pdf { kind_label } => load_pdf_preview(path, kind_label, home_dir, now),
         PreviewKind::Video { kind_label } | PreviewKind::Audio { kind_label } => {
@@ -1841,7 +1854,7 @@ fn load_file_metadata(
     };
 
     let modified_label = zfs::format_modified(metadata.modified().ok(), now);
-    let permissions_label = format_posix_permissions(metadata.permissions().mode());
+    let permissions_label = zfs::format_posix_permissions(metadata.permissions().mode());
     let item_count_label = match entry_kind {
         EntryKind::Directory | EntryKind::Parent => count_directory_items_bounded(path),
         EntryKind::AppBundle | EntryKind::File => None,
@@ -1909,21 +1922,6 @@ fn count_directory_items_bounded(dir: &Path) -> Option<String> {
         }
     }
     Some(format_item_count(count as u64))
-}
-
-/// Formats UNIX permission bits as `rwxr-xr-x (0755)`.
-#[must_use]
-fn format_posix_permissions(mode: u32) -> String {
-    let bits = mode & 0o777;
-    let mut text = String::with_capacity(16);
-    for shift in [6, 3, 0] {
-        let triad = (bits >> shift) & 0o7;
-        text.push(if triad & 0o4 != 0 { 'r' } else { '-' });
-        text.push(if triad & 0o2 != 0 { 'w' } else { '-' });
-        text.push(if triad & 0o1 != 0 { 'x' } else { '-' });
-    }
-    let _ = write!(&mut text, " ({bits:04o})");
-    text
 }
 
 fn format_read_error(path: &Path, err: &std::io::Error) -> String {
