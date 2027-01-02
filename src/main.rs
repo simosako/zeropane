@@ -8,6 +8,7 @@ mod editor;
 mod finder;
 mod fs;
 mod location;
+mod macos_app;
 mod macos_clone;
 mod macos_ql_thumb;
 mod menu;

@@ -1,14 +1,13 @@
 //! Lightweight macOS Finder integration helpers: plain-text POSIX path formatting and
 //! off-UI-thread `/usr/bin/open` / `/usr/bin/open -R` launching.
 
-#[cfg(test)]
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::fs::entry_display_name;
+use crate::macos_app;
 
 /// Maximum number of entries passed directly to `/usr/bin/open -R` in one batch.
 ///
@@ -77,7 +76,6 @@ pub fn format_paths_for_clipboard(paths: &[PathBuf]) -> String {
 }
 
 /// Builds the argument vector for `/usr/bin/open` to reveal `paths` in macOS Finder (`-R`).
-#[cfg(test)]
 #[must_use]
 fn build_reveal_args(paths: &[PathBuf]) -> Vec<OsString> {
     let mut args = Vec::with_capacity(paths.len() + 1);
@@ -89,29 +87,28 @@ fn build_reveal_args(paths: &[PathBuf]) -> Vec<OsString> {
 }
 
 /// Builds the argument vector for `/usr/bin/open` to open directory `dir` in macOS Finder.
-#[cfg(test)]
 #[must_use]
 fn build_open_dir_args(dir: &Path) -> Vec<OsString> {
     vec![dir.as_os_str().to_os_string()]
 }
 
-/// Validates that `paths` is non-empty and that every entry exists on disk (using
-/// `symlink_metadata` so dangling symlinks remain revealable in Finder).
+/// Validates that `paths` is non-empty and that every entry is an absolute existing path on disk
+/// (using `symlink_metadata` so dangling symlinks remain revealable in Finder).
 fn validate_reveal_targets(paths: &[PathBuf]) -> Result<(), FinderLaunchError> {
     if paths.is_empty() {
         return Err(FinderLaunchError::NoTargets);
     }
     for path in paths {
-        if fs::symlink_metadata(path).is_err() {
+        if !path.is_absolute() || fs::symlink_metadata(path).is_err() {
             return Err(FinderLaunchError::PathNotFound { path: path.clone() });
         }
     }
     Ok(())
 }
 
-/// Validates that `dir` exists and is a directory before opening it in Finder.
+/// Validates that `dir` is an absolute existing directory before opening it in Finder.
 fn validate_open_dir_target(dir: &Path) -> Result<(), FinderLaunchError> {
-    if !dir.is_dir() {
+    if !dir.is_absolute() || !dir.is_dir() {
         return Err(FinderLaunchError::DirNotFound {
             dir: dir.to_path_buf(),
         });
@@ -119,43 +116,18 @@ fn validate_open_dir_target(dir: &Path) -> Result<(), FinderLaunchError> {
     Ok(())
 }
 
-fn run_open_command(cmd: &mut Command) -> Result<(), FinderLaunchError> {
-    let output = cmd
-        .output()
-        .map_err(|err| FinderLaunchError::LaunchFailed {
-            detail: err.to_string(),
-        })?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map_or_else(
-                || format!("exit status {}", output.status),
-                ToOwned::to_owned,
-            );
-        Err(FinderLaunchError::LaunchFailed { detail })
-    }
-}
-
 /// Reveals `paths` in macOS Finder via `/usr/bin/open -R`. Intended to run off the UI thread.
 pub fn reveal_in_finder(paths: &[PathBuf]) -> Result<(), FinderLaunchError> {
     validate_reveal_targets(paths)?;
-    let mut cmd = Command::new("/usr/bin/open");
-    cmd.arg("-R").args(paths);
-    run_open_command(&mut cmd)
+    let args = build_reveal_args(paths);
+    macos_app::run_open_command(&args).map_err(|detail| FinderLaunchError::LaunchFailed { detail })
 }
 
 /// Opens `dir` in macOS Finder via `/usr/bin/open`. Intended to run off the UI thread.
 pub fn open_dir_in_finder(dir: &Path) -> Result<(), FinderLaunchError> {
     validate_open_dir_target(dir)?;
-    let mut cmd = Command::new("/usr/bin/open");
-    cmd.arg(dir);
-    run_open_command(&mut cmd)
+    let args = build_open_dir_args(dir);
+    macos_app::run_open_command(&args).map_err(|detail| FinderLaunchError::LaunchFailed { detail })
 }
 
 #[cfg(test)]
