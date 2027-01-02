@@ -414,20 +414,12 @@ impl AppState {
         };
         let generation = self.pane(side).load_gen;
         let backend = Arc::clone(&self.ssh_backend);
-        let entry_for_cb = entry.clone();
 
         if let Some(handle) = self.app_handle.clone() {
             let _ = rune::task::spawn("zeropane ssh stat symlink", move || {
                 let outcome = backend.stat_follow(&remote);
                 handle.update_if(move |state, tx| {
-                    state.finish_remote_symlink_activation(
-                        side,
-                        generation,
-                        entry_for_cb,
-                        outcome,
-                        tx,
-                    );
-                    true
+                    state.finish_remote_symlink_activation(side, generation, entry, outcome, tx)
                 });
             });
             return;
@@ -436,7 +428,7 @@ impl AppState {
         #[cfg(test)]
         if self.sync_remote_backend {
             let outcome = backend.stat_follow(&remote);
-            self.finish_remote_symlink_activation(side, generation, entry, outcome, tx);
+            let _ = self.finish_remote_symlink_activation(side, generation, entry, outcome, tx);
         }
         #[cfg(not(test))]
         let _ = tx;
@@ -449,9 +441,9 @@ impl AppState {
         entry: DirEntry,
         outcome: Result<RemoteStatKind, String>,
         tx: &mut Tx,
-    ) {
+    ) -> bool {
         if self.pane(side).load_gen != generation {
-            return;
+            return false;
         }
         match outcome {
             Ok(RemoteStatKind::Directory) => {
@@ -495,6 +487,7 @@ impl AppState {
                 ));
             }
         }
+        true
     }
 
     /// Cancels any previous in-flight directory load on `side` and installs a fresh cancel flag.
@@ -518,16 +511,73 @@ impl AppState {
         self.pending_ssh_connect = [None, None];
     }
 
-    /// Reconciles active SSH sessions with `left.cwd` and `right.cwd`.
+    /// Reconciles active SSH sessions with both panes plus any in-flight remote operations,
+    /// queued transfer steps, conflict/delete prompts, or remote previews.
     ///
     /// Because opposite-pane Quick Look overlays `self.preview` without clearing the shadowed
     /// pane's `PaneState.cwd`, a remote pane covered by Quick Look stays connected automatically.
-    /// Any cached SSH target referenced by neither pane is terminated promptly.
+    /// Any cached SSH target unreferenced by both panes and active background work is terminated
+    /// promptly.
     pub fn reconcile_ssh_sessions(&self) {
-        let left_target = self.left.ssh_target();
-        let right_target = self.right.ssh_target();
+        let mut keep: Vec<&SshTarget> = Vec::with_capacity(4);
+        if let Some(t) = self.left.ssh_target() {
+            keep.push(t);
+        }
+        if let Some(t) = self.right.ssh_target() {
+            keep.push(t);
+        }
+        if let Some(op) = self.active_op.as_ref() {
+            if let Some(step) = op.active_step.as_ref() {
+                if let Some(r) = step.src.as_ssh() {
+                    keep.push(&r.target);
+                }
+                if let Some(r) = step.dst_dir.as_ssh() {
+                    keep.push(&r.target);
+                }
+            }
+            for queued in &op.remaining {
+                if let Some(r) = queued.item.src.as_ssh() {
+                    keep.push(&r.target);
+                }
+                if let Some(r) = queued.item.dst_dir.as_ssh() {
+                    keep.push(&r.target);
+                }
+            }
+        }
+        if let Some(conflict) = self.pending_conflict.as_ref() {
+            if let Some(r) = conflict.info.src.as_ssh() {
+                keep.push(&r.target);
+            }
+            if let Some(r) = conflict.info.dst_dir.as_ssh() {
+                keep.push(&r.target);
+            }
+            for queued in &conflict.remaining {
+                if let Some(r) = queued.item.src.as_ssh() {
+                    keep.push(&r.target);
+                }
+                if let Some(r) = queued.item.dst_dir.as_ssh() {
+                    keep.push(&r.target);
+                }
+            }
+        }
+        if let Some(del) = self.pending_remote_delete.as_ref() {
+            for target in &del.targets {
+                keep.push(&target.target);
+            }
+        }
+        if let Some(pending) = self.pending_remote_preview.as_ref()
+            && let Some(r) = pending.entry.path.as_ssh()
+        {
+            keep.push(&r.target);
+        }
+        if let Some(preview) = self.preview.as_ref()
+            && let Some(r) = preview.source_path.as_ssh()
+        {
+            keep.push(&r.target);
+        }
+
         for active in self.ssh_backend.active_targets() {
-            if left_target != Some(&active) && right_target != Some(&active) {
+            if !keep.contains(&&active) {
                 let _ = self.ssh_backend.disconnect(&active);
             }
         }

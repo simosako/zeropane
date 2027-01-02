@@ -1170,13 +1170,7 @@ fn remote_in_memory_image_bytes_decode_raster_svg_and_fallback_on_corrupt_bytes(
     };
     rt.update(|s, tx| assert!(s.apply_preview_outcome(bad_outcome, tx)));
     if let Some(PreviewContent::Image(img)) = rt.state.preview.as_ref().map(|p| &p.content) {
-        let start = std::time::Instant::now();
-        while !img.image.is_ready()
-            && img.image.error().is_none()
-            && start.elapsed() < Duration::from_secs(2)
-        {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        crate::test_support::wait_for_image_settled(&img.image);
     }
     let _ = rt.state.poll_image_readiness();
     assert!(matches!(

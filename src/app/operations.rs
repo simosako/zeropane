@@ -163,7 +163,6 @@ impl LiveOpProgress {
     pub fn item_percent(&self) -> Option<u8> {
         let total = self.bytes_total.filter(|&t| t > 0)?;
         let done = self.bytes_done.min(total);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Some(
             ((done as f64 / total as f64) * 100.0)
                 .round()
@@ -185,17 +184,14 @@ impl LiveOpProgress {
         {
             let total = self.bytes_total.filter(|&t| t > 0)?;
             let done = self.bytes_done.min(total);
-            #[allow(clippy::cast_possible_truncation)]
             return Some((done as f64 / total as f64).clamp(0.0, 1.0) as f32);
         }
 
         let done_items = self.current_item.saturating_sub(1);
         if let Some(total) = self.bytes_total.filter(|&t| t > 0) {
             let item_frac = (self.bytes_done.min(total) as f64 / total as f64).clamp(0.0, 1.0);
-            #[allow(clippy::cast_possible_truncation)]
             Some(((done_items as f64 + item_frac) / self.total_items as f64).clamp(0.0, 1.0) as f32)
         } else if done_items > 0 {
-            #[allow(clippy::cast_possible_truncation)]
             Some((done_items as f64 / self.total_items as f64).clamp(0.0, 1.0) as f32)
         } else {
             None
@@ -539,6 +535,9 @@ impl AppState {
     /// operating on all multi-selected entries (or the focused entry) in display order across any
     /// combination of local, remote SSH, and read-only virtual `.zip` (Copy-only) source panes.
     pub fn trigger_cross_pane_transfer(&mut self, kind: TransferKind, tx: &mut Tx) {
+        if self.window_closed {
+            return;
+        }
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
@@ -651,7 +650,7 @@ impl AppState {
             return;
         };
 
-        let _ = rune::task::spawn("zeropane compress", move || {
+        self.spawn_op_worker("zeropane compress", move || {
             let mut emit = make_progress_emitter(&handle, op_id, &worker_control, started_at);
             let outcome = archive::compress_entries_with_progress(
                 &sources,
@@ -738,7 +737,7 @@ impl AppState {
             return;
         };
 
-        let _ = rune::task::spawn("zeropane extract", move || {
+        self.spawn_op_worker("zeropane extract", move || {
             let mut emit = make_progress_emitter(&handle, op_id, &worker_control, started_at);
             let outcome =
                 archive::extract_archive_with_progress(&archive_path, &worker_control, |snap| {
@@ -754,6 +753,9 @@ impl AppState {
     /// Moves the active pane's selected local entries to the macOS Trash, or opens the inline
     /// permanent-delete confirmation banner when the active pane is a remote SSH pane (`F8` / `⌘⌫`).
     pub fn trigger_trash_selected(&mut self, tx: &mut Tx) {
+        if self.window_closed {
+            return;
+        }
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
@@ -808,7 +810,7 @@ impl AppState {
                 return;
             };
 
-            let _ = rune::task::spawn("zeropane trash", move || {
+            self.spawn_op_worker("zeropane trash", move || {
                 let outcome = ops::trash_entry(&path);
                 handle.update_if(move |state, tx| {
                     state.finish_op_outcome(outcome, tx);
@@ -830,7 +832,7 @@ impl AppState {
             return;
         };
 
-        let _ = rune::task::spawn("zeropane trash batch", move || {
+        self.spawn_op_worker("zeropane trash batch", move || {
             let outcome = ops::trash_entries(&paths);
             handle.update_if(move |state, tx| {
                 state.finish_op_outcome(outcome, tx);
@@ -912,7 +914,7 @@ impl AppState {
         let Some(handle) = self.app_handle.clone() else {
             return;
         };
-        let _ = rune::task::spawn("zeropane remote delete", move || {
+        self.spawn_op_worker("zeropane remote delete", move || {
             let mut emit = make_progress_emitter(&handle, op_id, &worker_control, started_at);
             let outcome = remote_ops::delete_remote_entries_with_progress(
                 backend.as_ref(),
@@ -940,6 +942,9 @@ impl AppState {
     /// in-memory clipboard for remote SSH and virtual `.zip` panes (clearing stale macOS file URLs
     /// via plain text copy so precedence stays deterministic with zero polling).
     pub fn copy_selected_to_clipboard(&mut self, tx: &mut Tx) {
+        if self.window_closed {
+            return;
+        }
         self.clear_type_ahead();
         let Some(targets) = self.active_action_targets_or_notice("copy", "No item selected") else {
             return;
@@ -1032,6 +1037,9 @@ impl AppState {
     /// in-memory remote clipboard when no local file URLs are present) and copies (`⌘V`) or moves
     /// (`⌥⌘V`) them into the active local or remote pane's current directory.
     pub fn paste_from_clipboard(&mut self, kind: TransferKind, tx: &mut Tx) {
+        if self.window_closed {
+            return;
+        }
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
@@ -1248,6 +1256,9 @@ impl AppState {
     }
 
     fn trigger_history(&mut self, direction: UndoDirection, tx: &mut Tx) {
+        if self.window_closed {
+            return;
+        }
         self.clear_type_ahead();
         if !self.ensure_not_busy() {
             return;
@@ -1281,13 +1292,18 @@ impl AppState {
             UndoDirection::Undo => "zeropane undo",
             UndoDirection::Redo => "zeropane redo",
         };
-        let _ = rune::task::spawn(task_name, move || {
+        let entry_fallback = entry.clone();
+        if let Err(err) = rune::task::spawn(task_name, move || {
             let outcome = ops::execute_history_entry(direction, &entry);
             handle.update_if(move |state, tx| {
                 state.finish_history_outcome(direction, entry, outcome, tx);
                 true
             });
-        });
+        }) {
+            self.active_op = None;
+            self.restore_source_history(direction, entry_fallback);
+            self.status_notice = Some(format!("Could not start background task: {err}"));
+        }
     }
 
     /// Applies the outcome of an off-thread undo or redo operation, updating stacks, refreshing
@@ -1604,7 +1620,7 @@ impl AppState {
                 dst,
                 overwritten,
             } => {
-                if dst.is_local() && (src.is_local() || src.is_zip()) {
+                if src.is_local() || dst.is_local() {
                     self.clear_redo_history();
                 }
                 let dst_name = dst.display_name();
@@ -1758,6 +1774,7 @@ impl AppState {
             }
         }
         self.sync_standard_undo_menu();
+        self.reconcile_ssh_sessions();
         self.flush_deferred_watch_refresh(tx);
     }
 
@@ -1957,7 +1974,7 @@ impl AppState {
             TransferKind::Copy => "zeropane copy",
             TransferKind::Move => "zeropane move",
         };
-        let _ = rune::task::spawn(task_name, move || {
+        self.spawn_op_worker(task_name, move || {
             let mut emit = make_progress_emitter(&handle, op_id, &worker_control, batch_started_at);
             let outcome = remote_ops::execute_location_transfer_with_progress(
                 backend.as_ref(),
@@ -2093,6 +2110,9 @@ impl AppState {
                     tx,
                 );
             } else if let Some(updated_cwd) = rewrite_location_prefix(&cwd, old_path, new_path) {
+                if let Some(local) = updated_cwd.as_local_path() {
+                    self.last_local_dirs[pane_side_index(side)] = local.to_path_buf();
+                }
                 let pane = self.pane_mut(side);
                 pane.cwd = updated_cwd;
                 pane.canonical_cwd = None;
@@ -2141,8 +2161,8 @@ fn same_location_dir(a: &Location, b: &Location) -> bool {
 fn location_is_same_or_descendant(candidate: &Location, ancestor: &Location) -> bool {
     match (candidate, ancestor) {
         (Location::Local(c), Location::Local(a)) => path_is_same_or_descendant(c, a),
-        (Location::Ssh(c), Location::Ssh(a)) => c.is_same_or_descendant_of(a),
-        _ => false,
+        (Location::Zip(zip), Location::Local(a)) => path_is_same_or_descendant(&zip.archive, a),
+        _ => candidate.is_same_or_descendant_of(ancestor),
     }
 }
 
@@ -2155,10 +2175,15 @@ fn rewrite_location_prefix(
         (Location::Local(c), Location::Local(old), Location::Local(new)) => {
             rewrite_path_prefix(c, old, new).map(Location::Local)
         }
-        (Location::Ssh(c), Location::Ssh(old), Location::Ssh(new)) => {
-            c.rewrite_prefix(old, new).map(Location::Ssh)
+        (Location::Zip(zip), Location::Local(old), Location::Local(new)) => {
+            rewrite_path_prefix(&zip.archive, old, new).map(|archive| {
+                Location::Zip(ZipPath {
+                    archive,
+                    inner_path: zip.inner_path.clone(),
+                })
+            })
         }
-        _ => None,
+        _ => candidate.rewrite_prefix(old_prefix, new_prefix),
     }
 }
 

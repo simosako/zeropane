@@ -982,22 +982,19 @@ fn zip_quick_look_debounces_loads_code_markdown_image_cancels_and_settles_with_z
     if let Some(pending) = rt.state.pending_zip_preview.as_mut() {
         pending.due_at = Instant::now() - std::time::Duration::from_millis(1);
     }
-    let deadline = Instant::now() + std::time::Duration::from_secs(2);
-    while Instant::now() < deadline {
-        let mut changed = false;
-        rt.update(|s, tx| {
-            changed = s.poll(0.0, tx);
-        });
-        if matches!(
-            rt.state.preview.as_ref().map(|p| &p.content),
-            Some(PreviewContent::Markdown(_))
-        ) {
-            break;
-        }
-        if !changed {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
+    crate::test_support::wait_until(
+        std::time::Duration::from_secs(2),
+        "zip Markdown preview delivery",
+        || {
+            rt.update(|s, tx| {
+                let _ = s.poll(0.0, tx);
+            });
+            matches!(
+                rt.state.preview.as_ref().map(|p| &p.content),
+                Some(PreviewContent::Markdown(_))
+            )
+        },
+    );
 
     match rt.state.preview.as_ref().map(|p| &p.content) {
         Some(PreviewContent::Markdown(md)) => {
@@ -1035,19 +1032,19 @@ fn zip_quick_look_debounces_loads_code_markdown_image_cancels_and_settles_with_z
     if let Some(pending) = rt.state.pending_zip_preview.as_mut() {
         pending.due_at = Instant::now() - std::time::Duration::from_millis(1);
     }
-    let deadline = Instant::now() + std::time::Duration::from_secs(2);
-    while Instant::now() < deadline {
-        rt.update(|s, tx| {
-            let _ = s.poll(0.0, tx);
-        });
-        if matches!(
-            rt.state.preview.as_ref().map(|p| &p.content),
-            Some(PreviewContent::Image(_))
-        ) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    crate::test_support::wait_until(
+        std::time::Duration::from_secs(2),
+        "zip PNG image preview delivery",
+        || {
+            rt.update(|s, tx| {
+                let _ = s.poll(0.0, tx);
+            });
+            matches!(
+                rt.state.preview.as_ref().map(|p| &p.content),
+                Some(PreviewContent::Image(_))
+            )
+        },
+    );
     assert!(matches!(
         rt.state.preview.as_ref().map(|p| &p.content),
         Some(PreviewContent::Image(_))
@@ -1420,5 +1417,54 @@ fn zip_in_app_drag_is_copy_only_supports_multiselection_ignores_cmd_never_hands_
     assert_eq!(
         fs::read(&archive).expect("archive untouched"),
         archive_before
+    );
+}
+
+#[test]
+fn renaming_ancestor_directory_updates_zip_pane_archive_location() {
+    use crate::zip_extract::test_helpers::{ZipBuilderEntry, write_real_zip};
+
+    let dir = crate::test_support::TestDir::new("zip-ancestor-rename");
+    let left_root = dir.join("left");
+    let parent_dir = left_root.join("releases");
+    let right_dir = dir.join("right");
+    fs::create_dir_all(&parent_dir).expect("mkdir releases");
+    fs::create_dir_all(&right_dir).expect("mkdir right");
+
+    let archive = parent_dir.join("bundle.zip");
+    write_real_zip(
+        &archive,
+        &[ZipBuilderEntry::stored("docs/readme.txt", b"hello")],
+    );
+
+    let mut rt = runtime_with_keys(real_dir_state(&left_root, &parent_dir));
+    // Browse into bundle.zip/docs in the right pane.
+    rt.state.active = PaneSide::Right;
+    let zip_idx = entry_index(&rt.state.right, "bundle.zip");
+    rt.state.right.select_index(zip_idx);
+    send_key(&mut rt, Key::Enter, Mods::default());
+    let docs_idx = entry_index(&rt.state.right, "docs");
+    rt.state.right.select_index(docs_idx);
+    send_key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.right.cwd, Location::zip(&archive, "docs"));
+
+    // Rename the ancestor directory "releases" -> "archived" in the left pane.
+    rt.state.active = PaneSide::Left;
+    let rel_idx = entry_index(&rt.state.left, "releases");
+    rt.state.left.select_index(rel_idx);
+    rt.update(|s, tx| {
+        assert!(s.start_rename(tx));
+    });
+    rt.state.rename_edit = rune::TextEdit::new("archived".to_owned());
+    rt.update(|s, tx| {
+        assert!(s.submit_rename(tx));
+    });
+
+    let moved_archive = left_root.join("archived").join("bundle.zip");
+    assert!(moved_archive.is_file());
+    assert_eq!(
+        rt.state.right.cwd,
+        Location::zip(&moved_archive, "docs"),
+        "ZIP pane browsing inside a renamed ancestor directory must rewrite its archive path"
     );
 }

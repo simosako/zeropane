@@ -15,7 +15,6 @@ use std::thread;
 use std::time::Duration;
 
 use crate::fs::{DirEntry, EntryKind, entry_display_name};
-use crate::macos_clone::{self, RenameExclAttempt};
 use crate::ops::{
     self, OpOutcome, TempPathGuard, TransferControl, TransferError, TransferProgress,
 };
@@ -448,27 +447,8 @@ fn publish_staged_entry(
             candidate = ops::unique_sibling_path(dst_dir, preferred_name, is_dir);
         }
 
-        match macos_clone::try_rename_excl(staged, &candidate) {
-            Ok(RenameExclAttempt::Renamed) => return Ok(candidate),
-            Ok(RenameExclAttempt::Unsupported) => {
-                // Non-APFS fallback (e.g. exFAT): re-check before `fs::rename`.
-                if fs::symlink_metadata(&candidate).is_ok() {
-                    candidate = ops::unique_sibling_path(dst_dir, preferred_name, is_dir);
-                    continue;
-                }
-                match fs::rename(staged, &candidate) {
-                    Ok(()) => return Ok(candidate),
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
-                        ) =>
-                    {
-                        candidate = ops::unique_sibling_path(dst_dir, preferred_name, is_dir);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
+        match ops::rename_exclusive_or_fallback(staged, &candidate) {
+            Ok(()) => return Ok(candidate),
             Err(err)
                 if matches!(
                     err.kind(),
@@ -586,7 +566,17 @@ fn run_command_cancellable(
                             }
                             DittoVerboseLine::ProgressNoise => {}
                             DittoVerboseLine::Error(err_line) => {
-                                if error_buf.len() < MAX_ERROR_STDERR_BYTES {
+                                // Always retain explicit `ditto:` diagnostic lines even if earlier
+                                // unrecognized verbose lines filled `error_buf`.
+                                if err_line.starts_with("ditto:") {
+                                    if error_buf.len() >= MAX_ERROR_STDERR_BYTES {
+                                        error_buf.clear();
+                                    }
+                                    if !error_buf.is_empty() {
+                                        error_buf.push('\n');
+                                    }
+                                    error_buf.push_str(&err_line);
+                                } else if error_buf.len() < MAX_ERROR_STDERR_BYTES {
                                     if !error_buf.is_empty() {
                                         error_buf.push('\n');
                                     }
@@ -647,6 +637,18 @@ fn run_command_cancellable(
                     return Err(ArchiveExecError::Cancelled);
                 }
                 if status.success() {
+                    let final_bytes = bytes_counter.load(Ordering::Relaxed);
+                    let final_files = files_counter.load(Ordering::Relaxed);
+                    if final_bytes != last_bytes || final_files != last_files {
+                        let reported_bytes =
+                            bytes_total.map_or(final_bytes, |total| final_bytes.min(total));
+                        on_progress(&TransferProgress {
+                            bytes_done: reported_bytes,
+                            bytes_total,
+                            files_done: final_files,
+                            current_entry_name: None,
+                        });
+                    }
                     return Ok(());
                 }
                 return Err(ArchiveExecError::DittoFailed(format_command_stderr(
@@ -717,89 +719,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use crate::test_support::TestDir;
-
-    /// Builds a minimal valid ZIP file containing the specified raw entries (Stored method, no
-    /// compression) with optional encryption flag for deterministic unit testing.
-    fn build_synthetic_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut cd = Vec::new();
-
-        for &(name, data, encrypted) in entries {
-            let local_offset = out.len() as u32;
-            let flags: u16 = if encrypted { 0x0001 } else { 0x0000 };
-            let name_bytes = name.as_bytes();
-            let crc = crc32_ieee(data);
-            let size = data.len() as u32;
-
-            // Local file header
-            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            out.extend_from_slice(&flags.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // method: store
-            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            out.extend_from_slice(name_bytes);
-            out.extend_from_slice(data);
-
-            // Central directory header
-            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            cd.extend_from_slice(&0x031eu16.to_le_bytes()); // Unix
-            cd.extend_from_slice(&20u16.to_le_bytes());
-            cd.extend_from_slice(&flags.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&crc.to_le_bytes());
-            cd.extend_from_slice(&size.to_le_bytes());
-            cd.extend_from_slice(&size.to_le_bytes());
-            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            let ext_attrs: u32 = if name.ends_with('/') {
-                0o040_755 << 16
-            } else {
-                0o100_644 << 16
-            };
-            cd.extend_from_slice(&ext_attrs.to_le_bytes());
-            cd.extend_from_slice(&local_offset.to_le_bytes());
-            cd.extend_from_slice(name_bytes);
-        }
-
-        let cd_offset = out.len() as u32;
-        let cd_size = cd.len() as u32;
-        out.extend_from_slice(&cd);
-
-        // End of Central Directory
-        let count = entries.len() as u16;
-        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&cd_size.to_le_bytes());
-        out.extend_from_slice(&cd_offset.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
-    }
-
-    fn crc32_ieee(bytes: &[u8]) -> u32 {
-        let mut crc = 0xffff_ffffu32;
-        for &byte in bytes {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-            }
-        }
-        !crc
-    }
+    use crate::zip_extract::test_helpers::{ZipBuilderEntry, write_real_zip};
 
     #[test]
     fn zip_name_detection_and_default_naming_match_finder() {
@@ -845,13 +765,10 @@ mod tests {
         let dir = TestDir::new("archive-encrypted-check");
         let plain_zip = dir.path().join("plain.zip");
         let enc_zip = dir.path().join("secret.zip");
-        fs::write(
-            &plain_zip,
-            build_synthetic_zip(&[("a.txt", b"hello", false)]),
-        )
-        .expect("write plain");
-        fs::write(&enc_zip, build_synthetic_zip(&[("a.txt", b"hello", true)]))
-            .expect("write encrypted");
+        write_real_zip(&plain_zip, &[ZipBuilderEntry::stored("a.txt", b"hello")]);
+        let mut enc_entry = ZipBuilderEntry::stored("a.txt", b"hello");
+        enc_entry.flags = 0x0001;
+        write_real_zip(&enc_zip, &[enc_entry]);
 
         assert!(!is_encrypted_zip(&plain_zip));
         assert!(is_encrypted_zip(&enc_zip));
@@ -1022,11 +939,7 @@ mod tests {
 
         // Single-file archive unwraps directly to the file (and auto-renames on collision).
         let single_zip = dir.path().join("solo.zip");
-        fs::write(
-            &single_zip,
-            build_synthetic_zip(&[("report.txt", b"ok", false)]),
-        )
-        .expect("write solo.zip");
+        write_real_zip(&single_zip, &[ZipBuilderEntry::stored("report.txt", b"ok")]);
         let first_file = extract_archive_with_control(&single_zip, &control);
         assert_eq!(
             first_file,
@@ -1050,7 +963,7 @@ mod tests {
         let dir = TestDir::new("archive-edge-cases");
         let empty_zip = dir.path().join("empty.zip");
         let corrupt_zip = dir.path().join("corrupt.zip");
-        fs::write(&empty_zip, build_synthetic_zip(&[])).expect("write empty");
+        write_real_zip(&empty_zip, &[]);
         fs::write(&corrupt_zip, b"not a zip archive at all").expect("write corrupt");
 
         let control = TransferControl::new();
