@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -125,14 +125,31 @@ impl DirWatcher {
     ) -> notify::Result<Self> {
         let (tx, rx) = mpsc::channel::<WatchCommand>();
         let stopped = Arc::new(AtomicBool::new(false));
+        let (init_tx, init_rx) = mpsc::sync_channel::<notify::Result<()>>(1);
         let worker = spawn_watcher_worker(
             rx,
             tx.clone(),
             coalesce_window,
             Arc::clone(&stopped),
             Arc::new(on_dirty),
+            init_tx,
         )
         .map_err(notify::Error::io)?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = tx.send(WatchCommand::Shutdown);
+                let _ = worker.join();
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = worker.join();
+                return Err(notify::Error::generic(
+                    "FSEvents watcher worker exited during initialization",
+                ));
+            }
+        }
 
         Ok(Self {
             tx: Some(tx),
@@ -210,12 +227,13 @@ impl Drop for DirWatcher {
     }
 }
 
+/// Applies `spec` to `watcher` and `targets`, returning `(left_changed, right_changed)`.
 fn apply_watch_spec(
-    watcher: &mut Option<FsEventWatcher>,
+    watcher: &mut FsEventWatcher,
     watched_paths: &mut Vec<PathBuf>,
     targets: &Arc<Mutex<WatchedTargets>>,
     spec: WatchSpec,
-) {
+) -> (bool, bool) {
     let left_target = spec.left.as_ref().map(|(dir, canonical, child_filter)| {
         WatchedDir::new(dir, canonical.as_deref(), child_filter.clone())
     });
@@ -243,13 +261,13 @@ fn apply_watch_spec(
         }
     }
 
-    if let Ok(mut guard) = targets.lock() {
+    let (left_changed, right_changed) = {
+        let mut guard = targets.lock().unwrap_or_else(PoisonError::into_inner);
+        let lc = guard.left != left_target;
+        let rc = guard.right != right_target;
         guard.left = left_target;
         guard.right = right_target;
-    }
-
-    let Some(watcher) = watcher.as_mut() else {
-        return;
+        (lc, rc)
     };
 
     // Unwatch any canonical paths no longer needed by either pane.
@@ -273,6 +291,7 @@ fn apply_watch_spec(
     }
 
     *watched_paths = retained;
+    (left_changed, right_changed)
 }
 
 fn spawn_watcher_worker(
@@ -281,20 +300,19 @@ fn spawn_watcher_worker(
     window: Duration,
     stopped: Arc<AtomicBool>,
     on_dirty: Arc<dyn Fn(bool, bool) + Send + Sync>,
+    init_tx: mpsc::SyncSender<notify::Result<()>>,
 ) -> io::Result<JoinHandle<()>> {
     let builder = thread::Builder::new().name("zeropane-fsevents".to_owned());
     let worker = move || {
         let targets = Arc::new(Mutex::new(WatchedTargets::default()));
         let cb_targets = Arc::clone(&targets);
-        let mut watcher = FsEventWatcher::new(
+        let mut watcher = match FsEventWatcher::new(
             move |res: notify::Result<Event>| {
                 let Ok(event) = res else {
                     return;
                 };
                 let (left_dirty, right_dirty) = {
-                    let Ok(guard) = cb_targets.lock() else {
-                        return;
-                    };
+                    let guard = cb_targets.lock().unwrap_or_else(PoisonError::into_inner);
                     classify_event(&event, &guard)
                 };
                 if left_dirty || right_dirty {
@@ -305,8 +323,16 @@ fn spawn_watcher_worker(
                 }
             },
             Config::default(),
-        )
-        .ok();
+        ) {
+            Ok(w) => {
+                let _ = init_tx.send(Ok(()));
+                w
+            }
+            Err(err) => {
+                let _ = init_tx.send(Err(err));
+                return;
+            }
+        };
         let mut watched_paths: Vec<PathBuf> = Vec::new();
 
         // Block completely when idle (0% CPU, zero periodic timers).
@@ -336,7 +362,14 @@ fn spawn_watcher_worker(
                     if shutting_down {
                         break;
                     }
-                    apply_watch_spec(&mut watcher, &mut watched_paths, &targets, latest);
+                    let (lc, rc) =
+                        apply_watch_spec(&mut watcher, &mut watched_paths, &targets, latest);
+                    if lc {
+                        pending_dirty.0 = false;
+                    }
+                    if rc {
+                        pending_dirty.1 = false;
+                    }
                     #[cfg(test)]
                     for reply in pending_queries {
                         let _ = reply.send(watched_paths.clone());
@@ -363,7 +396,14 @@ fn spawn_watcher_worker(
                         right_dirty |= right;
                     }
                     Ok(WatchCommand::SetPanes(spec)) => {
-                        apply_watch_spec(&mut watcher, &mut watched_paths, &targets, spec);
+                        let (lc, rc) =
+                            apply_watch_spec(&mut watcher, &mut watched_paths, &targets, spec);
+                        if lc {
+                            left_dirty = false;
+                        }
+                        if rc {
+                            right_dirty = false;
+                        }
                     }
                     #[cfg(test)]
                     Ok(WatchCommand::GetWatchedPaths(reply)) => {
@@ -487,6 +527,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = Arc::clone(&calls);
 
+        let (init_tx, init_rx) = mpsc::sync_channel(1);
         let handle = spawn_watcher_worker(
             rx,
             tx.clone(),
@@ -496,8 +537,13 @@ mod tests {
                 calls_clone.fetch_add(1, Ordering::SeqCst);
                 let _ = done_tx.send((left, right));
             }),
+            init_tx,
         )
         .expect("spawn watcher worker");
+        init_rx
+            .recv()
+            .expect("watcher init channel")
+            .expect("watcher init ok");
 
         // Fire 20 rapid events across Left and Right within a few milliseconds.
         for i in 0..20 {

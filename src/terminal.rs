@@ -8,9 +8,8 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use crate::fs as zfs;
+use crate::macos_app;
 
 /// Curated macOS terminal applications supported out of the box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -140,11 +139,7 @@ impl TerminalPreference {
     pub fn display_name(&self) -> &str {
         match self {
             Self::Known(kind) => kind.display_name(),
-            Self::Custom(path) => path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Terminal"),
+            Self::Custom(path) => macos_app::custom_app_display_name(path, "Terminal"),
         }
     }
 
@@ -159,10 +154,7 @@ impl TerminalPreference {
     pub fn to_config_value(&self) -> Option<String> {
         match self {
             Self::Known(kind) => Some(kind.id().to_owned()),
-            Self::Custom(path) => path
-                .to_str()
-                .filter(|s| !s.is_empty() && is_app_bundle_path(path))
-                .map(ToOwned::to_owned),
+            Self::Custom(path) => macos_app::custom_app_config_value(path),
         }
     }
 
@@ -177,7 +169,7 @@ impl TerminalPreference {
             return Some(Self::Known(kind));
         }
         let path = PathBuf::from(trimmed);
-        if path.is_absolute() && is_app_bundle_path(&path) {
+        if path.is_absolute() && macos_app::is_app_bundle_path(&path) {
             return Some(Self::Custom(path));
         }
         None
@@ -270,39 +262,16 @@ impl fmt::Display for TerminalLaunchError {
 
 impl std::error::Error for TerminalLaunchError {}
 
-/// Returns `true` when `path` syntactically names a macOS `.app` bundle with a non-empty stem.
-#[must_use]
-fn is_app_bundle_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(zfs::is_app_bundle_name)
-}
-
-/// Returns `true` when `path` is an existing macOS `.app` bundle directory on disk.
-#[must_use]
-fn is_existing_app_bundle(path: &Path) -> bool {
-    is_app_bundle_path(path) && path.is_dir()
-}
-
 /// Resolves a curated terminal inside `roots` (2–3 `stat` calls, no directory scans).
 #[must_use]
 fn resolve_known_in_roots(kind: KnownTerminal, roots: &SearchRoots) -> Option<PathBuf> {
     let bundle = kind.bundle_name();
-    if kind == KnownTerminal::Terminal {
-        for dir in &roots.system_utilities {
-            let candidate = dir.join(bundle);
-            if candidate.is_dir() {
-                return Some(candidate);
-            }
-        }
+    if kind == KnownTerminal::Terminal
+        && let Some(found) = macos_app::find_bundle_in_dirs(bundle, &roots.system_utilities)
+    {
+        return Some(found);
     }
-    for dir in &roots.applications {
-        let candidate = dir.join(bundle);
-        if candidate.is_dir() {
-            return Some(candidate);
-        }
-    }
-    None
+    macos_app::find_bundle_in_dirs(bundle, &roots.applications)
 }
 
 /// Resolves any [`TerminalPreference`] to its existing `.app` bundle path on disk.
@@ -310,7 +279,9 @@ fn resolve_known_in_roots(kind: KnownTerminal, roots: &SearchRoots) -> Option<Pa
 fn resolve_preference_in_roots(pref: &TerminalPreference, roots: &SearchRoots) -> Option<PathBuf> {
     match pref {
         TerminalPreference::Known(kind) => resolve_known_in_roots(*kind, roots),
-        TerminalPreference::Custom(path) => is_existing_app_bundle(path).then(|| path.clone()),
+        TerminalPreference::Custom(path) => {
+            macos_app::is_existing_app_bundle(path).then(|| path.clone())
+        }
     }
 }
 
@@ -351,7 +322,7 @@ fn scan_installed_terminals_in_roots(
     }
 
     if let TerminalPreference::Custom(path) = current {
-        let available = is_existing_app_bundle(path);
+        let available = macos_app::is_existing_app_bundle(path);
         items.push(TerminalOption {
             preference: TerminalPreference::Custom(path.clone()),
             display_name: current.display_name().to_owned(),
@@ -379,21 +350,16 @@ fn normalize_selected_app_in_roots(
     path: &Path,
     roots: &SearchRoots,
 ) -> Result<TerminalPreference, String> {
-    if !is_existing_app_bundle(path) {
+    if !path.is_absolute() || !macos_app::is_existing_app_bundle(path) {
         return Err("Selected item is not a macOS .app bundle".to_owned());
     }
 
     let picked_canon = path.canonicalize().ok();
     for kind in KnownTerminal::ALL {
-        if let Some(known_path) = resolve_known_in_roots(kind, roots) {
-            if known_path == path {
-                return Ok(TerminalPreference::Known(kind));
-            }
-            if let (Some(a), Some(b)) = (picked_canon.as_ref(), known_path.canonicalize().ok())
-                && a == &b
-            {
-                return Ok(TerminalPreference::Known(kind));
-            }
+        if let Some(known_path) = resolve_known_in_roots(kind, roots)
+            && macos_app::paths_match_canonical(path, &known_path, picked_canon.as_deref())
+        {
+            return Ok(TerminalPreference::Known(kind));
         }
     }
 
@@ -457,7 +423,7 @@ fn launch_in_terminal_with_roots(
     dir: &Path,
     roots: &SearchRoots,
 ) -> Result<(), TerminalLaunchError> {
-    if !dir.is_dir() {
+    if !dir.is_absolute() || !dir.is_dir() {
         return Err(TerminalLaunchError::DirNotFound {
             dir: dir.to_path_buf(),
         });
@@ -470,45 +436,17 @@ fn launch_in_terminal_with_roots(
 
     let strategy = launch_strategy_for(pref, &app_path);
     let args = build_open_args(&app_path, dir, strategy);
-
-    let output = Command::new("/usr/bin/open")
-        .args(&args)
-        .output()
-        .map_err(|err| TerminalLaunchError::LaunchFailed {
-            display_name: display_name.clone(),
-            detail: err.to_string(),
-        })?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map_or_else(
-                || format!("exit status {}", output.status),
-                ToOwned::to_owned,
-            );
-        Err(TerminalLaunchError::LaunchFailed {
-            display_name,
-            detail,
-        })
-    }
+    macos_app::run_open_command(&args).map_err(|detail| TerminalLaunchError::LaunchFailed {
+        display_name,
+        detail,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestDir;
+    use crate::test_support::{TestDir, make_bundle};
     use std::fs;
-
-    fn make_bundle(parent: &Path, name: &str) -> PathBuf {
-        let bundle = parent.join(name);
-        fs::create_dir_all(&bundle).expect("create fake .app bundle");
-        bundle
-    }
 
     #[test]
     fn known_terminal_ids_display_names_and_config_round_trip() {

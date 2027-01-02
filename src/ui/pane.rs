@@ -350,17 +350,24 @@ fn quick_filter_bar(
         ),
     };
     let border_color = if is_active { p.active_accent } else { p.border };
-    let (count_label, count_color) = if pane.has_active_filter() {
-        let visible = pane.item_count();
-        let total = pane.unfiltered_item_count(state.show_hidden);
-        if visible == 0 {
-            ("0 matches".to_owned(), p.error_text)
+    let (count_label, count_color): (std::borrow::Cow<'static, str>, rune::Color) =
+        if pane.has_active_filter() {
+            let visible = pane.item_count();
+            let total = pane.unfiltered_item_count(state.show_hidden);
+            if visible == 0 {
+                (std::borrow::Cow::Borrowed("0 matches"), p.error_text)
+            } else {
+                (
+                    std::borrow::Cow::Owned(format!("{visible} of {total}")),
+                    p.text_muted,
+                )
+            }
         } else {
-            (format!("{visible} of {total}"), p.text_muted)
-        }
-    } else {
-        ("[↑↓] Move  [↩] Open  [Esc] Close".to_owned(), p.text_muted)
-    };
+            (
+                std::borrow::Cow::Borrowed("[↑↓] Move  [↩] Open  [Esc] Close"),
+                p.text_muted,
+            )
+        };
 
     let input_box = row()
         .grow(1.0)
@@ -533,15 +540,63 @@ fn column_headers(p: &'static Palette, side: PaneSide, sort: SortSpec, hair: f32
         ))
 }
 
-fn new_folder_bar(p: &'static Palette, state: &AppState, meta: &NewFolderMeta, hair: f32) -> El {
-    let border_color = if meta.error.is_some() {
+struct InlineCreateBarSpec<'a> {
+    bar_key: &'static str,
+    box_key: &'static str,
+    input_key: &'static str,
+    error_key: &'static str,
+    hints_key: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    select_all_on_focus: bool,
+    icon: El,
+    edit_state: &'a rune::TextEdit,
+    error: Option<&'a str>,
+    on_edit: fn(&mut AppState) -> &mut rune::TextEdit,
+    on_clear_error: fn(&mut AppState),
+    on_submit: fn(&mut AppState, &mut rune::Tx) -> bool,
+    on_cancel: fn(&mut AppState, &mut rune::Tx),
+}
+
+fn inline_create_bar(p: &'static Palette, spec: InlineCreateBarSpec<'_>, hair: f32) -> El {
+    let border_color = if spec.error.is_some() {
         p.error_border
     } else {
         p.active_accent
     };
+    let on_clear_error = spec.on_clear_error;
+    let on_submit = spec.on_submit;
+    let on_cancel = spec.on_cancel;
+    let input_key = spec.input_key;
+
+    let mut input_el = text_input(spec.edit_state, theme::FONT_BODY)
+        .key(spec.input_key)
+        .label(spec.label)
+        .single_line()
+        .placeholder(spec.placeholder, p.text_muted)
+        .color(p.text_primary)
+        .caret(p.active_accent, p.row_selected_active.alpha(0.45))
+        .grow(1.0)
+        .min_w(0.0)
+        .on_edit(spec.on_edit)
+        .on_input_change(move |s: &mut AppState, _| on_clear_error(s))
+        .on_submit(move |s: &mut AppState, tx| {
+            let _ = on_submit(s, tx);
+        })
+        .on_input_key(move |s: &mut AppState, ev, tx| {
+            if ev.key == Key::Escape {
+                on_cancel(s, tx);
+                true
+            } else {
+                false
+            }
+        });
+    if spec.select_all_on_focus {
+        input_el = input_el.select_all_on_focus(true);
+    }
 
     let mut input_box = row()
-        .key("new-folder-box")
+        .key(spec.box_key)
         .grow(1.0)
         .min_w(0.0)
         .h(24.0)
@@ -551,37 +606,13 @@ fn new_folder_bar(p: &'static Palette, state: &AppState, meta: &NewFolderMeta, h
         .radius(5.0)
         .fill(p.pane_bg)
         .border(1.0, border_color)
-        .child(theme::folder_icon(p.icon_folder))
-        .child(
-            text_input(&state.new_folder_edit, theme::FONT_BODY)
-                .key(NEW_FOLDER_INPUT_KEY)
-                .label("New folder name")
-                .single_line()
-                .select_all_on_focus(true)
-                .placeholder("New folder name", p.text_muted)
-                .color(p.text_primary)
-                .caret(p.active_accent, p.row_selected_active.alpha(0.45))
-                .grow(1.0)
-                .min_w(0.0)
-                .on_edit(|s: &mut AppState| &mut s.new_folder_edit)
-                .on_input_change(|s: &mut AppState, _| s.clear_new_folder_error())
-                .on_submit(|s: &mut AppState, tx| {
-                    let _ = s.submit_new_folder(tx);
-                })
-                .on_input_key(|s: &mut AppState, ev, tx| {
-                    if ev.key == Key::Escape {
-                        s.cancel_new_folder(tx);
-                        true
-                    } else {
-                        false
-                    }
-                }),
-        );
+        .child(spec.icon)
+        .child(input_el);
 
-    if let Some(err) = &meta.error {
+    if let Some(err) = spec.error {
         input_box = input_box.child(
             text(err)
-                .key("new-folder-error")
+                .key(spec.error_key)
                 .font(theme::FONT_META)
                 .color(p.error_text)
                 .truncate(),
@@ -589,99 +620,72 @@ fn new_folder_bar(p: &'static Palette, state: &AppState, meta: &NewFolderMeta, h
     } else {
         input_box = input_box.child(
             text("[Return] Create  [Esc] Cancel")
-                .key("new-folder-hints")
+                .key(spec.hints_key)
                 .font(theme::FONT_META)
                 .color(p.text_muted),
         );
     }
 
     row()
-        .key("new-folder-bar")
+        .key(spec.bar_key)
         .w_full()
         .h(34.0)
         .px(12.0)
         .center_y()
         .fill(p.pane_header_bg)
         .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
-        .on_background_press(|_: &mut AppState, tx: &mut rune::Tx| {
-            tx.focus(NEW_FOLDER_INPUT_KEY, false);
+        .on_background_press(move |_: &mut AppState, tx: &mut rune::Tx| {
+            tx.focus(input_key, false);
         })
         .child(input_box)
 }
 
+fn new_folder_bar(p: &'static Palette, state: &AppState, meta: &NewFolderMeta, hair: f32) -> El {
+    inline_create_bar(
+        p,
+        InlineCreateBarSpec {
+            bar_key: "new-folder-bar",
+            box_key: "new-folder-box",
+            input_key: NEW_FOLDER_INPUT_KEY,
+            error_key: "new-folder-error",
+            hints_key: "new-folder-hints",
+            label: "New folder name",
+            placeholder: "New folder name",
+            select_all_on_focus: true,
+            icon: theme::folder_icon(p.icon_folder),
+            edit_state: &state.new_folder_edit,
+            error: meta.error.as_deref(),
+            on_edit: |s| &mut s.new_folder_edit,
+            on_clear_error: AppState::clear_new_folder_error,
+            on_submit: AppState::submit_new_folder,
+            on_cancel: AppState::cancel_new_folder,
+        },
+        hair,
+    )
+}
+
 fn new_file_bar(p: &'static Palette, state: &AppState, meta: &NewFileMeta, hair: f32) -> El {
-    let border_color = if meta.error.is_some() {
-        p.error_border
-    } else {
-        p.active_accent
-    };
-
-    let mut input_box = row()
-        .key("new-file-box")
-        .grow(1.0)
-        .min_w(0.0)
-        .h(24.0)
-        .px(8.0)
-        .gap(8.0)
-        .center_y()
-        .radius(5.0)
-        .fill(p.pane_bg)
-        .border(1.0, border_color)
-        .child(theme::file_icon(p.icon_file))
-        .child(
-            text_input(&state.new_file_edit, theme::FONT_BODY)
-                .key(NEW_FILE_INPUT_KEY)
-                .label("New file name")
-                .single_line()
-                .placeholder("New file name (e.g. notes.md)", p.text_muted)
-                .color(p.text_primary)
-                .caret(p.active_accent, p.row_selected_active.alpha(0.45))
-                .grow(1.0)
-                .min_w(0.0)
-                .on_edit(|s: &mut AppState| &mut s.new_file_edit)
-                .on_input_change(|s: &mut AppState, _| s.clear_new_file_error())
-                .on_submit(|s: &mut AppState, tx| {
-                    let _ = s.submit_new_file(tx);
-                })
-                .on_input_key(|s: &mut AppState, ev, tx| {
-                    if ev.key == Key::Escape {
-                        s.cancel_new_file(tx);
-                        true
-                    } else {
-                        false
-                    }
-                }),
-        );
-
-    if let Some(err) = &meta.error {
-        input_box = input_box.child(
-            text(err)
-                .key("new-file-error")
-                .font(theme::FONT_META)
-                .color(p.error_text)
-                .truncate(),
-        );
-    } else {
-        input_box = input_box.child(
-            text("[Return] Create  [Esc] Cancel")
-                .key("new-file-hints")
-                .font(theme::FONT_META)
-                .color(p.text_muted),
-        );
-    }
-
-    row()
-        .key("new-file-bar")
-        .w_full()
-        .h(34.0)
-        .px(12.0)
-        .center_y()
-        .fill(p.pane_header_bg)
-        .border_sides([0.0, 0.0, hair, 0.0], p.border_subtle)
-        .on_background_press(|_: &mut AppState, tx: &mut rune::Tx| {
-            tx.focus(NEW_FILE_INPUT_KEY, false);
-        })
-        .child(input_box)
+    inline_create_bar(
+        p,
+        InlineCreateBarSpec {
+            bar_key: "new-file-bar",
+            box_key: "new-file-box",
+            input_key: NEW_FILE_INPUT_KEY,
+            error_key: "new-file-error",
+            hints_key: "new-file-hints",
+            label: "New file name",
+            placeholder: "New file name (e.g. notes.md)",
+            select_all_on_focus: false,
+            icon: theme::file_icon(p.icon_file),
+            edit_state: &state.new_file_edit,
+            error: meta.error.as_deref(),
+            on_edit: |s| &mut s.new_file_edit,
+            on_clear_error: AppState::clear_new_file_error,
+            on_submit: AppState::submit_new_file,
+            on_cancel: AppState::cancel_new_file,
+        },
+        hair,
+    )
 }
 
 fn pane_content(p: &'static Palette, state: &AppState, side: PaneSide, is_active: bool) -> El {
@@ -862,17 +866,15 @@ fn virtual_entry_list(
                             .rename
                             .as_ref()
                             .filter(|r| r.side == side && entry.path == r.src_path);
-                        entry_row(
-                            p,
-                            s,
+                        let row_state = RowRenderState {
                             side,
                             index,
-                            entry,
                             selected,
                             is_cursor,
                             pane_active,
                             renaming,
-                        )
+                        };
+                        entry_row(p, s, entry, row_state)
                     },
                 ),
         )
@@ -908,21 +910,29 @@ fn row_drop_info(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "virtual row renderer takes explicit precomputed row state flags"
-)]
-fn entry_row(
-    p: &'static Palette,
-    state: &AppState,
+struct RowRenderState<'a> {
     side: PaneSide,
     index: usize,
-    entry: &DirEntry,
     selected: bool,
     is_cursor: bool,
     pane_active: bool,
-    renaming: Option<&RenameMeta>,
+    renaming: Option<&'a RenameMeta>,
+}
+
+fn entry_row(
+    p: &'static Palette,
+    state: &AppState,
+    entry: &DirEntry,
+    row_state: RowRenderState<'_>,
 ) -> El {
+    let RowRenderState {
+        side,
+        index,
+        selected,
+        is_cursor,
+        pane_active,
+        renaming,
+    } = row_state;
     let active_selected = selected && pane_active;
     let inactive_selected = selected && !pane_active;
     let active_primary = active_selected && is_cursor;

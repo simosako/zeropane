@@ -581,7 +581,6 @@ impl Location {
     }
 
     /// Rewrites `self` by replacing a matching `old_prefix` with `new_prefix`.
-    #[cfg(test)]
     #[must_use]
     pub fn rewrite_prefix(&self, old_prefix: &Self, new_prefix: &Self) -> Option<Self> {
         match (self, old_prefix, new_prefix) {
@@ -854,6 +853,42 @@ pub fn is_ssh_uri(raw: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ssh://"))
 }
 
+fn parse_remote_path_spec(path_part: Option<&str>) -> RemotePathSpec {
+    match path_part {
+        None | Some("/~") | Some("/~/") => RemotePathSpec::Home,
+        Some(p) if p.starts_with("/~/") => {
+            let suffix = p.trim_start_matches("/~/").trim_start_matches('/');
+            if suffix.is_empty() {
+                RemotePathSpec::Home
+            } else {
+                RemotePathSpec::HomeRelative(suffix.to_owned())
+            }
+        }
+        Some(p) => RemotePathSpec::Absolute(normalize_posix_path(p)),
+    }
+}
+
+/// Parses an `ssh://[user@]host[:port][/path]` URI into an [`SshTarget`] and [`RemotePathSpec`]
+/// without trimming trailing whitespace from the path component (used for exact persisted bookmarks).
+pub(crate) fn parse_ssh_uri_exact(raw: &str) -> Result<ParsedSshLocation, String> {
+    let Some(rest) = raw.strip_prefix("ssh://") else {
+        return Err("SSH URI must start with ssh://".to_owned());
+    };
+    if rest.is_empty() {
+        return Err("Enter an SSH host after ssh://".to_owned());
+    }
+
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx..])),
+        None => (rest, None),
+    };
+
+    let target = parse_ssh_authority(authority)?;
+    let path = parse_remote_path_spec(path_part);
+
+    Ok(ParsedSshLocation { target, path })
+}
+
 /// Parses an `ssh://[user@]host[:port][/path]` URI into an [`SshTarget`] and [`RemotePathSpec`].
 ///
 /// Supports:
@@ -868,32 +903,7 @@ pub fn parse_ssh_uri(raw: &str) -> Result<ParsedSshLocation, String> {
     if !is_ssh_uri(trimmed) {
         return Err("SSH URI must start with ssh://".to_owned());
     }
-    let rest = &trimmed[6..];
-    if rest.is_empty() {
-        return Err("Enter an SSH host after ssh://".to_owned());
-    }
-
-    let (authority, path_part) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], Some(&rest[idx..])),
-        None => (rest, None),
-    };
-
-    let target = parse_ssh_authority(authority)?;
-    let path = match path_part {
-        None => RemotePathSpec::Home,
-        Some("/~") | Some("/~/") => RemotePathSpec::Home,
-        Some(p) if p.starts_with("/~/") => {
-            let suffix = p.trim_start_matches("/~/").trim_start_matches('/');
-            if suffix.is_empty() {
-                RemotePathSpec::Home
-            } else {
-                RemotePathSpec::HomeRelative(suffix.to_owned())
-            }
-        }
-        Some(p) => RemotePathSpec::Absolute(normalize_posix_path(p)),
-    };
-
-    Ok(ParsedSshLocation { target, path })
+    parse_ssh_uri_exact(trimmed)
 }
 
 /// Parses either a full `ssh://...` URI or a bare `[user@]host[:port]` target entered in the
@@ -912,18 +922,7 @@ pub fn parse_connect_target(raw: &str) -> Result<ParsedSshLocation, String> {
     if let Some((authority, path_part)) = trimmed.split_once('/') {
         let target = parse_ssh_authority(authority)?;
         let full_path = format!("/{path_part}");
-        let path = if full_path == "/~" || full_path == "/~/" {
-            RemotePathSpec::Home
-        } else if let Some(rest) = full_path.strip_prefix("/~/") {
-            let suffix = rest.trim_start_matches('/');
-            if suffix.is_empty() {
-                RemotePathSpec::Home
-            } else {
-                RemotePathSpec::HomeRelative(suffix.to_owned())
-            }
-        } else {
-            RemotePathSpec::Absolute(normalize_posix_path(&full_path))
-        };
+        let path = parse_remote_path_spec(Some(&full_path));
         return Ok(ParsedSshLocation { target, path });
     }
     let target = parse_ssh_authority(trimmed)?;

@@ -62,7 +62,11 @@ impl AppState {
         self.close_empty_filter_bar(PaneSide::Right);
         self.last_click = None;
         if let Some(drag) = self.active_drag.as_mut() {
+            drag.payload.source_side = drag.payload.source_side.opposite();
             drag.hovered_target = None;
+        }
+        if let Some(ext_out) = self.external_drag_out.as_mut() {
+            ext_out.source_side = ext_out.source_side.opposite();
         }
         if let Some(ext) = self.external_drop.as_mut() {
             ext.hovered_target = None;
@@ -211,6 +215,7 @@ impl AppState {
         self.set_active_pane(side);
         self.close_empty_filter_bar(side);
         self.last_click = None;
+        self.flush_deferred_watch_refresh(tx);
     }
 
     /// Sets active focus to `side`, refreshing both panes so active/inactive highlight updates.
@@ -282,7 +287,11 @@ impl AppState {
         *self.filter_edit_mut(side) = TextEdit::default();
         self.status_notice = None;
         if let Some(drag) = self.active_drag.as_mut() {
+            drag.payload.source_side = drag.payload.source_side.opposite();
             drag.hovered_target = None;
+        }
+        if let Some(ext_out) = self.external_drag_out.as_mut() {
+            ext_out.source_side = ext_out.source_side.opposite();
         }
         if let Some(ext) = self.external_drop.as_mut() {
             ext.hovered_target = None;
@@ -683,7 +692,7 @@ impl AppState {
     /// open Quick Look preview.
     pub fn refresh_active_pane(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
-        self.dismiss_popovers();
+        self.dismiss_popovers(Some(tx));
         self.cancel_rename(tx);
         let side = self.active;
         let selected_name = self.selected_non_parent_name(side);
@@ -694,7 +703,7 @@ impl AppState {
     /// Manually refreshes both left and right panes simultaneously in place (`⇧⌘R`).
     pub fn refresh_both_panes(&mut self, tx: &mut Tx) {
         self.clear_type_ahead();
-        self.dismiss_popovers();
+        self.dismiss_popovers(Some(tx));
         self.cancel_rename(tx);
         let active_side = self.active;
         for side in [PaneSide::Left, PaneSide::Right] {
@@ -712,7 +721,11 @@ impl AppState {
         tx: &mut Tx,
     ) {
         if let Some(drag) = self.active_drag.as_mut() {
+            drag.payload.source_side = drag.payload.source_side.opposite();
             drag.hovered_target = None;
+        }
+        if let Some(ext_out) = self.external_drag_out.as_mut() {
+            ext_out.source_side = ext_out.source_side.opposite();
         }
         if let Some(ext) = self.external_drop.as_mut() {
             ext.hovered_target = None;
@@ -1141,7 +1154,57 @@ impl AppState {
         target_zip: ZipPath,
         tx: &mut Tx,
     ) -> bool {
-        let index = match zip_fs::load_or_get_archive_index(&self.zip_cache, &target_zip.archive) {
+        // Fast path: reuse already-cached archive index without touching disk on the UI thread.
+        let cached = self
+            .zip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_by_archive(&target_zip.archive);
+        if let Some(index) = cached {
+            return self.apply_zip_path_jump_index(target_pane, target_zip, Ok(index), tx);
+        }
+
+        // Cache miss with a live `AppHandle`: parse the Central Directory off the UI thread so
+        // large uncached `.zip` archives never stall UI rendering.
+        if let Some(handle) = self.app_handle.clone() {
+            let zip_cache = Arc::clone(&self.zip_cache);
+            let archive_path = target_zip.archive.clone();
+            let spawn_res = rune::task::spawn("zeropane zip path jump", move || {
+                let outcome = zip_fs::load_or_get_archive_index(&zip_cache, &archive_path);
+                handle.update(move |state, tx| {
+                    if state
+                        .path_jump
+                        .as_ref()
+                        .is_some_and(|j| j.target_pane == target_pane)
+                    {
+                        let _ =
+                            state.apply_zip_path_jump_index(target_pane, target_zip, outcome, tx);
+                    }
+                    tx.instant();
+                });
+            });
+            if let Err(err) = spawn_res {
+                if let Some(jump) = self.path_jump.as_mut() {
+                    jump.error = Some(format!("Could not inspect archive: {err}"));
+                }
+                tx.focus(PATH_JUMP_INPUT_KEY, true);
+                return false;
+            }
+            return true;
+        }
+
+        let outcome = zip_fs::load_or_get_archive_index(&self.zip_cache, &target_zip.archive);
+        self.apply_zip_path_jump_index(target_pane, target_zip, outcome, tx)
+    }
+
+    fn apply_zip_path_jump_index(
+        &mut self,
+        target_pane: PaneSide,
+        target_zip: ZipPath,
+        outcome: Result<Arc<zip_fs::ZipArchiveIndex>, String>,
+        tx: &mut Tx,
+    ) -> bool {
+        let index = match outcome {
             Ok(idx) => idx,
             Err(message) => {
                 if let Some(jump) = self.path_jump.as_mut() {
@@ -1349,7 +1412,7 @@ impl AppState {
                     self.finish_op_outcome(outcome, tx);
                     return true;
                 };
-                let _ = rune::task::spawn("zeropane rename", move || {
+                self.spawn_op_worker("zeropane rename", move || {
                     let outcome = ops::execute_rename(&local_src, &trimmed);
                     handle.update_if(move |state, tx| {
                         state.finish_op_outcome(outcome, tx);
@@ -1381,7 +1444,7 @@ impl AppState {
                 let Some(handle) = self.app_handle.clone() else {
                     return true;
                 };
-                let _ = rune::task::spawn("zeropane remote rename", move || {
+                self.spawn_op_worker("zeropane remote rename", move || {
                     let outcome = crate::remote_ops::execute_remote_rename(
                         backend.as_ref(),
                         &remote_src,
@@ -1681,7 +1744,7 @@ impl AppState {
         };
 
         let exists = match &parent_dir {
-            Location::Local(local_dir) => ops::folder_name_exists(local_dir, &trimmed),
+            Location::Local(local_dir) => ops::entry_name_exists(local_dir, &trimmed),
             Location::Ssh(_) => crate::remote_ops::remote_name_exists_in_listing(
                 &self.pane(meta_side).entries,
                 &trimmed,
@@ -1717,7 +1780,7 @@ impl AppState {
                     self.finish_op_outcome(outcome, tx);
                     return true;
                 };
-                let _ = rune::task::spawn("zeropane create folder", move || {
+                self.spawn_op_worker("zeropane create folder", move || {
                     let outcome = ops::execute_create_folder(&local_parent, &trimmed);
                     handle.update_if(move |state, tx| {
                         state.finish_op_outcome(outcome, tx);
@@ -1749,7 +1812,7 @@ impl AppState {
                 let Some(handle) = self.app_handle.clone() else {
                     return true;
                 };
-                let _ = rune::task::spawn("zeropane remote create folder", move || {
+                self.spawn_op_worker("zeropane remote create folder", move || {
                     let outcome = crate::remote_ops::execute_remote_create_folder(
                         backend.as_ref(),
                         &remote_parent,
@@ -1852,7 +1915,7 @@ impl AppState {
                     self.finish_op_outcome(outcome, tx);
                     return true;
                 };
-                let _ = rune::task::spawn("zeropane create file", move || {
+                self.spawn_op_worker("zeropane create file", move || {
                     let outcome = ops::execute_create_file(&local_parent, &trimmed);
                     handle.update_if(move |state, tx| {
                         state.finish_op_outcome(outcome, tx);
@@ -1884,7 +1947,7 @@ impl AppState {
                 let Some(handle) = self.app_handle.clone() else {
                     return true;
                 };
-                let _ = rune::task::spawn("zeropane remote create file", move || {
+                self.spawn_op_worker("zeropane remote create file", move || {
                     let outcome = crate::remote_ops::execute_remote_create_file(
                         backend.as_ref(),
                         &remote_parent,

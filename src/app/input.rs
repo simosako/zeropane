@@ -296,7 +296,7 @@ impl AppState {
                 popup_item(CTX_MOVE_OPPOSITE, "Move to Opposite Pane", Some("f6"))
                     .enabled(can_transfer_opposite),
             );
-        if crate::archive::is_zip_entry(entry) {
+        if is_local_zip {
             menu = menu.item(popup_item(CTX_EXTRACT, "Extract", None).enabled(can_mutate));
         } else {
             menu = menu.item(
@@ -678,7 +678,7 @@ impl AppState {
         tx: &mut Tx,
     ) {
         self.dismiss_inline_editors(tx);
-        self.dismiss_popovers();
+        self.dismiss_popovers(Some(tx));
         self.set_active_pane(side);
         self.last_click = None;
 
@@ -715,7 +715,7 @@ impl AppState {
     /// clipboard on demand (no background polling) before presenting the pane context menu.
     pub fn open_pane_context_menu(&mut self, side: PaneSide, press: PointerPress, tx: &mut Tx) {
         self.dismiss_inline_editors(tx);
-        self.dismiss_popovers();
+        self.dismiss_popovers(Some(tx));
         self.set_active_pane(side);
         self.last_click = None;
 
@@ -1006,21 +1006,21 @@ impl AppState {
         }
     }
 
+    fn is_system_window_shortcut(ev: &KeyEvent, tx: &Tx) -> bool {
+        let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        cmd_only
+            && (is_letter_key(&ev.key, tx.key_base(), 'q')
+                || is_letter_key(&ev.key, tx.key_base(), 'w')
+                || is_letter_key(&ev.key, tx.key_base(), 'm')
+                || is_letter_key(&ev.key, tx.key_base(), 'h'))
+    }
+
     fn handle_remote_delete_key(&mut self, ev: &KeyEvent, no_mods: bool, tx: &mut Tx) -> bool {
         if self.pending_remote_delete.is_none() {
             return false;
         }
         if ev.mods.cmd {
-            let cmd_only = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
-            if cmd_only
-                && (is_letter_key(&ev.key, tx.key_base(), 'q')
-                    || is_letter_key(&ev.key, tx.key_base(), 'w')
-                    || is_letter_key(&ev.key, tx.key_base(), 'm')
-                    || is_letter_key(&ev.key, tx.key_base(), 'h'))
-            {
-                return false;
-            }
-            return true;
+            return !Self::is_system_window_shortcut(ev, tx);
         }
         self.clear_type_ahead();
         match &ev.key {
@@ -1045,16 +1045,8 @@ impl AppState {
         let allow_overwrite = conflict.info.allow_overwrite;
         let is_batch = conflict.is_batch();
         let has_remaining = !conflict.remaining.is_empty();
-        let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
-        let cmd_shift_only = ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt;
-        let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
-        if (cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'n'))
-            || ((cmd_only || cmd_shift_only) && is_letter_key(&ev.key, tx.key_base(), 'u'))
-        {
-            return true;
-        }
         if ev.mods.cmd {
-            return false;
+            return !Self::is_system_window_shortcut(ev, tx);
         }
         self.clear_type_ahead();
         match &ev.key {
@@ -1088,23 +1080,21 @@ impl AppState {
         }
     }
 
-    fn handle_editor_picker_key(
+    fn handle_app_picker_key(
         &mut self,
+        is_editor: bool,
         ev: &KeyEvent,
-        no_mods: bool,
-        cmd_ctrl_only: bool,
-        cmd_alt_only: bool,
+        mods: ModCombo,
         tx: &mut Tx,
     ) -> bool {
-        if (cmd_ctrl_only
+        if (mods == ModCombo::CmdCtrl
             && (is_letter_key(&ev.key, tx.key_base(), 't')
                 || is_letter_key(&ev.key, tx.key_base(), 's')))
-            || (cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'n'))
+            || (mods == ModCombo::CmdAlt && is_letter_key(&ev.key, tx.key_base(), 'n'))
         {
             return true;
         }
-        let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
-        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'k') {
+        if mods == ModCombo::Cmd && is_letter_key(&ev.key, tx.key_base(), 'k') {
             self.open_connect_server_popover(tx);
             return true;
         }
@@ -1112,64 +1102,36 @@ impl AppState {
             return false;
         }
         match &ev.key {
-            Key::Escape if no_mods => {
-                self.close_editor_picker();
+            Key::Escape if mods == ModCombo::None => {
+                if is_editor {
+                    self.close_editor_picker();
+                } else {
+                    self.close_terminal_picker();
+                }
                 true
             }
-            Key::Down if no_mods => {
-                self.editor_picker_move_down();
+            Key::Down if mods == ModCombo::None => {
+                if is_editor {
+                    self.editor_picker_move_down();
+                } else {
+                    self.terminal_picker_move_down();
+                }
                 true
             }
-            Key::Up if no_mods => {
-                self.editor_picker_move_up();
+            Key::Up if mods == ModCombo::None => {
+                if is_editor {
+                    self.editor_picker_move_up();
+                } else {
+                    self.terminal_picker_move_up();
+                }
                 true
             }
-            Key::Enter if no_mods => {
-                let _ = self.activate_editor_picker_selected(tx);
-                true
-            }
-            _ => true,
-        }
-    }
-
-    fn handle_terminal_picker_key(
-        &mut self,
-        ev: &KeyEvent,
-        no_mods: bool,
-        cmd_ctrl_only: bool,
-        cmd_alt_only: bool,
-        tx: &mut Tx,
-    ) -> bool {
-        if (cmd_ctrl_only
-            && (is_letter_key(&ev.key, tx.key_base(), 't')
-                || is_letter_key(&ev.key, tx.key_base(), 's')))
-            || (cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'n'))
-        {
-            return true;
-        }
-        let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
-        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'k') {
-            self.open_connect_server_popover(tx);
-            return true;
-        }
-        if ev.mods.cmd {
-            return false;
-        }
-        match &ev.key {
-            Key::Escape if no_mods => {
-                self.close_terminal_picker();
-                true
-            }
-            Key::Down if no_mods => {
-                self.terminal_picker_move_down();
-                true
-            }
-            Key::Up if no_mods => {
-                self.terminal_picker_move_up();
-                true
-            }
-            Key::Enter if no_mods => {
-                let _ = self.activate_terminal_picker_selected();
+            Key::Enter if mods == ModCombo::None => {
+                if is_editor {
+                    let _ = self.activate_editor_picker_selected(tx);
+                } else {
+                    let _ = self.activate_terminal_picker_selected();
+                }
                 true
             }
             _ => true,
@@ -1208,10 +1170,6 @@ impl AppState {
         }
         if let Some(kind) = match_quick_access_shortcut(ev, tx.key_base()) {
             self.jump_quick_access(kind, tx);
-            return true;
-        }
-        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'k') {
-            self.open_connect_server_popover(tx);
             return true;
         }
         if ev.mods.cmd {
@@ -1259,146 +1217,156 @@ impl AppState {
             return false;
         }
 
-        let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
-        let shift_only = ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
-        let alt_only = ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift;
-        let type_ahead_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
-        let cmd_only = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
-        let cmd_shift_only = ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt;
-        let cmd_alt_only = ev.mods.cmd && ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
-        let cmd_ctrl_only = ev.mods.cmd && ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let mods = ModCombo::from_mods(ev.mods);
+        if let Some(handled) = self.handle_overlay_or_layout_key(ev, mods, tx) {
+            return handled;
+        }
+        if self.handle_modified_shortcut_key(ev, mods, tx) {
+            return true;
+        }
+        self.handle_pane_key(ev, mods, tx)
+    }
 
+    fn handle_overlay_or_layout_key(
+        &mut self,
+        ev: &KeyEvent,
+        mods: ModCombo,
+        tx: &mut Tx,
+    ) -> Option<bool> {
+        let no_mods = mods == ModCombo::None;
         if self.pending_remote_delete.is_some() {
-            return self.handle_remote_delete_key(ev, no_mods, tx);
+            return Some(self.handle_remote_delete_key(ev, no_mods, tx));
         }
         if self.pending_conflict.is_some() {
-            return self.handle_conflict_key(ev, no_mods, tx);
+            return Some(self.handle_conflict_key(ev, no_mods, tx));
         }
-        if (cmd_only || cmd_shift_only) && is_letter_key(&ev.key, tx.key_base(), 'u') {
-            if cmd_shift_only {
+        if matches!(mods, ModCombo::Cmd | ModCombo::CmdShift)
+            && is_letter_key(&ev.key, tx.key_base(), 'u')
+        {
+            if mods == ModCombo::CmdShift {
                 let _ = self.match_opposite_pane(tx);
             } else {
                 let _ = self.swap_panes(tx);
             }
-            return true;
+            return Some(true);
         }
         if self.connect_server.is_some() {
-            return self.handle_connect_server_key(ev, tx) || !ev.mods.cmd;
+            return Some(self.handle_connect_server_key(ev, tx) || !ev.mods.cmd);
         }
         if self.editor_picker.is_some() {
-            return self.handle_editor_picker_key(ev, no_mods, cmd_ctrl_only, cmd_alt_only, tx);
+            return Some(self.handle_app_picker_key(true, ev, mods, tx));
         }
         if self.terminal_picker.is_some() {
-            return self.handle_terminal_picker_key(ev, no_mods, cmd_ctrl_only, cmd_alt_only, tx);
+            return Some(self.handle_app_picker_key(false, ev, mods, tx));
         }
         if self.bookmarks_popover.is_some() {
-            return self.handle_bookmarks_popover_key(ev, tx);
+            return Some(self.handle_bookmarks_popover_key(ev, tx));
         }
+        None
+    }
 
-        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'n') {
-            let _ = self.start_new_file(tx);
-            return true;
-        }
-        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'c') {
-            let _ = self.copy_selected_paths_to_clipboard(tx);
-            return true;
-        }
-        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'r') {
-            let _ = self.reveal_active_in_finder(tx);
-            return true;
-        }
-        if cmd_alt_only && is_letter_key(&ev.key, tx.key_base(), 'v') {
-            self.paste_from_clipboard(TransferKind::Move, tx);
-            return true;
-        }
-        if let Some(kind) = match_quick_access_shortcut(ev, tx.key_base()) {
+    fn handle_modified_shortcut_key(&mut self, ev: &KeyEvent, mods: ModCombo, tx: &mut Tx) -> bool {
+        let base = tx.key_base();
+        if let Some(kind) = match_quick_access_shortcut(ev, base) {
             self.jump_quick_access(kind, tx);
             return true;
         }
-        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'z') {
-            self.trigger_redo(tx);
-            return true;
+        match mods {
+            ModCombo::CmdAlt => {
+                if is_letter_key(&ev.key, base, 'n') {
+                    let _ = self.start_new_file(tx);
+                } else if is_letter_key(&ev.key, base, 'c') {
+                    let _ = self.copy_selected_paths_to_clipboard(tx);
+                } else if is_letter_key(&ev.key, base, 'r') {
+                    let _ = self.reveal_active_in_finder(tx);
+                } else if is_letter_key(&ev.key, base, 'v') {
+                    self.paste_from_clipboard(TransferKind::Move, tx);
+                } else {
+                    return false;
+                }
+                true
+            }
+            ModCombo::CmdShift => {
+                if is_letter_key(&ev.key, base, 'z') {
+                    self.trigger_redo(tx);
+                } else if is_letter_key(&ev.key, base, 'r') {
+                    self.refresh_both_panes(tx);
+                } else if is_letter_key(&ev.key, base, 'g') {
+                    self.open_path_jump(tx);
+                } else if is_letter_key(&ev.key, base, 'n') {
+                    self.start_new_folder(tx);
+                } else if is_period_key(&ev.key, base) {
+                    self.toggle_show_hidden(tx);
+                } else {
+                    return false;
+                }
+                true
+            }
+            ModCombo::Alt if is_letter_key(&ev.key, base, 'z') => {
+                self.toggle_preview_wrap(tx);
+                true
+            }
+            ModCombo::CmdCtrl => {
+                if is_char_key(&ev.key, base, '1') {
+                    self.toggle_sort_column(self.active, SortColumn::Name, tx);
+                } else if is_char_key(&ev.key, base, '2') {
+                    self.toggle_sort_column(self.active, SortColumn::Size, tx);
+                } else if is_char_key(&ev.key, base, '3') {
+                    self.toggle_sort_column(self.active, SortColumn::Modified, tx);
+                } else if is_letter_key(&ev.key, base, 't') {
+                    self.open_active_pane_in_terminal(tx);
+                } else if is_letter_key(&ev.key, base, 's') {
+                    let _ = self.calculate_active_pane_size(tx);
+                } else {
+                    return false;
+                }
+                true
+            }
+            ModCombo::Cmd => self.handle_cmd_only_shortcut(ev, base, tx),
+            _ => false,
         }
-        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'r') {
-            self.refresh_both_panes(tx);
-            return true;
-        }
-        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'g') {
-            self.open_path_jump(tx);
-            return true;
-        }
-        if cmd_shift_only && is_letter_key(&ev.key, tx.key_base(), 'n') {
-            self.start_new_folder(tx);
-            return true;
-        }
-        if cmd_shift_only && is_period_key(&ev.key, tx.key_base()) {
-            self.toggle_show_hidden(tx);
-            return true;
-        }
-        if alt_only && is_letter_key(&ev.key, tx.key_base(), 'z') {
-            self.toggle_preview_wrap(tx);
-            return true;
-        }
-        if cmd_ctrl_only && is_char_key(&ev.key, tx.key_base(), '1') {
-            self.toggle_sort_column(self.active, SortColumn::Name, tx);
-            return true;
-        }
-        if cmd_ctrl_only && is_char_key(&ev.key, tx.key_base(), '2') {
-            self.toggle_sort_column(self.active, SortColumn::Size, tx);
-            return true;
-        }
-        if cmd_ctrl_only && is_char_key(&ev.key, tx.key_base(), '3') {
-            self.toggle_sort_column(self.active, SortColumn::Modified, tx);
-            return true;
-        }
-        if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 't') {
-            self.open_active_pane_in_terminal(tx);
-            return true;
-        }
-        if cmd_ctrl_only && is_letter_key(&ev.key, tx.key_base(), 's') {
-            let _ = self.calculate_active_pane_size(tx);
-            return true;
-        }
-        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'k') {
+    }
+
+    fn handle_cmd_only_shortcut(&mut self, ev: &KeyEvent, base: Option<char>, tx: &mut Tx) -> bool {
+        if is_letter_key(&ev.key, base, 'k') {
             self.toggle_connect_server_popover(tx);
-            return true;
-        }
-        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'b') {
+        } else if is_letter_key(&ev.key, base, 'b') {
             self.toggle_bookmarks_popover(tx);
-            return true;
-        }
-        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'd') {
+        } else if is_letter_key(&ev.key, base, 'd') {
             self.toggle_bookmark_active(tx);
-            return true;
-        }
-        if cmd_only && is_char_key(&ev.key, tx.key_base(), '[') {
+        } else if is_char_key(&ev.key, base, '[') {
             self.go_back(self.active, tx);
-            return true;
-        }
-        if cmd_only && is_char_key(&ev.key, tx.key_base(), ']') {
+        } else if is_char_key(&ev.key, base, ']') {
             self.go_forward(self.active, tx);
-            return true;
-        }
-        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'f') {
+        } else if is_letter_key(&ev.key, base, 'f') {
             self.open_quick_filter(tx);
-            return true;
-        }
-        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'r') {
+        } else if is_letter_key(&ev.key, base, 'r') {
             self.refresh_active_pane(tx);
-            return true;
-        }
-        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'l') {
+        } else if is_letter_key(&ev.key, base, 'l') {
             self.open_path_jump(tx);
-            return true;
-        }
-        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'z') {
+        } else if is_letter_key(&ev.key, base, 'z') {
             self.trigger_undo(tx);
-            return true;
-        }
-        if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'a') {
+        } else if is_letter_key(&ev.key, base, 'a') {
             self.select_all_active(tx);
-            return true;
+        } else if is_letter_key(&ev.key, base, 'c') {
+            self.copy_selected_to_clipboard(tx);
+        } else if is_letter_key(&ev.key, base, 'v') {
+            self.paste_from_clipboard(TransferKind::Copy, tx);
+        } else if ev.key == Key::Backspace {
+            self.trigger_trash_selected(tx);
+        } else if ev.key == Key::Up {
+            self.clear_type_ahead();
+            self.navigate_parent(self.active);
+        } else {
+            return false;
         }
+        true
+    }
+
+    fn handle_pane_key(&mut self, ev: &KeyEvent, mods: ModCombo, tx: &mut Tx) -> bool {
+        let no_mods = mods == ModCombo::None;
+        let shift_only = mods == ModCombo::Shift;
+        let type_ahead_mods = matches!(mods, ModCombo::None | ModCombo::Shift);
 
         match &ev.key {
             Key::Function(2) if no_mods => {
@@ -1429,18 +1397,6 @@ impl AppState {
                 self.trigger_trash_selected(tx);
                 true
             }
-            Key::Backspace if cmd_only => {
-                self.trigger_trash_selected(tx);
-                true
-            }
-            _ if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'c') => {
-                self.copy_selected_to_clipboard(tx);
-                true
-            }
-            _ if cmd_only && is_letter_key(&ev.key, tx.key_base(), 'v') => {
-                self.paste_from_clipboard(TransferKind::Copy, tx);
-                true
-            }
             Key::Text(s) if no_mods && s == " " => {
                 self.toggle_preview(tx);
                 true
@@ -1450,33 +1406,9 @@ impl AppState {
                 self.media_toggle_play(tx);
                 true
             }
-            Key::Escape if no_mods => {
-                if self.cancel_active_op() {
-                    self.clear_type_ahead();
-                    return true;
-                }
-                let had_type_ahead = self.type_ahead.take().is_some();
-                if self.preview.is_some() {
-                    self.close_preview(tx);
-                    true
-                } else if self.cancel_pane_size_job(self.active) {
-                    true
-                } else if self.active_pane_mut().clear_selection()
-                    || self.clear_quick_filter(self.active, tx)
-                {
-                    self.status_notice = None;
-                    true
-                } else {
-                    had_type_ahead
-                }
-            }
+            Key::Escape if no_mods => self.handle_escape_key(tx),
             Key::Tab if no_mods => {
                 self.switch_active_pane(tx);
-                true
-            }
-            Key::Up if cmd_only => {
-                self.clear_type_ahead();
-                self.navigate_parent(self.active);
                 true
             }
             Key::Up if shift_only => {
@@ -1557,6 +1489,54 @@ impl AppState {
                 self.handle_type_ahead_at(s, Instant::now(), tx)
             }
             _ => false,
+        }
+    }
+
+    fn handle_escape_key(&mut self, tx: &mut Tx) -> bool {
+        if self.cancel_active_op() {
+            self.clear_type_ahead();
+            return true;
+        }
+        let had_type_ahead = self.type_ahead.take().is_some();
+        if self.preview.is_some() {
+            self.close_preview(tx);
+            true
+        } else if self.cancel_pane_size_job(self.active) {
+            true
+        } else if self.active_pane_mut().clear_selection()
+            || self.clear_quick_filter(self.active, tx)
+        {
+            self.status_notice = None;
+            true
+        } else {
+            had_type_ahead
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModCombo {
+    None,
+    Shift,
+    Alt,
+    Cmd,
+    CmdShift,
+    CmdAlt,
+    CmdCtrl,
+    Other,
+}
+
+impl ModCombo {
+    const fn from_mods(m: rune::Mods) -> Self {
+        match (m.cmd, m.shift, m.alt, m.ctrl) {
+            (false, false, false, false) => Self::None,
+            (false, true, false, false) => Self::Shift,
+            (false, false, true, false) => Self::Alt,
+            (true, false, false, false) => Self::Cmd,
+            (true, true, false, false) => Self::CmdShift,
+            (true, false, true, false) => Self::CmdAlt,
+            (true, false, false, true) => Self::CmdCtrl,
+            _ => Self::Other,
         }
     }
 }

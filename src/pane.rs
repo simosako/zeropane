@@ -909,7 +909,16 @@ impl PaneState {
     /// Applies an on-demand calculated size to a matching directory or `.app` bundle entry in this
     /// pane (updating both visible and stashed entries), re-sorting in place when sorted by `Size`.
     pub fn apply_calculated_entry_size(&mut self, path: &Path, result: DirSizeResult) -> bool {
-        self.apply_calculated_entries_sizes(&[(path.to_path_buf(), result)])
+        let mut visible_changed = false;
+        let matched = apply_size_to_slice(&mut self.entries, path, result, &mut visible_changed)
+            || apply_size_to_slice(&mut self.stashed_entries, path, result, &mut false);
+        if matched {
+            self.calculated_dir_sizes.insert(path.to_path_buf(), result);
+        }
+        if visible_changed {
+            self.finish_size_update_visible();
+        }
+        matched
     }
 
     /// Applies a batch of on-demand calculated sizes to matching entries in this pane (both visible
@@ -923,28 +932,14 @@ impl PaneState {
 
         if updates.len() <= 8 {
             for (path, result) in updates {
-                let mut matched = false;
-                for entry in &mut self.entries {
-                    if entry.as_local_path() == Some(path.as_path())
-                        && matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
-                    {
-                        entry.apply_calculated_size(result.bytes, result.is_partial());
-                        visible_changed = true;
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched {
-                    for entry in &mut self.stashed_entries {
-                        if entry.as_local_path() == Some(path.as_path())
-                            && matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
-                        {
-                            entry.apply_calculated_size(result.bytes, result.is_partial());
-                            matched = true;
-                            break;
-                        }
-                    }
-                }
+                let matched =
+                    apply_size_to_slice(&mut self.entries, path, *result, &mut visible_changed)
+                        || apply_size_to_slice(
+                            &mut self.stashed_entries,
+                            path,
+                            *result,
+                            &mut false,
+                        );
                 if matched {
                     self.calculated_dir_sizes.insert(path.clone(), *result);
                     any_changed = true;
@@ -955,39 +950,37 @@ impl PaneState {
                 .iter()
                 .map(|(path, result)| (path.as_path(), *result))
                 .collect();
-            for entry in &mut self.entries {
-                if matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
-                    && let Some(local_path) = entry.as_local_path()
-                    && let Some(&result) = lookup.get(local_path)
-                {
-                    let key = local_path.to_path_buf();
-                    entry.apply_calculated_size(result.bytes, result.is_partial());
-                    self.calculated_dir_sizes.insert(key, result);
-                    visible_changed = true;
-                    any_changed = true;
-                }
-            }
-            for entry in &mut self.stashed_entries {
-                if matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
-                    && let Some(local_path) = entry.as_local_path()
-                    && let Some(&result) = lookup.get(local_path)
-                {
-                    let key = local_path.to_path_buf();
-                    entry.apply_calculated_size(result.bytes, result.is_partial());
-                    self.calculated_dir_sizes.insert(key, result);
-                    any_changed = true;
+            for (entries, is_visible) in [
+                (&mut self.entries, true),
+                (&mut self.stashed_entries, false),
+            ] {
+                for entry in entries.iter_mut() {
+                    if matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
+                        && let Some(local_path) = entry.as_local_path()
+                        && let Some(&result) = lookup.get(local_path)
+                    {
+                        let key = local_path.to_path_buf();
+                        entry.apply_calculated_size(result.bytes, result.is_partial());
+                        self.calculated_dir_sizes.insert(key, result);
+                        visible_changed |= is_visible;
+                        any_changed = true;
+                    }
                 }
             }
         }
 
         if visible_changed {
-            if self.sort.column == SortColumn::Size {
-                self.resort_preserving_selection(true);
-            }
-            self.bump_revision();
+            self.finish_size_update_visible();
         }
 
         any_changed
+    }
+
+    fn finish_size_update_visible(&mut self) {
+        if self.sort.column == SortColumn::Size {
+            self.resort_preserving_selection(true);
+        }
+        self.bump_revision();
     }
 
     /// Applies a completed single-pass pane directory size calculation, storing `total` for the
@@ -1147,6 +1140,24 @@ impl PaneState {
     }
 }
 
+fn apply_size_to_slice(
+    entries: &mut [DirEntry],
+    path: &Path,
+    result: DirSizeResult,
+    mark_changed: &mut bool,
+) -> bool {
+    for entry in entries {
+        if entry.as_local_path() == Some(path)
+            && matches!(entry.kind, EntryKind::Directory | EntryKind::AppBundle)
+        {
+            entry.apply_calculated_size(result.bytes, result.is_partial());
+            *mark_changed = true;
+            return true;
+        }
+    }
+    false
+}
+
 fn starts_with_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     if haystack.is_ascii() {
         if !needle_lower.is_ascii() {
@@ -1157,7 +1168,13 @@ fn starts_with_ignore_case(haystack: &str, needle_lower: &str) -> bool {
             .get(..needle_lower.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle_lower.as_bytes()));
     }
-    haystack.to_lowercase().starts_with(needle_lower)
+    let mut hay_chars = haystack.chars().flat_map(char::to_lowercase);
+    for expected in needle_lower.chars() {
+        if hay_chars.next() != Some(expected) {
+            return false;
+        }
+    }
+    true
 }
 
 fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {

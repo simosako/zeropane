@@ -8,6 +8,7 @@ mod editor;
 mod finder;
 mod fs;
 mod location;
+mod macos_app;
 mod macos_clone;
 mod macos_ql_thumb;
 mod menu;
@@ -141,7 +142,7 @@ fn main() {
             state.handle_window_close();
         })
         .on_quit(|state, _| {
-            state.handle_window_close();
+            state.handle_app_quit();
         })
         .on_quit_cleanup(QUIT_CLEANUP_TIMEOUT, |state, cleanup, _| {
             state.handle_quit_cleanup(cleanup);

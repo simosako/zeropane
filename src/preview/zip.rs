@@ -25,6 +25,18 @@ pub(super) fn load_zip_preview(
     home_dir: Option<&Path>,
     now: SystemTime,
 ) -> PreviewOutcome {
+    if super::is_non_regular_special_file(path) {
+        return load_metadata_outcome(
+            path,
+            EntryKind::File,
+            "Special file",
+            home_dir,
+            now,
+            Some("Special files (pipes, sockets, or devices) cannot be previewed.".to_owned()),
+            false,
+        );
+    }
+
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) => {

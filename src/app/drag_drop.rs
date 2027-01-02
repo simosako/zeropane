@@ -13,7 +13,7 @@ use crate::location::{Location, SshTarget};
 use crate::ops::{TransferItem, TransferKind};
 use crate::pane::{PaneLoadState, PaneSide};
 
-use super::{AppState, QueuedTransfer, path_is_same_or_descendant};
+use super::{AppState, QueuedTransfer};
 
 /// Lightweight metadata for a single dragged filesystem entry inside an in-app drag payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -757,19 +757,10 @@ impl AppState {
 
         match outcome {
             DragOutcome::Moved => {
-                let source_paths: Vec<PathBuf> = drag_out.source_paths.into_iter().collect();
                 let item_desc = format_item_desc(&drag_out.item_names);
                 self.pane_mut(source_side).clear_selection();
-                if self.preview.as_ref().is_some_and(|preview| {
-                    preview.source_path.as_local_path().is_some_and(|src| {
-                        source_paths
-                            .iter()
-                            .any(|moved| path_is_same_or_descendant(src, moved))
-                    })
-                }) {
-                    self.close_preview(tx);
-                }
-                let removed_locs: Vec<crate::location::Location> = source_paths
+                let removed_locs: Vec<crate::location::Location> = drag_out
+                    .source_paths
                     .into_iter()
                     .map(crate::location::Location::Local)
                     .collect();

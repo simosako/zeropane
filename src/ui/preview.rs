@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use rune::{Color, El, GrowthSpec, PlayerState, ScrollSpec, SurfaceFit, col, el, rich, row, text};
 use rune_kit_core::ansi_log::LogView;
@@ -380,7 +380,10 @@ fn preview_text_body(
     container.child(viewport.child(list))
 }
 
-fn zeropane_markdown_style(p: &'static Palette) -> MarkdownStyle {
+static DARK_KIT: LazyLock<Kit> = LazyLock::new(|| Kit::neutral(true));
+
+static MARKDOWN_STYLE: LazyLock<MarkdownStyle> = LazyLock::new(|| {
+    let p = theme::dark_palette();
     MarkdownStyle::neutral(true)
         .text(p.text_primary)
         .muted(p.text_secondary)
@@ -401,7 +404,14 @@ fn zeropane_markdown_style(p: &'static Palette) -> MarkdownStyle {
         // Disable rune-mermaid's hover glow overlay so hovering nodes never obscures or shifts
         // scaled diagram labels and mouse movement over diagrams avoids extra repaints.
         .diagram_hover(Color::TRANSPARENT, false)
-}
+});
+
+static MERMAID_STYLE: LazyLock<MarkdownStyle> = LazyLock::new(|| {
+    MARKDOWN_STYLE
+        .clone()
+        .diagram_max_width(520.0)
+        .diagram_min_scale(0.5)
+});
 
 fn preview_markdown_body(
     p: &'static Palette,
@@ -431,24 +441,27 @@ fn preview_markdown_body(
         ));
     }
 
-    let images = Arc::clone(&md.images);
-    let style = zeropane_markdown_style(p);
-    let doc = Markdown::from_shared(Arc::clone(&md.source))
+    let mut md_builder = Markdown::from_shared(Arc::clone(&md.source))
         .key("quick-look-markdown-doc")
         .scroll_wide(true)
         .wrap_anywhere(true)
         .tasks_read_only()
         .missing_image(MissingImage::AltText)
-        .images(move |src| {
+        .on_link_tx(|s: &mut AppState, url: &str, tx: &mut rune::Tx| {
+            let _ = s.open_markdown_link(url, tx);
+        });
+    // Only attach a custom `.images(...)` resolver when local images exist; omitting it enables
+    // Rune's built-in Markdown render memoization cache on text-only Markdown files.
+    if !md.images.is_empty() {
+        let images = Arc::clone(&md.images);
+        md_builder = md_builder.images(move |src| {
             images
                 .iter()
                 .find(|(raw, _)| raw == src)
                 .map(|(_, img)| img.clone())
-        })
-        .on_link_tx(|s: &mut AppState, url: &str, tx: &mut rune::Tx| {
-            let _ = s.open_markdown_link(url, tx);
-        })
-        .render(&style);
+        });
+    }
+    let doc = md_builder.render(&MARKDOWN_STYLE);
 
     let viewport = col()
         .key(preview.scroll_key())
@@ -530,10 +543,7 @@ fn preview_mermaid_body(
 
     // Fit typical diagrams inside a half-window preview pane while allowing smooth horizontal
     // and vertical scrolling for very wide flowcharts without overflowing into the opposite pane.
-    let style = zeropane_markdown_style(p)
-        .diagram_max_width(520.0)
-        .diagram_min_scale(0.5);
-    match mermaid::try_drawing(&mmd.source, &style, 520.0) {
+    match mermaid::try_drawing(&mmd.source, &MERMAID_STYLE, 520.0) {
         Ok(drawing) => {
             let card_w = drawing.size[0] + 32.0;
             let card = col()
@@ -622,13 +632,12 @@ fn preview_diff_body(
         ));
     }
 
-    let kit = Kit::neutral(true);
     let diff_el = DiffView::new(
         |s: &AppState| &s.diff_preview_state,
         |s: &mut AppState| &mut s.diff_preview_state,
     )
     .key(preview.scroll_key())
-    .build(state, &kit);
+    .build(state, &DARK_KIT);
 
     container.child(col().w_full().grow(1.0).min_h(0.0).child(diff_el))
 }
@@ -656,7 +665,6 @@ fn preview_ansi_log_body(
         ));
     }
 
-    let kit = Kit::neutral(true);
     let log_el = LogView::new(|s: &AppState| &s.ansi_log_state)
         .style(theme::FONT_CODE)
         .wrap(preview_wrap)
@@ -666,7 +674,7 @@ fn preview_ansi_log_body(
         .pad_x(16.0)
         .pad_y(12.0)
         .label(format!("ANSI log preview of {}", preview.entry_name))
-        .build(state, &kit)
+        .build(state, &DARK_KIT)
         .key(preview.scroll_key());
 
     container.child(col().w_full().grow(1.0).min_h(0.0).child(log_el))
@@ -968,7 +976,6 @@ fn preview_media_body(
         }
     };
 
-    let kit = Kit::neutral(true);
     let mut time_label = String::with_capacity(20);
     let _ = write!(
         &mut time_label,
@@ -989,7 +996,7 @@ fn preview_media_body(
         .on_change_tx(|s: &mut AppState, val, done, tx| {
             let _ = s.media_scrub(f64::from(val), done, tx);
         })
-        .build(&kit);
+        .build(&DARK_KIT);
 
     let scrub_row = row()
         .key("quick-look-media-scrub-row")

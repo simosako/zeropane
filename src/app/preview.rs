@@ -499,7 +499,7 @@ impl AppState {
 
     /// Toggles soft line wrapping for Quick Look text, source, diff, and ANSI log previews (`⌥Z`).
     pub fn toggle_preview_wrap(&mut self, tx: &mut Tx) {
-        if self.has_modal_banner() {
+        if self.window_closed || self.has_modal_banner() {
             return;
         }
         self.preview_wrap = !self.preview_wrap;
@@ -1065,7 +1065,9 @@ impl AppState {
                         Vec::new()
                     } else {
                         let cache = self.ensure_image_cache();
-                        let limits = ImageLimits::new().with_first_frame_only(true);
+                        let limits = ImageLimits::new()
+                            .with_first_frame_only(true)
+                            .with_max_encoded_bytes(crate::preview::LOCAL_IMAGE_PREVIEW_MAX_BYTES);
                         loaded
                             .local_images
                             .into_iter()
@@ -1170,7 +1172,9 @@ impl AppState {
                 PreviewPayload::StartImage { fallback_meta } => {
                     if let Some(img_path) = outcome.path.as_local_path() {
                         let cache = self.ensure_image_cache();
-                        let limits = ImageLimits::new().with_first_frame_only(true);
+                        let limits = ImageLimits::new()
+                            .with_first_frame_only(true)
+                            .with_max_encoded_bytes(crate::preview::LOCAL_IMAGE_PREVIEW_MAX_BYTES);
                         let image = cache.file_scaled_with_limits(
                             img_path,
                             IMAGE_PREVIEW_MAX_PT,

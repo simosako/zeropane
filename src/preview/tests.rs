@@ -7,6 +7,7 @@ use super::zip::{
     read_zip_central_directory_with_limits,
 };
 use super::*;
+use crate::fs::format_posix_permissions;
 use crate::test_support::{TestDir, build_test_pdf};
 
 const DUMMY_LOCAL_HEADER: &[u8] = b"PK\x03\x04dummy-local-entry-payload-bytes";
@@ -1865,4 +1866,29 @@ fn load_zip_entry_preview_covers_text_rich_images_oversized_and_metadata_fallbac
         PreviewPayload::Metadata(ref meta)
             if meta.note.as_deref().is_some_and(|n| n.contains("CRC-32"))
     ));
+}
+
+#[test]
+fn named_pipe_fifo_falls_back_to_metadata_without_blocking() {
+    let dir = TestDir::new("preview-fifo");
+    let fifo = dir.join("events.txt");
+    let status = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let outcome = load_preview(&fifo, EntryKind::File, None, SystemTime::now());
+    match outcome.payload {
+        PreviewPayload::Metadata(meta) => {
+            assert!(
+                meta.note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Special file")),
+                "expected special file fallback note, got {:?}",
+                meta.note
+            );
+        }
+        other => panic!("expected Metadata fallback for FIFO, got {other:?}"),
+    }
 }

@@ -68,6 +68,7 @@ pub const SSH_FXP_EXTENDED: u8 = 200;
 pub const SSH_FXF_READ: u32 = 0x0000_0001;
 pub const SSH_FXF_WRITE: u32 = 0x0000_0002;
 pub const SSH_FXF_CREAT: u32 = 0x0000_0008;
+#[cfg(test)]
 pub const SSH_FXF_TRUNC: u32 = 0x0000_0010;
 pub const SSH_FXF_EXCL: u32 = 0x0000_0020;
 
@@ -392,6 +393,14 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         id
     }
 
+    fn read_response(&mut self, expected_id: u32) -> Result<(u8, Vec<u8>), SftpError> {
+        let (pkt_type, body) = read_packet(&mut self.reader)?;
+        let mut dec = PacketDecoder::new(&body);
+        let resp_id = dec.read_u32()?;
+        ensure_matching_id(expected_id, resp_id)?;
+        Ok((pkt_type, body))
+    }
+
     /// Resolves `path` canonically on the server via `SSH_FXP_REALPATH` (used for `.` remote home).
     pub fn realpath(&mut self, path: &str) -> Result<String, SftpError> {
         let req_id = self.alloc_id();
@@ -400,11 +409,8 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         push_str(&mut payload, path);
         write_packet(&mut self.writer, SSH_FXP_REALPATH, &payload)?;
 
-        let (pkt_type, body) = read_packet(&mut self.reader)?;
-        let mut dec = PacketDecoder::new(&body);
-        let resp_id = dec.read_u32()?;
-        ensure_matching_id(req_id, resp_id)?;
-
+        let (pkt_type, body) = self.read_response(req_id)?;
+        let mut dec = PacketDecoder::new(&body[4..]);
         match pkt_type {
             SSH_FXP_NAME => {
                 let entries = decode_name_entries(&mut dec)?;
@@ -439,11 +445,8 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         push_bytes(&mut payload, handle);
         write_packet(&mut self.writer, SSH_FXP_FSTAT, &payload)?;
 
-        let (pkt_type, body) = read_packet(&mut self.reader)?;
-        let mut dec = PacketDecoder::new(&body);
-        let resp_id = dec.read_u32()?;
-        ensure_matching_id(req_id, resp_id)?;
-
+        let (pkt_type, body) = self.read_response(req_id)?;
+        let mut dec = PacketDecoder::new(&body[4..]);
         match pkt_type {
             SSH_FXP_ATTRS => decode_attrs(&mut dec),
             SSH_FXP_STATUS => Err(decode_status(&mut dec)?),
@@ -533,11 +536,8 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         push_str(&mut payload, path);
         write_packet(&mut self.writer, SSH_FXP_READLINK, &payload)?;
 
-        let (pkt_type, body) = read_packet(&mut self.reader)?;
-        let mut dec = PacketDecoder::new(&body);
-        let resp_id = dec.read_u32()?;
-        ensure_matching_id(req_id, resp_id)?;
-
+        let (pkt_type, body) = self.read_response(req_id)?;
+        let mut dec = PacketDecoder::new(&body[4..]);
         match pkt_type {
             SSH_FXP_NAME => {
                 let entries = decode_name_entries(&mut dec)?;
@@ -583,11 +583,8 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         encode_attrs(&mut payload, &attrs);
         write_packet(&mut self.writer, SSH_FXP_OPEN, &payload)?;
 
-        let (pkt_type, body) = read_packet(&mut self.reader)?;
-        let mut dec = PacketDecoder::new(&body);
-        let resp_id = dec.read_u32()?;
-        ensure_matching_id(req_id, resp_id)?;
-
+        let (pkt_type, body) = self.read_response(req_id)?;
+        let mut dec = PacketDecoder::new(&body[4..]);
         match pkt_type {
             SSH_FXP_HANDLE => dec.read_bytes(),
             SSH_FXP_STATUS => Err(decode_status(&mut dec)?),
@@ -599,7 +596,12 @@ impl<R: Read, W: Write> SftpClient<R, W> {
 
     /// Closes an open file or directory handle (`SSH_FXP_CLOSE`).
     pub fn close(&mut self, handle: &[u8]) -> Result<(), SftpError> {
-        self.close_handle(handle)
+        let req_id = self.alloc_id();
+        let mut payload = Vec::with_capacity(8 + handle.len());
+        push_u32(&mut payload, req_id);
+        push_bytes(&mut payload, handle);
+        write_packet(&mut self.writer, SSH_FXP_CLOSE, &payload)?;
+        self.expect_ok_status(req_id, "CLOSE")
     }
 
     /// Sends a single OpenSSH `copy-data` extended request between two open handles on the same
@@ -626,52 +628,109 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         self.expect_ok_status(req_id, "COPY_DATA")
     }
 
-    /// Attempts a server-side `copy-data` copy from `src_path` to `dst_path` in bounded
-    /// [`SFTP_COPY_DATA_CHUNK_BYTES`] slices so cancellation and progress remain responsive.
+    /// Copies a remote file on the same SFTP session, opening `target.src_path` and
+    /// `target.dst_path` once.
     ///
-    /// Returns:
-    /// - `Ok(true)` when the file was completely copied server-side.
-    /// - `Ok(false)` when the server does not advertise `copy-data` or rejects the first chunk
-    ///   with `SSH_FX_OP_UNSUPPORTED`, leaving all handles cleanly closed for transparent stream
-    ///   fallback.
-    #[allow(clippy::too_many_arguments)]
-    pub fn copy_data_file(
+    /// Queries `FSTAT` on the open source handle for authoritative size, attempts server-side
+    /// `copy-data` when supported and size is known, and falls back transparently to pipelined
+    /// streaming across the **same already-open handles** when `copy-data` is absent, size is
+    /// unknown, or the server rejects the first `copy-data` chunk with `SSH_FX_OP_UNSUPPORTED`.
+    /// This guarantees `SSH_FXF_EXCL` destinations succeed cleanly on fallback and prevents
+    /// 0-byte truncation when `LSTAT` omitted file size.
+    pub fn copy_file_same_session(
         &mut self,
-        src_path: &str,
-        dst_path: &str,
-        total_bytes: u64,
-        dst_pflags: u32,
-        dst_attrs: SftpAttrs,
+        target: &SftpCopyTarget<'_>,
         is_cancelled: &dyn Fn() -> bool,
         on_progress: &mut dyn FnMut(u64),
-    ) -> Result<bool, SftpError> {
-        if !self.supports_copy_data() {
-            return Ok(false);
-        }
+    ) -> Result<u64, SftpError> {
         if is_cancelled() {
             return Err(SftpError::Cancelled);
         }
 
-        let read_handle = self.open(src_path, SSH_FXF_READ, SftpAttrs::default())?;
-        let write_handle = match self.open(dst_path, dst_pflags, dst_attrs) {
+        let read_handle = self.open(target.src_path, SSH_FXF_READ, SftpAttrs::default())?;
+        let authoritative_size = match self.fstat(&read_handle) {
+            Ok(attrs) => attrs.size.or(target.known_size),
+            Err(err) if err.is_transport_error() => return Err(err),
+            Err(_) => target.known_size,
+        };
+
+        let write_handle = match self.open(target.dst_path, target.dst_pflags, target.dst_attrs) {
             Ok(h) => h,
             Err(err) => {
-                if !err.is_transport_error() {
-                    let _ = self.close(&read_handle);
+                if !err.is_transport_error()
+                    && let Err(close_err) = self.close(&read_handle)
+                    && close_err.is_transport_error()
+                {
+                    return Err(close_err);
                 }
                 return Err(err);
             }
         };
 
+        let copy_res = match (self.supports_copy_data(), authoritative_size) {
+            (true, Some(total_bytes)) => match self.copy_handles_via_copy_data(
+                &read_handle,
+                &write_handle,
+                total_bytes,
+                is_cancelled,
+                on_progress,
+            ) {
+                Ok(Some(copied)) => Ok(copied),
+                Ok(None) => self.copy_handles_via_stream(
+                    &read_handle,
+                    &write_handle,
+                    is_cancelled,
+                    on_progress,
+                ),
+                Err(err) => Err(err),
+            },
+            _ => {
+                self.copy_handles_via_stream(&read_handle, &write_handle, is_cancelled, on_progress)
+            }
+        };
+
+        let (copied, mut final_err) = match copy_res {
+            Ok(n) => (n, None),
+            Err(err) => (0, Some(err)),
+        };
+
+        if !final_err
+            .as_ref()
+            .is_some_and(SftpError::is_transport_error)
+        {
+            let write_close = self.close(&write_handle);
+            merge_cleanup_err(&mut final_err, write_close);
+        }
+        if !final_err
+            .as_ref()
+            .is_some_and(SftpError::is_transport_error)
+        {
+            let read_close = self.close(&read_handle);
+            merge_cleanup_err(&mut final_err, read_close);
+        }
+
+        if let Some(err) = final_err {
+            Err(err)
+        } else {
+            Ok(copied)
+        }
+    }
+
+    fn copy_handles_via_copy_data(
+        &mut self,
+        read_handle: &[u8],
+        write_handle: &[u8],
+        total_bytes: u64,
+        is_cancelled: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(u64),
+    ) -> Result<Option<u64>, SftpError> {
         let mut offset = 0u64;
-        let mut result: Result<bool, SftpError> = Ok(true);
         while offset < total_bytes {
             if is_cancelled() {
-                result = Err(SftpError::Cancelled);
-                break;
+                return Err(SftpError::Cancelled);
             }
             let chunk = (total_bytes - offset).min(SFTP_COPY_DATA_CHUNK_BYTES);
-            match self.copy_data_chunk(&read_handle, offset, chunk, &write_handle, offset) {
+            match self.copy_data_chunk(read_handle, offset, chunk, write_handle, offset) {
                 Ok(()) => {
                     offset += chunk;
                     on_progress(chunk);
@@ -680,82 +739,31 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                     code: SSH_FX_OP_UNSUPPORTED,
                     ..
                 }) if offset == 0 => {
-                    result = Ok(false);
-                    break;
+                    return Ok(None);
                 }
-                Err(err) => {
-                    result = Err(err);
-                    break;
-                }
+                Err(err) => return Err(err),
             }
         }
-
-        let transport_broken = result
-            .as_ref()
-            .err()
-            .is_some_and(SftpError::is_transport_error);
-        if !transport_broken {
-            if let Err(close_err) = self.close(&write_handle)
-                && result.is_ok()
-            {
-                result = Err(close_err);
-            }
-            let still_broken = result
-                .as_ref()
-                .err()
-                .is_some_and(SftpError::is_transport_error);
-            if !still_broken
-                && let Err(close_err) = self.close(&read_handle)
-                && result.is_ok()
-                && close_err.is_transport_error()
-            {
-                result = Err(close_err);
-            }
-        }
-
-        result
+        Ok(Some(offset))
     }
 
-    /// Copies a remote file on the same SFTP session by streaming bounded pipelined batches
-    /// (up to 8 × 32 KiB = 256 KiB per round) from `src_path` to `dst_path`.
-    ///
-    /// Used as the transparent fallback when the server does not advertise or rejects `copy-data`.
-    pub fn copy_file_via_stream(
+    fn copy_handles_via_stream(
         &mut self,
-        src_path: &str,
-        dst_path: &str,
-        dst_pflags: u32,
-        dst_attrs: SftpAttrs,
+        read_handle: &[u8],
+        write_handle: &[u8],
         is_cancelled: &dyn Fn() -> bool,
         on_progress: &mut dyn FnMut(u64),
     ) -> Result<u64, SftpError> {
-        if is_cancelled() {
-            return Err(SftpError::Cancelled);
-        }
-
-        let read_handle = self.open(src_path, SSH_FXF_READ, SftpAttrs::default())?;
-        let write_handle = match self.open(dst_path, dst_pflags, dst_attrs) {
-            Ok(h) => h,
-            Err(err) => {
-                if !err.is_transport_error() {
-                    let _ = self.close(&read_handle);
-                }
-                return Err(err);
-            }
-        };
-
         const BATCH_REQUESTS: usize = 8;
         let mut read_offset = 0u64;
         let mut write_offset = 0u64;
         let mut chunk_size = SFTP_PIPELINE_CHUNK_SIZE;
         let mut eof = false;
-        let mut result: Result<u64, SftpError> = Ok(0);
         let mut batch_buf: Vec<u8> = Vec::with_capacity(BATCH_REQUESTS * SFTP_PIPELINE_CHUNK_SIZE);
 
         while !eof {
             if is_cancelled() {
-                result = Err(SftpError::Cancelled);
-                break;
+                return Err(SftpError::Cancelled);
             }
             batch_buf.clear();
 
@@ -763,51 +771,34 @@ impl<R: Read, W: Write> SftpClient<R, W> {
             let mut in_flight: VecDeque<(u32, u64, usize)> =
                 VecDeque::with_capacity(BATCH_REQUESTS);
             let mut next_off = read_offset;
-            let mut read_err: Option<SftpError> = None;
             for _ in 0..BATCH_REQUESTS {
                 let req_id = self.alloc_id();
-                if let Err(err) =
-                    self.send_read_buffered(req_id, &read_handle, next_off, chunk_size as u32)
-                {
-                    read_err = Some(err);
-                    break;
-                }
+                self.send_read_buffered(req_id, read_handle, next_off, chunk_size as u32)?;
                 in_flight.push_back((req_id, next_off, chunk_size));
                 next_off += chunk_size as u64;
             }
-            if read_err.is_none()
-                && let Err(err) = self.writer.flush()
-            {
-                read_err = Some(SftpError::Io(err));
-            }
-            if let Some(err) = read_err {
-                result = Err(err);
-                break;
-            }
+            self.writer.flush()?;
 
+            let mut read_err: Option<SftpError> = None;
             let mut short_read_hit = false;
             while let Some((expected_id, req_off, req_len)) = in_flight.pop_front() {
-                let (pkt_type, body) = match read_packet(&mut self.reader) {
+                let (pkt_type, body) = match self.read_response(expected_id) {
                     Ok(pkt) => pkt,
                     Err(err) => {
                         read_err = Some(err);
                         break;
                     }
                 };
-                let mut dec = PacketDecoder::new(&body);
-                let resp_id = match dec.read_u32() {
-                    Ok(id) => id,
-                    Err(err) => {
-                        read_err = Some(err);
-                        break;
-                    }
-                };
-                if let Err(err) = ensure_matching_id(expected_id, resp_id) {
-                    read_err = Some(err);
-                    break;
-                }
+                let mut dec = PacketDecoder::new(&body[4..]);
                 match pkt_type {
                     SSH_FXP_DATA => match dec.read_bytes() {
+                        Ok(data) if data.len() > req_len => {
+                            read_err = Some(SftpError::Protocol(format!(
+                                "READ response length {} exceeded requested {req_len}",
+                                data.len()
+                            )));
+                            break;
+                        }
                         Ok(data) if data.is_empty() => {
                             eof = true;
                             break;
@@ -855,14 +846,12 @@ impl<R: Read, W: Write> SftpClient<R, W> {
 
             if !read_err.as_ref().is_some_and(SftpError::is_transport_error)
                 && !in_flight.is_empty()
-                && let Err(drain_err) = self.drain_read_responses(&mut in_flight)
-                && (read_err.is_none() || drain_err.is_transport_error())
             {
-                read_err = Some(drain_err);
+                let drain_res = self.drain_read_responses(&mut in_flight);
+                merge_cleanup_err(&mut read_err, drain_res);
             }
             if let Some(err) = read_err {
-                result = Err(err);
-                break;
+                return Err(err);
             }
             if batch_buf.is_empty() {
                 if short_read_hit {
@@ -881,7 +870,7 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                 }
                 let req_id = self.alloc_id();
                 if let Err(err) =
-                    self.send_write_buffered(req_id, &write_handle, write_offset, slice)
+                    self.send_write_buffered(req_id, write_handle, write_offset, slice)
                 {
                     write_err = Some(err);
                     break;
@@ -907,9 +896,7 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                             }
                             Err(err) => {
                                 let broken = err.is_transport_error();
-                                if write_err.is_none() || broken {
-                                    write_err = Some(err);
-                                }
+                                merge_cleanup_err(&mut write_err, Err(err));
                                 if broken {
                                     break;
                                 }
@@ -919,39 +906,11 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                 }
             }
             if let Some(err) = write_err {
-                result = Err(err);
-                break;
+                return Err(err);
             }
         }
 
-        if result.is_ok() {
-            result = Ok(write_offset);
-        }
-
-        let transport_broken = result
-            .as_ref()
-            .err()
-            .is_some_and(SftpError::is_transport_error);
-        if !transport_broken {
-            if let Err(close_err) = self.close(&write_handle)
-                && result.is_ok()
-            {
-                result = Err(close_err);
-            }
-            let still_broken = result
-                .as_ref()
-                .err()
-                .is_some_and(SftpError::is_transport_error);
-            if !still_broken
-                && let Err(close_err) = self.close(&read_handle)
-                && result.is_ok()
-                && close_err.is_transport_error()
-            {
-                result = Err(close_err);
-            }
-        }
-
-        result
+        Ok(write_offset)
     }
 
     /// Reads an open remote file handle from offset 0 to EOF using bounded in-flight pipelining
@@ -968,20 +927,43 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         is_cancelled: &dyn Fn() -> bool,
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), SftpError>,
     ) -> Result<u64, SftpError> {
+        self.read_pipelined_bounded(handle, known_size, None, is_cancelled, on_chunk)
+    }
+
+    /// Unified bounded/unbounded pipelined reader shared by [`Self::read_file_pipelined`] and
+    /// [`Self::read_file_prefix`].
+    ///
+    /// Rejects oversized `SSH_FXP_DATA` chunks (`data.len() > req_len`) and breaks immediately on
+    /// `SSH_FX_EOF` or empty `SSH_FXP_DATA` so in-flight higher-offset responses are drained
+    /// cleanly without emitting post-EOF data.
+    fn read_pipelined_bounded(
+        &mut self,
+        handle: &[u8],
+        known_size: Option<u64>,
+        max_bytes: Option<u64>,
+        is_cancelled: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), SftpError>,
+    ) -> Result<u64, SftpError> {
         let mut chunk_size = SFTP_PIPELINE_CHUNK_SIZE;
         let mut next_read_offset = 0u64;
         let mut total_read = 0u64;
         let mut in_flight: VecDeque<(u32, u64, usize)> =
             VecDeque::with_capacity(SFTP_PIPELINE_WINDOW);
-        let mut eof_reached = false;
         let mut transport_broken = false;
         let mut first_err: Option<SftpError> = None;
 
         'outer: loop {
-            if !eof_reached {
-                let target_window = match known_size {
-                    Some(size) if size > next_read_offset => {
-                        let remaining = size - next_read_offset;
+            let within_cap = max_bytes.is_none_or(|cap| next_read_offset < cap);
+            if within_cap {
+                let wanted_end = match (known_size, max_bytes) {
+                    (Some(sz), Some(cap)) if sz < cap => Some(sz.max(1)),
+                    (_, Some(cap)) => Some(cap),
+                    (Some(sz), None) => Some(sz),
+                    (None, None) => None,
+                };
+                let target_window = match wanted_end {
+                    Some(end) if end > next_read_offset => {
+                        let remaining = end - next_read_offset;
                         let needed = remaining.div_ceil(chunk_size as u64);
                         usize::try_from(needed)
                             .unwrap_or(SFTP_PIPELINE_WINDOW)
@@ -990,22 +972,30 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                     Some(_) => 1,
                     None => SFTP_PIPELINE_WINDOW,
                 };
+
                 let mut sent_any = false;
-                while in_flight.len() < target_window {
+                while in_flight.len() < target_window
+                    && max_bytes.is_none_or(|cap| next_read_offset < cap)
+                {
                     if is_cancelled() {
                         first_err = Some(SftpError::Cancelled);
                         break;
                     }
+                    let req_len_u64 = match max_bytes {
+                        Some(cap) => (cap - next_read_offset).min(chunk_size as u64),
+                        None => chunk_size as u64,
+                    };
+                    let req_len = u32::try_from(req_len_u64).unwrap_or(chunk_size as u32);
                     let req_id = self.alloc_id();
                     if let Err(err) =
-                        self.send_read_buffered(req_id, handle, next_read_offset, chunk_size as u32)
+                        self.send_read_buffered(req_id, handle, next_read_offset, req_len)
                     {
                         transport_broken = true;
                         first_err = Some(err);
                         break;
                     }
-                    in_flight.push_back((req_id, next_read_offset, chunk_size));
-                    next_read_offset += chunk_size as u64;
+                    in_flight.push_back((req_id, next_read_offset, req_len as usize));
+                    next_read_offset += req_len_u64;
                     sent_any = true;
                 }
                 if sent_any
@@ -1024,7 +1014,7 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                 break;
             };
 
-            let (pkt_type, body) = match read_packet(&mut self.reader) {
+            let (pkt_type, body) = match self.read_response(expected_id) {
                 Ok(pkt) => pkt,
                 Err(err) => {
                     transport_broken = true;
@@ -1032,44 +1022,51 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                     break;
                 }
             };
-            let mut dec = PacketDecoder::new(&body);
-            let resp_id = match dec.read_u32() {
-                Ok(id) => id,
-                Err(err) => {
-                    transport_broken = true;
-                    first_err = Some(err);
-                    break;
-                }
-            };
-            if let Err(err) = ensure_matching_id(expected_id, resp_id) {
-                transport_broken = true;
-                first_err = Some(err);
-                break;
-            }
+            let mut dec = PacketDecoder::new(&body[4..]);
 
             match pkt_type {
                 SSH_FXP_DATA => {
                     let data = match dec.read_bytes() {
-                        Ok(bytes) => bytes,
+                        Ok(chunk) => chunk,
                         Err(err) => {
                             transport_broken = true;
                             first_err = Some(err);
                             break;
                         }
                     };
-                    if data.is_empty() {
-                        eof_reached = true;
-                        continue;
+                    if data.len() > req_len {
+                        transport_broken = true;
+                        first_err = Some(SftpError::Protocol(format!(
+                            "READ response length {} exceeded requested {req_len}",
+                            data.len()
+                        )));
+                        break;
                     }
-                    if let Err(err) = on_chunk(&data) {
+                    if data.is_empty() {
+                        // Immediate break: drain remaining higher-offset in-flight packets without
+                        // emitting post-EOF data if the remote file grew concurrently.
+                        break 'outer;
+                    }
+                    let take = match max_bytes {
+                        Some(cap) => {
+                            let rem = usize::try_from(cap.saturating_sub(total_read))
+                                .unwrap_or(usize::MAX);
+                            data.len().min(rem)
+                        }
+                        None => data.len(),
+                    };
+                    if let Err(err) = on_chunk(&data[..take]) {
                         first_err = Some(err);
                         break;
                     }
-                    total_read += data.len() as u64;
+                    total_read += take as u64;
+                    if max_bytes.is_some_and(|cap| total_read >= cap) {
+                        break 'outer;
+                    }
 
                     if data.len() < req_len {
-                        // Short read: drain any ahead-of-offset in-flight packets so the wire
-                        // stays ordered, then issue one synchronous probe at the exact tail.
+                        // Short read: drain ahead-of-offset in-flight requests so the wire stays
+                        // ordered, then issue one synchronous probe at the exact tail offset.
                         if let Err(err) = self.drain_read_responses(&mut in_flight) {
                             transport_broken = err.is_transport_error();
                             first_err = Some(err);
@@ -1080,22 +1077,38 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                             break;
                         }
                         let tail_offset = req_offset + data.len() as u64;
-                        match self.read_single_chunk(handle, tail_offset, chunk_size as u32) {
+                        let probe_len_u64 = match max_bytes {
+                            Some(cap) => {
+                                cap.saturating_sub(total_read).min(chunk_size as u64).max(1)
+                            }
+                            None => chunk_size as u64,
+                        };
+                        let probe_len = u32::try_from(probe_len_u64).unwrap_or(chunk_size as u32);
+                        match self.read_single_chunk(handle, tail_offset, probe_len) {
                             Ok(Some(tail)) if !tail.is_empty() => {
-                                if let Err(err) = on_chunk(&tail) {
+                                let take_tail = match max_bytes {
+                                    Some(cap) => {
+                                        let rem = usize::try_from(cap.saturating_sub(total_read))
+                                            .unwrap_or(usize::MAX);
+                                        tail.len().min(rem)
+                                    }
+                                    None => tail.len(),
+                                };
+                                if let Err(err) = on_chunk(&tail[..take_tail]) {
                                     first_err = Some(err);
                                     break;
                                 }
-                                total_read += tail.len() as u64;
+                                total_read += take_tail as u64;
                                 next_read_offset = tail_offset + tail.len() as u64;
-                                // If the probe was also capped below `chunk_size`, adapt our
-                                // pipeline chunk size to the server's read limit.
-                                if tail.len() < chunk_size {
+                                if max_bytes.is_some_and(|cap| total_read >= cap) {
+                                    break 'outer;
+                                }
+                                if tail.len() < probe_len as usize {
                                     chunk_size = tail.len().clamp(1024, SFTP_PIPELINE_CHUNK_SIZE);
                                 }
                             }
                             Ok(_) => {
-                                eof_reached = true;
+                                break 'outer;
                             }
                             Err(err) => {
                                 transport_broken = err.is_transport_error();
@@ -1109,7 +1122,7 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                     Ok(SftpError::Status {
                         code: SSH_FX_EOF, ..
                     }) => {
-                        eof_reached = true;
+                        break 'outer;
                     }
                     Ok(status_err) => {
                         first_err = Some(status_err);
@@ -1131,12 +1144,9 @@ impl<R: Read, W: Write> SftpClient<R, W> {
             }
         }
 
-        if !transport_broken
-            && !in_flight.is_empty()
-            && let Err(drain_err) = self.drain_read_responses(&mut in_flight)
-            && (first_err.is_none() || drain_err.is_transport_error())
-        {
-            first_err = Some(drain_err);
+        if !transport_broken && !in_flight.is_empty() {
+            let drain_res = self.drain_read_responses(&mut in_flight);
+            merge_cleanup_err(&mut first_err, drain_res);
         }
 
         if let Some(err) = first_err {
@@ -1193,192 +1203,26 @@ impl<R: Read, W: Write> SftpClient<R, W> {
             .and_then(|sz| usize::try_from(sz).ok())
             .map_or(target_cap.min(64 * 1024), |sz| sz.min(target_cap));
         let mut bytes = Vec::with_capacity(initial_cap);
-        let mut chunk_size = SFTP_PIPELINE_CHUNK_SIZE;
-        let mut next_read_offset = 0u64;
-        let mut in_flight: VecDeque<(u32, u64, usize)> =
-            VecDeque::with_capacity(SFTP_PIPELINE_WINDOW);
-        let mut eof_reached = false;
-        let mut transport_broken = false;
-        let mut first_err: Option<SftpError> = None;
 
-        'outer: loop {
-            if !eof_reached && bytes.len() < target_cap && next_read_offset < target_cap as u64 {
-                let wanted_end = match total_size {
-                    Some(sz) if sz < target_cap as u64 => sz.max(1),
-                    _ => target_cap as u64,
-                };
-                let target_window = if next_read_offset < wanted_end {
-                    let remaining = wanted_end - next_read_offset;
-                    let needed = remaining.div_ceil(chunk_size as u64);
-                    usize::try_from(needed)
-                        .unwrap_or(SFTP_PIPELINE_WINDOW)
-                        .clamp(1, SFTP_PIPELINE_WINDOW)
-                } else {
-                    1
-                };
-
-                let mut sent_any = false;
-                while in_flight.len() < target_window && next_read_offset < target_cap as u64 {
-                    if is_cancelled() {
-                        first_err = Some(SftpError::Cancelled);
-                        break;
-                    }
-                    let req_len_u64 = (target_cap as u64 - next_read_offset).min(chunk_size as u64);
-                    let req_len = u32::try_from(req_len_u64).unwrap_or(chunk_size as u32);
-                    let req_id = self.alloc_id();
-                    if let Err(err) =
-                        self.send_read_buffered(req_id, &handle, next_read_offset, req_len)
-                    {
-                        transport_broken = true;
-                        first_err = Some(err);
-                        break;
-                    }
-                    in_flight.push_back((req_id, next_read_offset, req_len as usize));
-                    next_read_offset += req_len_u64;
-                    sent_any = true;
-                }
-                if sent_any
-                    && !transport_broken
-                    && let Err(err) = self.writer.flush()
-                {
-                    transport_broken = true;
-                    first_err = Some(SftpError::Io(err));
-                }
-                if first_err.is_some() {
-                    break 'outer;
-                }
-            }
-
-            let Some((expected_id, req_offset, req_len)) = in_flight.pop_front() else {
-                break;
-            };
-
-            let (pkt_type, body) = match read_packet(&mut self.reader) {
-                Ok(pkt) => pkt,
-                Err(err) => {
-                    transport_broken = true;
-                    first_err = Some(err);
-                    break;
-                }
-            };
-            let mut dec = PacketDecoder::new(&body);
-            let resp_id = match dec.read_u32() {
-                Ok(id) => id,
-                Err(err) => {
-                    transport_broken = true;
-                    first_err = Some(err);
-                    break;
-                }
-            };
-            if let Err(err) = ensure_matching_id(expected_id, resp_id) {
-                transport_broken = true;
-                first_err = Some(err);
-                break;
-            }
-
-            match pkt_type {
-                SSH_FXP_DATA => {
-                    let data = match dec.read_bytes() {
-                        Ok(chunk) => chunk,
-                        Err(err) => {
-                            transport_broken = true;
-                            first_err = Some(err);
-                            break;
-                        }
-                    };
-                    if data.is_empty() {
-                        eof_reached = true;
-                        continue;
-                    }
-                    let take = data.len().min(target_cap.saturating_sub(bytes.len()));
-                    bytes.extend_from_slice(&data[..take]);
-                    if bytes.len() >= target_cap {
-                        break 'outer;
-                    }
-
-                    if data.len() < req_len {
-                        // Short read before hitting `target_cap`: drain ahead-of-offset requests
-                        // and probe synchronously at the exact tail offset.
-                        if let Err(err) = self.drain_read_responses(&mut in_flight) {
-                            transport_broken = err.is_transport_error();
-                            first_err = Some(err);
-                            break;
-                        }
-                        if is_cancelled() {
-                            first_err = Some(SftpError::Cancelled);
-                            break;
-                        }
-                        let tail_offset = req_offset + data.len() as u64;
-                        let probe_len_u64 = ((target_cap - bytes.len()) as u64)
-                            .min(chunk_size as u64)
-                            .max(1);
-                        let probe_len = u32::try_from(probe_len_u64).unwrap_or(chunk_size as u32);
-                        match self.read_single_chunk(&handle, tail_offset, probe_len) {
-                            Ok(Some(tail)) if !tail.is_empty() => {
-                                let take_tail =
-                                    tail.len().min(target_cap.saturating_sub(bytes.len()));
-                                bytes.extend_from_slice(&tail[..take_tail]);
-                                next_read_offset = tail_offset + tail.len() as u64;
-                                if bytes.len() >= target_cap {
-                                    break 'outer;
-                                }
-                                if tail.len() < probe_len as usize {
-                                    chunk_size = tail.len().clamp(1024, SFTP_PIPELINE_CHUNK_SIZE);
-                                }
-                            }
-                            Ok(_) => {
-                                eof_reached = true;
-                            }
-                            Err(err) => {
-                                transport_broken = err.is_transport_error();
-                                first_err = Some(err);
-                                break;
-                            }
-                        }
-                    }
-                }
-                SSH_FXP_STATUS => match decode_status(&mut dec) {
-                    Ok(SftpError::Status {
-                        code: SSH_FX_EOF, ..
-                    }) => {
-                        eof_reached = true;
-                    }
-                    Ok(status_err) => {
-                        first_err = Some(status_err);
-                        break;
-                    }
-                    Err(proto_err) => {
-                        transport_broken = true;
-                        first_err = Some(proto_err);
-                        break;
-                    }
+        let mut first_err = self
+            .read_pipelined_bounded(
+                &handle,
+                total_size,
+                Some(target_cap as u64),
+                is_cancelled,
+                &mut |chunk| {
+                    bytes.extend_from_slice(chunk);
+                    Ok(())
                 },
-                other => {
-                    transport_broken = true;
-                    first_err = Some(SftpError::Protocol(format!(
-                        "unexpected response {other} to READ"
-                    )));
-                    break;
-                }
-            }
-        }
+            )
+            .err();
 
-        if !transport_broken
-            && !in_flight.is_empty()
-            && let Err(drain_err) = self.drain_read_responses(&mut in_flight)
-            && (first_err.is_none() || drain_err.is_transport_error())
+        if !first_err
+            .as_ref()
+            .is_some_and(SftpError::is_transport_error)
         {
-            if drain_err.is_transport_error() {
-                transport_broken = true;
-            }
-            first_err = Some(drain_err);
-        }
-
-        if !transport_broken
-            && let Err(close_err) = self.close(&handle)
-            && (first_err.is_none() || close_err.is_transport_error())
-        {
-            first_err = Some(close_err);
+            let close_res = self.close(&handle);
+            merge_cleanup_err(&mut first_err, close_res);
         }
 
         if let Some(err) = first_err {
@@ -1418,19 +1262,37 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                 self.write_state_abort(&mut session)?;
                 return Err(SftpError::Cancelled);
             }
-            let n = match source.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(err) => {
-                    self.write_state_abort(&mut session)?;
-                    return Err(SftpError::Status {
-                        code: SSH_FX_FAILURE,
-                        message: format!("Failed to read local source: {err}"),
-                    });
+            // Coalesce short source reads (e.g. Deflate streams) up to one full SFTP chunk before
+            // emitting a packet so network framing overhead stays minimal.
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match source.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        filled += n;
+                        if is_cancelled() {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        self.write_state_abort(&mut session)?;
+                        return Err(SftpError::Status {
+                            code: SSH_FX_FAILURE,
+                            message: format!("Failed to read local source: {err}"),
+                        });
+                    }
                 }
-            };
+            }
+            if filled == 0 {
+                break;
+            }
+            if is_cancelled() {
+                self.write_state_abort(&mut session)?;
+                return Err(SftpError::Cancelled);
+            }
             if let Err(err) =
-                self.write_state_chunk(&mut session, &buf[..n], is_cancelled, on_progress)
+                self.write_state_chunk(&mut session, &buf[..filled], is_cancelled, on_progress)
             {
                 let drain_res = self.write_state_abort(&mut session);
                 if let Err(transport_err) = drain_res
@@ -1657,13 +1519,19 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         self.send_read_buffered(req_id, handle, offset, len)?;
         self.writer.flush()?;
 
-        let (pkt_type, body) = read_packet(&mut self.reader)?;
-        let mut dec = PacketDecoder::new(&body);
-        let resp_id = dec.read_u32()?;
-        ensure_matching_id(req_id, resp_id)?;
-
+        let (pkt_type, body) = self.read_response(req_id)?;
+        let mut dec = PacketDecoder::new(&body[4..]);
         match pkt_type {
-            SSH_FXP_DATA => Ok(Some(dec.read_bytes()?)),
+            SSH_FXP_DATA => {
+                let data = dec.read_bytes()?;
+                if data.len() > len as usize {
+                    return Err(SftpError::Protocol(format!(
+                        "READ response length {} exceeded requested {len}",
+                        data.len()
+                    )));
+                }
+                Ok(Some(data))
+            }
             SSH_FXP_STATUS => match decode_status(&mut dec)? {
                 SftpError::Status {
                     code: SSH_FX_EOF, ..
@@ -1685,13 +1553,11 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         }
         self.writer.flush()?;
         while let Some((expected_id, _, _)) = in_flight.pop_front() {
-            let (pkt_type, body) = read_packet(&mut self.reader)?;
-            let mut dec = PacketDecoder::new(&body);
-            let resp_id = dec.read_u32()?;
-            ensure_matching_id(expected_id, resp_id)?;
+            let (pkt_type, body) = self.read_response(expected_id)?;
+            let mut dec = PacketDecoder::new(&body[4..]);
             match pkt_type {
                 SSH_FXP_DATA => {
-                    let _ = dec.read_bytes()?;
+                    dec.skip_bytes()?;
                 }
                 SSH_FXP_STATUS => {
                     let _ = decode_status(&mut dec)?;
@@ -1707,11 +1573,8 @@ impl<R: Read, W: Write> SftpClient<R, W> {
     }
 
     fn expect_ok_status(&mut self, req_id: u32, op_name: &str) -> Result<(), SftpError> {
-        let (pkt_type, body) = read_packet(&mut self.reader)?;
-        let mut dec = PacketDecoder::new(&body);
-        let resp_id = dec.read_u32()?;
-        ensure_matching_id(req_id, resp_id)?;
-
+        let (pkt_type, body) = self.read_response(req_id)?;
+        let mut dec = PacketDecoder::new(&body[4..]);
         match pkt_type {
             SSH_FXP_STATUS => match decode_status(&mut dec)? {
                 SftpError::Status {
@@ -1732,11 +1595,8 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         push_str(&mut payload, path);
         write_packet(&mut self.writer, packet_type, &payload)?;
 
-        let (pkt_type, body) = read_packet(&mut self.reader)?;
-        let mut dec = PacketDecoder::new(&body);
-        let resp_id = dec.read_u32()?;
-        ensure_matching_id(req_id, resp_id)?;
-
+        let (pkt_type, body) = self.read_response(req_id)?;
+        let mut dec = PacketDecoder::new(&body[4..]);
         match pkt_type {
             SSH_FXP_ATTRS => decode_attrs(&mut dec),
             SSH_FXP_STATUS => Err(decode_status(&mut dec)?),
@@ -1772,6 +1632,7 @@ impl<R: Read, W: Write> SftpClient<R, W> {
                 break;
             }
             match self.readdir_batch(&handle) {
+                Ok(Some(batch)) if batch.is_empty() => break,
                 Ok(Some(batch)) => {
                     for item in batch {
                         if item.filename == "." || item.filename == ".." {
@@ -1799,12 +1660,11 @@ impl<R: Read, W: Write> SftpClient<R, W> {
             }
         }
 
-        // Only attempt CLOSE when the transport is still healthy; ignore secondary close errors
-        // if an earlier read error occurred, but propagate transport errors on close.
+        // Only attempt CLOSE when the transport is still healthy; always escalate transport
+        // errors from CLOSE so the session manager evicts a broken/desynchronized session.
         let transport_broken = read_err.as_ref().is_some_and(SftpError::is_transport_error);
         if !transport_broken
-            && let Err(close_err) = self.close_handle(&handle)
-            && read_err.is_none()
+            && let Err(close_err) = self.close(&handle)
             && close_err.is_transport_error()
         {
             return Err(close_err);
@@ -1823,11 +1683,8 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         push_str(&mut payload, path);
         write_packet(&mut self.writer, SSH_FXP_OPENDIR, &payload)?;
 
-        let (pkt_type, body) = read_packet(&mut self.reader)?;
-        let mut dec = PacketDecoder::new(&body);
-        let resp_id = dec.read_u32()?;
-        ensure_matching_id(req_id, resp_id)?;
-
+        let (pkt_type, body) = self.read_response(req_id)?;
+        let mut dec = PacketDecoder::new(&body[4..]);
         match pkt_type {
             SSH_FXP_HANDLE => dec.read_bytes(),
             SSH_FXP_STATUS => Err(decode_status(&mut dec)?),
@@ -1844,11 +1701,8 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         push_bytes(&mut payload, handle);
         write_packet(&mut self.writer, SSH_FXP_READDIR, &payload)?;
 
-        let (pkt_type, body) = read_packet(&mut self.reader)?;
-        let mut dec = PacketDecoder::new(&body);
-        let resp_id = dec.read_u32()?;
-        ensure_matching_id(req_id, resp_id)?;
-
+        let (pkt_type, body) = self.read_response(req_id)?;
+        let mut dec = PacketDecoder::new(&body[4..]);
         match pkt_type {
             SSH_FXP_NAME => Ok(Some(decode_name_entries(&mut dec)?)),
             SSH_FXP_STATUS => {
@@ -1865,34 +1719,24 @@ impl<R: Read, W: Write> SftpClient<R, W> {
             ))),
         }
     }
+}
 
-    fn close_handle(&mut self, handle: &[u8]) -> Result<(), SftpError> {
-        let req_id = self.alloc_id();
-        let mut payload = Vec::with_capacity(8 + handle.len());
-        push_u32(&mut payload, req_id);
-        push_bytes(&mut payload, handle);
-        write_packet(&mut self.writer, SSH_FXP_CLOSE, &payload)?;
-
-        let (pkt_type, body) = read_packet(&mut self.reader)?;
-        let mut dec = PacketDecoder::new(&body);
-        let resp_id = dec.read_u32()?;
-        ensure_matching_id(req_id, resp_id)?;
-
-        match pkt_type {
-            SSH_FXP_STATUS => {
-                let err = decode_status(&mut dec)?;
-                match err {
-                    SftpError::Status {
-                        code: SSH_FX_OK, ..
-                    } => Ok(()),
-                    other => Err(other),
-                }
-            }
-            other => Err(SftpError::Protocol(format!(
-                "unexpected response {other} to CLOSE"
-            ))),
-        }
+fn merge_cleanup_err(primary: &mut Option<SftpError>, cleanup: Result<(), SftpError>) {
+    if let Err(err) = cleanup
+        && (primary.is_none() || err.is_transport_error())
+    {
+        *primary = Some(err);
     }
+}
+
+/// Parameters describing a same-session SFTP file copy.
+#[derive(Clone, Copy, Debug)]
+pub struct SftpCopyTarget<'a> {
+    pub src_path: &'a str,
+    pub dst_path: &'a str,
+    pub known_size: Option<u64>,
+    pub dst_pflags: u32,
+    pub dst_attrs: SftpAttrs,
 }
 
 /// Owned pipelined write session state for an open remote SFTP file handle.
@@ -2130,6 +1974,12 @@ impl<'a> PacketDecoder<'a> {
         Ok(self.take(len)?.to_vec())
     }
 
+    fn skip_bytes(&mut self) -> Result<(), SftpError> {
+        let len = self.read_u32()? as usize;
+        let _ = self.take(len)?;
+        Ok(())
+    }
+
     fn read_string_lossy(&mut self) -> Result<String, SftpError> {
         let len = self.read_u32()? as usize;
         let raw = self.take(len)?;
@@ -2147,7 +1997,7 @@ fn decode_status(dec: &mut PacketDecoder<'_>) -> Result<SftpError, SftpError> {
         String::new()
     };
     if dec.remaining() >= 4 {
-        let _lang = dec.read_string_lossy()?;
+        dec.skip_bytes()?;
     }
     Ok(SftpError::Status { code, message })
 }
@@ -2173,8 +2023,8 @@ fn decode_attrs(dec: &mut PacketDecoder<'_>) -> Result<SftpAttrs, SftpError> {
     if flags & SSH_FILEXFER_ATTR_EXTENDED != 0 {
         let count = dec.read_u32()?;
         for _ in 0..count {
-            let _ext_type = dec.read_string_lossy()?;
-            let _ext_data = dec.read_bytes()?;
+            dec.skip_bytes()?;
+            dec.skip_bytes()?;
         }
     }
 
@@ -2251,6 +2101,7 @@ mod tests {
         next_handle_id: u32,
         readlink_responses: HashMap<String, String>,
         max_read_chunk: Option<usize>,
+        oversize_read_extra_bytes: usize,
         reject_copy_data_unsupported: bool,
         fail_write_after_offset: Option<u64>,
         fstat_unsupported: bool,
@@ -2283,6 +2134,7 @@ mod tests {
                 next_handle_id: 1,
                 readlink_responses: HashMap::new(),
                 max_read_chunk: None,
+                oversize_read_extra_bytes: 0,
                 reject_copy_data_unsupported: false,
                 fail_write_after_offset: None,
                 fstat_unsupported: false,
@@ -2408,9 +2260,13 @@ mod tests {
                     }
                     let cap = self.max_read_chunk.unwrap_or(req_len).min(req_len);
                     let end = (offset + cap).min(content.len());
+                    let mut chunk = content[offset..end].to_vec();
+                    if self.oversize_read_extra_bytes > 0 {
+                        chunk.resize(req_len + self.oversize_read_extra_bytes, b'Z');
+                    }
                     let mut resp = Vec::new();
                     push_u32(&mut resp, id);
-                    push_bytes(&mut resp, &content[offset..end]);
+                    push_bytes(&mut resp, &chunk);
                     self.enqueue_packet(SSH_FXP_DATA, &resp);
                 }
                 SSH_FXP_WRITE => {
@@ -2952,44 +2808,54 @@ mod tests {
         let mut client = SftpClient::connect(reader, server).expect("handshake");
         let mut reported = 0u64;
         let copied = client
-            .copy_data_file(
-                "/src.bin",
-                "/dst.bin",
-                payload.len() as u64,
-                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
-                SftpAttrs::default(),
+            .copy_file_same_session(
+                &SftpCopyTarget {
+                    src_path: "/src.bin",
+                    dst_path: "/dst.bin",
+                    known_size: Some(payload.len() as u64),
+                    dst_pflags: SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL,
+                    dst_attrs: SftpAttrs::default(),
+                },
                 &|| false,
                 &mut |delta| reported += delta,
             )
             .expect("copy_data");
-        assert!(copied);
+        assert_eq!(copied, payload.len() as u64);
         assert_eq!(reported, payload.len() as u64);
         assert_eq!(files.lock().expect("files").get("/dst.bin"), Some(&payload));
         assert_eq!(closed.lock().expect("closed").len(), 2);
 
-        // Server advertising copy-data but rejecting it with SSH_FX_OP_UNSUPPORTED closes handles
-        // cleanly and returns Ok(false) so caller can fall back to pipelined streaming.
+        // Server advertising copy-data but rejecting it with SSH_FX_OP_UNSUPPORTED transparently
+        // falls back to pipelined streaming across the SAME already-open SSH_FXF_EXCL handles.
         let (mut fb_server, fb_reader, fb_closed) = MockSftpServer::new(vec![]);
         fb_server.version_extensions = vec![(EXT_COPY_DATA.to_owned(), b"1".to_vec())];
         fb_server.reject_copy_data_unsupported = true;
-        fb_server
-            .files
+        let fb_files = Arc::clone(&fb_server.files);
+        fb_files
             .lock()
             .expect("files")
             .insert("/src.bin".to_owned(), vec![1, 2, 3, 4]);
         let mut fb_client = SftpClient::connect(fb_reader, fb_server).expect("handshake");
-        let fallback = fb_client
-            .copy_data_file(
-                "/src.bin",
-                "/dst.bin",
-                4,
-                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
-                SftpAttrs::default(),
+        let mut fb_reported = 0u64;
+        let fallback_copied = fb_client
+            .copy_file_same_session(
+                &SftpCopyTarget {
+                    src_path: "/src.bin",
+                    dst_path: "/dst.bin",
+                    known_size: None,
+                    dst_pflags: SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL,
+                    dst_attrs: SftpAttrs::default(),
+                },
                 &|| false,
-                &mut |_| {},
+                &mut |delta| fb_reported += delta,
             )
-            .expect("fallback signal");
-        assert!(!fallback);
+            .expect("fallback stream copy over SSH_FXF_EXCL");
+        assert_eq!(fallback_copied, 4);
+        assert_eq!(fb_reported, 4);
+        assert_eq!(
+            fb_files.lock().expect("files").get("/dst.bin"),
+            Some(&vec![1, 2, 3, 4])
+        );
         assert_eq!(fb_closed.lock().expect("closed").len(), 2);
         assert_eq!(
             fb_client.realpath(".").expect("session reusable"),
@@ -3349,5 +3215,116 @@ mod tests {
         assert_eq!(closed_handles.lock().expect("closed").len(), 1);
         let names: Vec<&str> = entries.iter().map(|e| e.filename.as_str()).collect();
         assert_eq!(names, vec![" a ", "...", ".config", "a\\b", "\u{FFFD}.txt"]);
+    }
+
+    #[test]
+    fn sftp_rejects_oversized_data_packet_from_server() {
+        let (mut server, reader, closed_handles) = MockSftpServer::new(vec![]);
+        server
+            .files
+            .lock()
+            .expect("files")
+            .insert("/remote/small.bin".to_owned(), b"hello".to_vec());
+        server.oversize_read_extra_bytes = 16;
+
+        let mut client = SftpClient::connect(reader, server).expect("handshake");
+        let err = client
+            .read_file_prefix("/remote/small.bin", 128, false, &|| false)
+            .expect_err("server DATA packet larger than requested length must fail");
+        assert!(
+            matches!(err, SftpError::Protocol(ref msg) if msg.contains("exceeded requested")),
+            "expected protocol error for oversized DATA packet, got {err:?}"
+        );
+        assert!(
+            err.is_transport_error(),
+            "oversized DATA packet must poison the session so the manager evicts it"
+        );
+        assert_eq!(closed_handles.lock().expect("closed").len(), 0);
+    }
+
+    #[test]
+    fn sftp_copy_file_same_session_handles_unknown_size_and_copy_data_fallback_under_excl() {
+        let payload = vec![0x5Au8; 96 * 1024 + 137];
+
+        // 1. fstat resolves unknown size, server rejects copy-data with OP_UNSUPPORTED,
+        // and fallback streams over the already-open SSH_FXF_EXCL destination handle.
+        let (mut server, reader, closed_handles) = MockSftpServer::new(vec![]);
+        server.version_extensions = vec![("copy-data".to_owned(), b"1".to_vec())];
+        server.reject_copy_data_unsupported = true;
+        let files = Arc::clone(&server.files);
+        let ops = Arc::clone(&server.recorded_ops);
+        files
+            .lock()
+            .expect("files")
+            .insert("/remote/src.bin".to_owned(), payload.clone());
+
+        let mut client = SftpClient::connect(reader, server).expect("handshake");
+        let mut progress_bytes = 0u64;
+        let copied = client
+            .copy_file_same_session(
+                &SftpCopyTarget {
+                    src_path: "/remote/src.bin",
+                    dst_path: "/remote/dst.bin",
+                    known_size: None,
+                    dst_pflags: SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL,
+                    dst_attrs: SftpAttrs {
+                        size: None,
+                        permissions: Some(0o644),
+                        mtime: Some(1_700_000_000),
+                    },
+                },
+                &|| false,
+                &mut |delta| progress_bytes += delta,
+            )
+            .expect("fallback copy must succeed even with SSH_FXF_EXCL and copy-data rejection");
+
+        assert_eq!(copied, payload.len() as u64);
+        assert_eq!(progress_bytes, payload.len() as u64);
+        assert!(
+            ops.lock()
+                .expect("ops")
+                .iter()
+                .any(|op| matches!(op, RecordedOp::CopyData { .. })),
+            "expected copy-data attempt before stream fallback"
+        );
+        assert_eq!(
+            files.lock().expect("files").get("/remote/dst.bin"),
+            Some(&payload)
+        );
+        assert_eq!(closed_handles.lock().expect("closed").len(), 2);
+
+        // 2. When both known_size and fstat are unavailable, streaming still copies the full payload.
+        let (mut server2, reader2, closed_handles2) = MockSftpServer::new(vec![]);
+        server2.version_extensions = vec![("copy-data".to_owned(), b"1".to_vec())];
+        server2.fstat_unsupported = true;
+        let files2 = Arc::clone(&server2.files);
+        files2
+            .lock()
+            .expect("files2")
+            .insert("/remote/src.bin".to_owned(), payload.clone());
+
+        let mut client2 = SftpClient::connect(reader2, server2).expect("handshake 2");
+        let mut progress_bytes2 = 0u64;
+        let copied2 = client2
+            .copy_file_same_session(
+                &SftpCopyTarget {
+                    src_path: "/remote/src.bin",
+                    dst_path: "/remote/dst2.bin",
+                    known_size: None,
+                    dst_pflags: SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL,
+                    dst_attrs: SftpAttrs::default(),
+                },
+                &|| false,
+                &mut |delta| progress_bytes2 += delta,
+            )
+            .expect("stream copy must handle unknown size when fstat is unsupported");
+
+        assert_eq!(copied2, payload.len() as u64);
+        assert_eq!(progress_bytes2, payload.len() as u64);
+        assert_eq!(
+            files2.lock().expect("files2").get("/remote/dst2.bin"),
+            Some(&payload)
+        );
+        assert_eq!(closed_handles2.lock().expect("closed2").len(), 2);
     }
 }

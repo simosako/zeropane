@@ -589,6 +589,7 @@ impl AppState {
         self.status_notice = Some(format!("Terminal set to {display_name}"));
         self.flush_persisted_state();
         self.sync_native_menus();
+        self.sync_standard_undo_menu();
     }
 
     /// Opens the native macOS `NSOpenPanel` so the user can choose a custom `.app` terminal.
@@ -634,6 +635,9 @@ impl AppState {
 
     /// Opens `side`'s current directory in the configured macOS terminal.
     pub fn open_pane_in_terminal(&mut self, side: PaneSide, tx: &mut Tx) -> bool {
+        if self.window_closed {
+            return false;
+        }
         let Some(dir) = self.pane(side).local_cwd().map(Path::to_path_buf) else {
             self.status_notice =
                 Some("Open in Terminal is only available for local folders".to_owned());

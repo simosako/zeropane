@@ -55,7 +55,12 @@ const OP_PROGRESS_INDETERMINATE_WIDTH: f32 = 36.0;
 #[must_use]
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = theme::dark_palette();
-    let hair = (1.0 / cx.env().scale).max(0.5);
+    let scale = cx.env().scale;
+    let hair = if scale.is_finite() && scale > 0.0 {
+        (1.0 / scale).max(0.5)
+    } else {
+        1.0
+    };
     let insets = cx.chrome_insets();
 
     let mut root = col()

@@ -126,17 +126,29 @@ pub fn wait_until(timeout: Duration, desc: &str, mut pred: impl FnMut() -> bool)
     }
 }
 
-/// Waits for an asynchronously decoded `rune::Image` to finish decoding and asserts readiness.
-pub fn wait_for_image_ready(image: &rune::Image) {
+/// Waits for an asynchronously decoded `rune::Image` to settle (either ready or error).
+pub fn wait_for_image_settled(image: &rune::Image) {
     let _ = image.wait();
     wait_until(Duration::from_secs(2), "image decode to settle", || {
         image.is_ready() || image.error().is_some()
     });
+}
+
+/// Waits for an asynchronously decoded `rune::Image` to finish decoding and asserts readiness.
+pub fn wait_for_image_ready(image: &rune::Image) {
+    wait_for_image_settled(image);
     assert!(
         image.is_ready(),
         "image failed to become ready: {:?}",
         image.error()
     );
+}
+
+/// Creates a fake macOS `.app` bundle directory under `parent` for deterministic app-catalog tests.
+pub fn make_bundle(parent: &Path, name: &str) -> PathBuf {
+    let bundle = parent.join(name);
+    fs::create_dir_all(&bundle).expect("create fake .app bundle");
+    bundle
 }
 
 /// Constructs an `AppState` backed by two real temporary directories with populated `dev_id`s.

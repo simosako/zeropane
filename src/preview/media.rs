@@ -55,12 +55,26 @@ pub(super) fn load_image_handoff(
         None,
         false,
     ) {
-        Ok((fallback_meta, file_size)) => PreviewOutcome::new(
-            path,
-            kind_label,
-            file_size,
-            PreviewPayload::StartImage { fallback_meta },
-        ),
+        Ok((fallback_meta, file_size)) => {
+            if file_size.is_some_and(|len| len > super::LOCAL_IMAGE_PREVIEW_MAX_BYTES) {
+                return PreviewOutcome::metadata_fallback(
+                    path,
+                    kind_label,
+                    file_size,
+                    fallback_meta,
+                    format!(
+                        "Image exceeds Quick Look size limit ({}) — press Return to open with the default macOS app.",
+                        crate::fs::format_bytes(super::LOCAL_IMAGE_PREVIEW_MAX_BYTES),
+                    ),
+                );
+            }
+            PreviewOutcome::new(
+                path,
+                kind_label,
+                file_size,
+                PreviewPayload::StartImage { fallback_meta },
+            )
+        }
         Err(err) => PreviewOutcome::error(path, kind_label, None, err),
     }
 }
@@ -157,6 +171,16 @@ pub(super) fn load_pdf_preview_with_limit(
         Ok(res) => res,
         Err(err) => return PreviewOutcome::error(path, kind_label, None, err),
     };
+
+    if super::is_non_regular_special_file(path) {
+        return PreviewOutcome::metadata_fallback(
+            path,
+            kind_label,
+            file_size,
+            fallback_meta,
+            "Special files (pipes, sockets, or devices) cannot be previewed.".to_owned(),
+        );
+    }
 
     if file_size.is_some_and(|len| len > max_bytes as u64) {
         return PreviewOutcome::metadata_fallback(

@@ -472,12 +472,15 @@ pub fn plan_transfer(kind: TransferKind, src: &Path, dst_dir: &Path) -> Transfer
 /// Computes a unique macOS-style sibling path inside `dst_dir` (e.g., `main 2.rs`, `MyApp 2.app`).
 #[must_use]
 pub fn unique_sibling_path(dst_dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+    const MAX_SIBLING_ATTEMPTS: u32 = 10_000;
     let (stem, suffix) = split_name_for_duplicate(name, is_dir);
-    for counter in 2u32.. {
+    for counter in 2u32..=MAX_SIBLING_ATTEMPTS {
         let candidate_name = format!("{stem} {counter}{suffix}");
         let candidate = dst_dir.join(candidate_name);
-        if fs::symlink_metadata(&candidate).is_err() {
-            return candidate;
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return candidate,
+            Ok(_) => continue,
+            Err(_) => return candidate,
         }
     }
     dst_dir.join(format!("{name} copy"))
@@ -553,12 +556,6 @@ pub fn entry_name_exists(parent_dir: &Path, name: &str) -> bool {
     fs::symlink_metadata(parent_dir.join(name)).is_ok()
 }
 
-/// Returns `true` when an entry with `name` already exists inside `parent_dir`.
-#[must_use]
-pub fn folder_name_exists(parent_dir: &Path, name: &str) -> bool {
-    entry_name_exists(parent_dir, name)
-}
-
 /// Creates a new 0-byte regular file `raw_name` atomically inside `parent_dir` off the UI thread.
 #[must_use]
 pub fn execute_create_file(parent_dir: &Path, raw_name: &str) -> OpOutcome {
@@ -613,25 +610,45 @@ pub fn execute_create_folder(parent_dir: &Path, raw_name: &str) -> OpOutcome {
     }
 }
 
-fn is_same_inode(src_meta: &fs::Metadata, dst: &Path) -> bool {
+/// Returns `true` when `src` and `dst` are in the same parent directory, share the same `(dev, ino)`,
+/// and differ only in character case (macOS APFS case-insensitive rename).
+///
+/// Distinct hard links to the same inode (`a.txt` and `b.txt`) have different case-folded names and
+/// therefore return `false`, preventing POSIX `rename(2)` from silently succeeding as a no-op.
+fn is_case_only_same_inode_rename(src: &Path, src_meta: &fs::Metadata, dst: &Path) -> bool {
+    let (Some(src_parent), Some(dst_parent), Some(src_name), Some(dst_name)) =
+        (src.parent(), dst.parent(), src.file_name(), dst.file_name())
+    else {
+        return false;
+    };
+    if src_parent != dst_parent {
+        return false;
+    }
+    let same_name_ci = match (src_name.to_str(), dst_name.to_str()) {
+        (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+        _ => false,
+    };
+    if !same_name_ci {
+        return false;
+    }
     let Ok(dst_meta) = fs::symlink_metadata(dst) else {
         return false;
     };
     (src_meta.dev(), src_meta.ino()) == (dst_meta.dev(), dst_meta.ino())
 }
 
-fn is_distinct_existing_entry(src_meta: &fs::Metadata, dst: &Path) -> bool {
-    let Ok(dst_meta) = fs::symlink_metadata(dst) else {
+fn is_distinct_existing_entry(src: &Path, src_meta: &fs::Metadata, dst: &Path) -> bool {
+    if fs::symlink_metadata(dst).is_err() {
         return false;
-    };
-    (src_meta.dev(), src_meta.ino()) != (dst_meta.dev(), dst_meta.ino())
+    }
+    !is_case_only_same_inode_rename(src, src_meta, dst)
 }
 
 /// Atomically renames `src` to `dst` without overwriting a distinct existing entry.
 ///
 /// Uses Darwin's `renamex_np(RENAME_EXCL)` when supported and falls back to `fs::rename` only on
 /// filesystems returning `ENOTSUP`/`EOPNOTSUPP`/`ENOSYS` (such as exFAT).
-fn rename_exclusive_or_fallback(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn rename_exclusive_or_fallback(src: &Path, dst: &Path) -> io::Result<()> {
     match macos_clone::try_rename_excl(src, dst)? {
         RenameExclAttempt::Renamed => Ok(()),
         RenameExclAttempt::Unsupported => {
@@ -647,9 +664,9 @@ fn rename_exclusive_or_fallback(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Renames `src` to `dst` in-place, allowing macOS APFS case-only renames on the same inode while
-/// using atomic `RENAME_EXCL` whenever `dst` is not already the same inode as `src`.
+/// using atomic `RENAME_EXCL` whenever `dst` is not a case-only alias of `src`.
 fn rename_in_place_safe(src_meta: &fs::Metadata, src: &Path, dst: &Path) -> io::Result<()> {
-    if is_same_inode(src_meta, dst) {
+    if is_case_only_same_inode_rename(src, src_meta, dst) {
         fs::rename(src, dst)
     } else {
         rename_exclusive_or_fallback(src, dst)
@@ -657,10 +674,10 @@ fn rename_in_place_safe(src_meta: &fs::Metadata, src: &Path, dst: &Path) -> io::
 }
 
 /// Returns `true` when renaming `src` to `new_name` in its parent directory would collide with a
-/// distinct existing entry.
+/// distinct existing entry (including a separate hard link to the same inode).
 ///
-/// Compares `(dev, ino)` so macOS APFS case-only renames (e.g., `readme.md` to `README.md`) refer
-/// to the same inode and are allowed without a false collision.
+/// Compares `(dev, ino)` and case-folded names so macOS APFS case-only renames (e.g., `readme.md`
+/// to `README.md`) are allowed without a false collision.
 #[must_use]
 pub fn rename_would_collide(src: &Path, new_name: &str) -> bool {
     let Ok(src_meta) = fs::symlink_metadata(src) else {
@@ -669,7 +686,7 @@ pub fn rename_would_collide(src: &Path, new_name: &str) -> bool {
     let Some(parent) = src.parent() else {
         return false;
     };
-    is_distinct_existing_entry(&src_meta, &parent.join(new_name))
+    is_distinct_existing_entry(src, &src_meta, &parent.join(new_name))
 }
 
 /// Executes an in-place rename of `src` to `new_name` within the same parent directory.
@@ -700,7 +717,7 @@ pub fn execute_rename(src: &Path, new_name: &str) -> OpOutcome {
     }
 
     let dst = parent.join(trimmed);
-    if is_distinct_existing_entry(&src_meta, &dst) {
+    if is_distinct_existing_entry(src, &src_meta, &dst) {
         return OpOutcome::Error(format!("\"{trimmed}\" already exists"));
     }
 
@@ -872,7 +889,7 @@ fn execute_history_move_step(
         }
     }
 
-    if is_distinct_existing_entry(&from_meta, to) {
+    if is_distinct_existing_entry(from, &from_meta, to) {
         return Err(HistoryFailure {
             kind: HistoryFailureKind::Retryable,
             message: format!("\"{}\" already exists", entry_display_name(to)),
@@ -923,7 +940,7 @@ fn execute_history_rename(direction: UndoDirection, from: &Path, to: &Path) -> H
         return HistoryOutcome::Failed(failure);
     }
 
-    if is_distinct_existing_entry(&from_meta, to) {
+    if is_distinct_existing_entry(from, &from_meta, to) {
         return HistoryOutcome::Failed(HistoryFailure {
             kind: HistoryFailureKind::Retryable,
             message: format!("\"{}\" already exists", entry_display_name(to)),
@@ -3435,5 +3452,27 @@ mod tests {
             kept_file.exists(),
             "disarmed TempPathGuard must preserve path on drop"
         );
+    }
+
+    #[test]
+    fn hardlink_rename_collides_instead_of_silent_noop() {
+        let root = TestDir::new("ops-hardlink-rename");
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        fs::write(&a, b"shared-content").expect("write a.txt");
+        fs::hard_link(&a, &b).expect("create hard link b.txt");
+
+        assert!(
+            rename_would_collide(&a, "b.txt"),
+            "distinct hard link sharing an inode must still be detected as a collision"
+        );
+
+        let outcome = execute_rename(&a, "b.txt");
+        assert!(
+            matches!(outcome, OpOutcome::Error(ref msg) if msg.contains("already exists")),
+            "expected collision error, got {outcome:?}"
+        );
+        assert!(a.exists(), "source link must remain intact");
+        assert!(b.exists(), "target link must remain intact");
     }
 }

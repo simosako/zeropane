@@ -1444,3 +1444,54 @@ fn archive_live_progress_and_app_state_compress_extract_flows() {
         Some("Compressed 2 items to \"Archive.zip\"")
     );
 }
+
+#[test]
+fn window_close_clears_conflict_watch_defers_during_op_and_swap_flips_drag_source() {
+    let dir = crate::test_support::TestDir::new("ops-lifecycle-and-swap");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    std::fs::create_dir_all(&left).expect("mkdir left");
+    std::fs::create_dir_all(&right).expect("mkdir right");
+    std::fs::write(left.join("dup.txt"), b"left-copy").expect("write left dup.txt");
+    std::fs::write(right.join("dup.txt"), b"right-copy").expect("write right dup.txt");
+
+    let mut rt = runtime_with_keys(real_dir_state(&left, &right));
+
+    // 1. Trigger a cross-pane copy conflict, then verify handle_window_close clears it
+    // along with any deferred watch refresh flags.
+    let dup_idx = entry_index(&rt.state.left, "dup.txt");
+    rt.state.left.select_index(dup_idx);
+    rt.update(|s, tx| s.trigger_cross_pane_transfer(TransferKind::Copy, tx));
+    assert!(
+        rt.state.pending_conflict.is_some(),
+        "copying over an existing sibling must open conflict dialog"
+    );
+    rt.state.deferred_watch_refresh = [true, true];
+    rt.state.handle_window_close();
+    assert!(rt.state.pending_conflict.is_none());
+    assert_eq!(rt.state.deferred_watch_refresh, [false, false]);
+
+    // 2. While an active operation is in flight, filesystem watch events defer refresh
+    // instead of refreshing immediately.
+    rt.state.window_closed = false;
+    rt.state.active_op = Some(ActiveOp::single());
+    rt.update(|s, tx| {
+        let _ = s.handle_fs_watch_event(true, false, tx);
+    });
+    assert_eq!(rt.state.deferred_watch_refresh, [true, false]);
+    rt.state.active_op = None;
+
+    // 3. Swapping panes flips active_drag.payload.source_side so drop targets stay consistent.
+    let payload = rt
+        .state
+        .build_row_drag_payload(PaneSide::Left, dup_idx)
+        .expect("drag payload");
+    rt.update(|s, tx| {
+        s.begin_file_drag(PaneSide::Left, dup_idx, &payload, tx);
+        s.swap_panes(tx);
+    });
+    assert_eq!(
+        rt.state.active_drag.as_ref().map(|d| d.payload.source_side),
+        Some(PaneSide::Right)
+    );
+}

@@ -24,7 +24,7 @@ struct MockRemoteState {
     list_calls: Vec<RemotePath>,
     stat_calls: Vec<RemotePath>,
     prefix_read_calls: Vec<RemotePath>,
-    prefix_read_delay: Option<Duration>,
+    prefix_read_block_until_cancelled: bool,
     disconnect_calls: Vec<SshTarget>,
     disconnect_all_count: usize,
 }
@@ -71,8 +71,11 @@ impl MockRemoteBackend {
             .insert(remote, result);
     }
 
-    fn set_prefix_read_delay(&self, delay: Option<Duration>) {
-        self.inner.lock().expect("lock mock").prefix_read_delay = delay;
+    fn set_prefix_read_block_until_cancelled(&self, block: bool) {
+        self.inner
+            .lock()
+            .expect("lock mock")
+            .prefix_read_block_until_cancelled = block;
     }
 
     fn prefix_read_calls(&self) -> Vec<RemotePath> {
@@ -202,7 +205,6 @@ impl RemoteFsBackend for MockRemoteBackend {
         _reader: &mut dyn std::io::Read,
         _remote_dst: &RemotePath,
         _attrs: SftpAttrs,
-        _exclusive: bool,
         _is_cancelled: &(dyn Fn() -> bool + Send + Sync),
         _on_progress: &mut dyn FnMut(u64),
     ) -> Result<u64, RemoteFsError> {
@@ -214,6 +216,7 @@ impl RemoteFsBackend for MockRemoteBackend {
         _remote_src: &RemotePath,
         _local_dst: &std::path::Path,
         _known_size: Option<u64>,
+        _local_mtime: Option<u32>,
         _is_cancelled: &(dyn Fn() -> bool + Send + Sync),
         _on_progress: &mut dyn FnMut(u64),
     ) -> Result<u64, RemoteFsError> {
@@ -230,17 +233,17 @@ impl RemoteFsBackend for MockRemoteBackend {
         if is_cancelled() {
             return Err(RemoteFsError::Cancelled);
         }
-        let (entry, delay) = {
+        let (entry, block_until_cancelled) = {
             let mut guard = self.inner.lock().expect("lock mock");
             guard.prefix_read_calls.push(remote_src.clone());
             (
                 guard.files.get(remote_src).cloned(),
-                guard.prefix_read_delay,
+                guard.prefix_read_block_until_cancelled,
             )
         };
-        if let Some(delay) = delay {
+        if block_until_cancelled {
             let start = std::time::Instant::now();
-            while start.elapsed() < delay {
+            while start.elapsed() < Duration::from_secs(5) {
                 if is_cancelled() {
                     return Err(RemoteFsError::Cancelled);
                 }
@@ -278,7 +281,7 @@ impl RemoteFsBackend for MockRemoteBackend {
         &self,
         _src: &RemotePath,
         _dst: &RemotePath,
-        _total_bytes: u64,
+        _known_size: Option<u64>,
         _dst_attrs: SftpAttrs,
         _is_cancelled: &(dyn Fn() -> bool + Send + Sync),
         _on_progress: &mut dyn FnMut(u64),
@@ -1263,7 +1266,7 @@ fn remote_quick_look_debounces_cancels_in_flight_reads_and_keeps_metadata_zero_d
 
     // 2. With a live waker and a slow remote read, moving away or closing cancels the active
     // worker cooperatively via Arc<AtomicBool> and discards any stale outcome.
-    backend.set_prefix_read_delay(Some(Duration::from_millis(80)));
+    backend.set_prefix_read_block_until_cancelled(true);
     rt.state.setup(Arc::new(|| {}));
     let syslog_idx = entry_index(&rt.state.left, "syslog");
     rt.state.left.select_index(syslog_idx);
@@ -1292,7 +1295,7 @@ fn remote_quick_look_debounces_cancels_in_flight_reads_and_keeps_metadata_zero_d
     assert!(rt.state.pending_remote_preview.is_none());
 
     // Standby window close also cancels any running remote preview cleanly.
-    backend.set_prefix_read_delay(Some(Duration::from_millis(80)));
+    backend.set_prefix_read_block_until_cancelled(true);
     send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
     rt.state
         .pending_remote_preview
@@ -1315,7 +1318,7 @@ fn remote_quick_look_debounces_cancels_in_flight_reads_and_keeps_metadata_zero_d
 
     // 3. Settled off-thread remote preview delivers content cleanly and produces zero idle redraws.
     rt.state.window_closed = false;
-    backend.set_prefix_read_delay(None);
+    backend.set_prefix_read_block_until_cancelled(false);
     send_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
     rt.state
         .pending_remote_preview
@@ -1325,13 +1328,16 @@ fn remote_quick_look_debounces_cancels_in_flight_reads_and_keeps_metadata_zero_d
     rt.update(|s, tx| {
         let _ = s.poll(0.4, tx);
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while rt.state.active_remote_preview.is_some() && std::time::Instant::now() < deadline {
-        rt.update(|s, tx| {
-            let _ = s.poll(0.5, tx);
-        });
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    crate::test_support::wait_until(
+        Duration::from_secs(2),
+        "remote Quick Look preview did not settle",
+        || {
+            rt.update(|s, tx| {
+                let _ = s.poll(0.5, tx);
+            });
+            rt.state.active_remote_preview.is_none()
+        },
+    );
     assert!(matches!(
         rt.state.preview.as_ref().map(|p| &p.content),
         Some(PreviewContent::Text(_))

@@ -644,16 +644,31 @@ impl AppState {
         self.cancel_new_file(tx);
     }
 
-    fn dismiss_popovers(&mut self) {
+    fn dismiss_popovers(&mut self, tx: Option<&mut Tx>) {
         self.close_bookmarks_popover();
         self.close_terminal_picker();
         self.close_editor_picker();
-        let _ = self.close_connect_server_popover(None);
+        let _ = self.close_connect_server_popover(tx);
     }
 
     fn dismiss_transient_ui(&mut self, tx: &mut Tx) {
-        self.dismiss_popovers();
+        self.dismiss_popovers(Some(tx));
         self.dismiss_inline_editors(tx);
+    }
+
+    /// Spawns a background worker tied to `self.active_op`. If thread creation fails, rolls back
+    /// `self.active_op`, re-syncs the undo menu, and surfaces an error notice so file mutations
+    /// can never remain permanently locked out.
+    pub(super) fn spawn_op_worker(
+        &mut self,
+        name: &'static str,
+        task: impl FnOnce() + Send + 'static,
+    ) {
+        if let Err(err) = rune::task::spawn(name, task) {
+            self.active_op = None;
+            self.sync_standard_undo_menu();
+            self.status_notice = Some(format!("Could not start background task: {err}"));
+        }
     }
 
     /// Triggers asynchronous initial directory loads for both panes after frame 1 (`App::on_ready`)
@@ -715,7 +730,7 @@ impl AppState {
                 rune_kit_core::markdown::trim_unused();
             }
         }
-        self.dismiss_popovers();
+        self.dismiss_popovers(None);
         self.clear_type_ahead();
         if self.path_jump.take().is_some() {
             self.path_jump_edit = TextEdit::default();
@@ -731,14 +746,29 @@ impl AppState {
         }
         self.active_drag = None;
         self.external_drop = None;
+        self.external_drag_out = None;
+        self.last_click = None;
+        self.pending_conflict = None;
         self.pending_remote_delete = None;
         self.internal_clipboard = None;
+        self.deferred_watch_refresh = [false, false];
         self.cancel_all_dir_size_jobs();
         self.cancel_all_pane_loads();
         self.disconnect_all_ssh_sessions();
         self.clear_zip_caches();
         self.stop_directory_watcher();
         self.flush_persisted_state();
+    }
+
+    /// Cancels any in-flight file operation and tears down all resources on application quit (`⌘Q`).
+    pub fn handle_app_quit(&mut self) {
+        if let Some(op) = self.active_op.as_mut() {
+            op.cancelling = true;
+            if let Some(control) = op.control.as_ref() {
+                control.cancel();
+            }
+        }
+        self.handle_window_close();
     }
 
     /// Returns `true` when any inline modal confirmation banner (`ConflictPrompt` or
@@ -779,16 +809,18 @@ impl AppState {
         {
             keep.push(right_zip);
         }
-        if let Ok(mut guard) = self.zip_cache.lock() {
-            guard.retain_archives(&keep);
-        }
+        self.zip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain_archives(&keep);
     }
 
     /// Drops all cached `.zip` virtual archive indexes immediately (used on standby `⌘W` and quit `⌘Q`).
     pub fn clear_zip_caches(&self) {
-        if let Ok(mut guard) = self.zip_cache.lock() {
-            guard.clear();
-        }
+        self.zip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Reopens or activates the workspace window (`File -> New Window`, `⌘N`).
@@ -826,10 +858,7 @@ impl AppState {
         right_dirty: bool,
         tx: &mut Tx,
     ) -> bool {
-        if self.active_op.is_some() {
-            return false;
-        }
-        if self.has_modal_banner() {
+        if self.active_op.is_some() || self.has_modal_banner() {
             if left_dirty {
                 self.deferred_watch_refresh[pane_side_index(PaneSide::Left)] = true;
             }
@@ -1020,7 +1049,6 @@ fn logical_window_size(
     if logical_w <= 0.0 || logical_h <= 0.0 {
         return None;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     Some(state_store::clamp_window_size(
         logical_w as u32,
         logical_h as u32,

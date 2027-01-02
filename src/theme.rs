@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use rune::{Color, El, LineCap, Shape, TextStyle, canvas};
+use rune::{Color, El, LineCap, Path, Shape, TextStyle, canvas};
 
 /// Calibrated dark-theme colors decoded cleanly from sRGB hex into Rune's linear `Color`.
 #[derive(Clone, Copy, Debug)]
@@ -204,57 +204,73 @@ pub const CODE_LINE_HEIGHT: f32 = 20.0;
 pub const SIZE_COL_WIDTH: f32 = 76.0;
 pub const DATE_COL_WIDTH: f32 = 96.0;
 
+static FOLDER_PATH: LazyLock<Path> = LazyLock::new(|| {
+    Path::from_svg(
+        "M 1.5 3.5 C 1.5 2.67 2.17 2 3 2 H 6.2 L 7.6 3.5 H 12.5 C 13.33 3.5 14 4.17 14 5 V 11.5 C 14 12.33 13.33 13 12.5 13 H 3 C 2.17 13 1.5 12.33 1.5 11.5 Z",
+    )
+});
+static FILE_OUTLINE_PATH: LazyLock<Path> =
+    LazyLock::new(|| Path::from_svg("M 3.2 1.8 H 9.2 L 12.2 4.8 V 13.2 H 3.2 Z"));
+static FILE_FOLD_PATH: LazyLock<Path> = LazyLock::new(|| Path::from_svg("M 9.0 2.0 V 5.0 H 12.0"));
+static APP_TILE_PATH: LazyLock<Path> = LazyLock::new(|| {
+    Path::from_svg(
+        "M 3.2 2 H 11.8 C 12.7 2 13.5 2.8 13.5 3.7 V 11.3 C 13.5 12.2 12.7 13 11.8 13 H 3.2 C 2.3 13 1.5 12.2 1.5 11.3 V 3.7 C 1.5 2.8 2.3 2 3.2 2 Z",
+    )
+});
+static APP_SPARK_PATH: LazyLock<Path> =
+    LazyLock::new(|| Path::from_svg("M 7.5 4.4 L 10.2 10.6 H 4.8 Z"));
+static WARNING_TRIANGLE_PATH: LazyLock<Path> =
+    LazyLock::new(|| Path::from_svg("M 7.5 2.0 L 13.4 12.6 H 1.6 Z"));
+static WARNING_STEM_PATH: LazyLock<Path> = LazyLock::new(|| Path::from_svg("M 7.5 5.6 V 8.8"));
+static WARNING_DOT_PATH: LazyLock<Path> = LazyLock::new(|| Path::from_svg("M 7.5 10.6 V 10.9"));
+static BOOKMARK_RIBBON_PATH: LazyLock<Path> = LazyLock::new(|| {
+    Path::from_svg(
+        "M 3.0 1.8 H 10.0 C 10.45 1.8 10.8 2.15 10.8 2.6 V 11.4 L 6.5 8.8 L 2.2 11.4 V 2.6 C 2.2 2.15 2.55 1.8 3.0 1.8 Z",
+    )
+});
+
 /// Renders a crisp 15×15 vector folder icon.
 #[must_use]
 pub fn folder_icon(color: Color) -> El {
-    const PATH: &str = "M 1.5 3.5 C 1.5 2.67 2.17 2 3 2 H 6.2 L 7.6 3.5 H 12.5 C 13.33 3.5 14 4.17 14 5 V 11.5 C 14 12.33 13.33 13 12.5 13 H 3 C 2.17 13 1.5 12.33 1.5 11.5 Z";
-    let shape = Shape::new().fill_svg(PATH, color);
+    let shape = Shape::new().fill_path(&FOLDER_PATH, color);
     canvas(shape).size(15.0, 15.0).a11y_hidden()
 }
 
 /// Renders a crisp 15×15 vector document icon.
 #[must_use]
 pub fn file_icon(color: Color) -> El {
-    const OUTLINE: &str = "M 3.2 1.8 H 9.2 L 12.2 4.8 V 13.2 H 3.2 Z";
-    const FOLD: &str = "M 9.0 2.0 V 5.0 H 12.0";
     let shape = Shape::new()
-        .stroke_svg(OUTLINE, 1.25, LineCap::Round, color)
-        .stroke_svg(FOLD, 1.15, LineCap::Round, color);
+        .stroke_path(&FILE_OUTLINE_PATH, 1.25, LineCap::Round, color)
+        .stroke_path(&FILE_FOLD_PATH, 1.15, LineCap::Round, color);
     canvas(shape).size(15.0, 15.0).a11y_hidden()
 }
 
 /// Renders a crisp 15×15 macOS application bundle icon (rounded app tile).
 #[must_use]
 pub fn app_icon(color: Color) -> El {
-    const TILE: &str = "M 3.2 2 H 11.8 C 12.7 2 13.5 2.8 13.5 3.7 V 11.3 C 13.5 12.2 12.7 13 11.8 13 H 3.2 C 2.3 13 1.5 12.2 1.5 11.3 V 3.7 C 1.5 2.8 2.3 2 3.2 2 Z";
-    const SPARK: &str = "M 7.5 4.4 L 10.2 10.6 H 4.8 Z";
     let shape = Shape::new()
-        .stroke_svg(TILE, 1.25, LineCap::Round, color)
-        .fill_svg(SPARK, color);
+        .stroke_path(&APP_TILE_PATH, 1.25, LineCap::Round, color)
+        .fill_path(&APP_SPARK_PATH, color);
     canvas(shape).size(15.0, 15.0).a11y_hidden()
 }
 
 /// Renders a crisp 15×15 vector warning triangle icon for conflict confirmation prompts.
 #[must_use]
 pub fn warning_icon(color: Color) -> El {
-    const TRIANGLE: &str = "M 7.5 2.0 L 13.4 12.6 H 1.6 Z";
-    const STEM: &str = "M 7.5 5.6 V 8.8";
-    const DOT: &str = "M 7.5 10.6 V 10.9";
     let shape = Shape::new()
-        .stroke_svg(TRIANGLE, 1.25, LineCap::Round, color)
-        .stroke_svg(STEM, 1.35, LineCap::Round, color)
-        .stroke_svg(DOT, 1.6, LineCap::Round, color);
+        .stroke_path(&WARNING_TRIANGLE_PATH, 1.25, LineCap::Round, color)
+        .stroke_path(&WARNING_STEM_PATH, 1.35, LineCap::Round, color)
+        .stroke_path(&WARNING_DOT_PATH, 1.6, LineCap::Round, color);
     canvas(shape).size(15.0, 15.0).a11y_hidden()
 }
 
 /// Renders a crisp 13×13 bookmark ribbon icon (filled when the current folder is bookmarked).
 #[must_use]
 pub fn bookmark_icon(color: Color, filled: bool) -> El {
-    const RIBBON: &str = "M 3.0 1.8 H 10.0 C 10.45 1.8 10.8 2.15 10.8 2.6 V 11.4 L 6.5 8.8 L 2.2 11.4 V 2.6 C 2.2 2.15 2.55 1.8 3.0 1.8 Z";
     let shape = if filled {
-        Shape::new().fill_svg(RIBBON, color)
+        Shape::new().fill_path(&BOOKMARK_RIBBON_PATH, color)
     } else {
-        Shape::new().stroke_svg(RIBBON, 1.2, LineCap::Round, color)
+        Shape::new().stroke_path(&BOOKMARK_RIBBON_PATH, 1.2, LineCap::Round, color)
     };
     canvas(shape).size(13.0, 13.0).a11y_hidden()
 }

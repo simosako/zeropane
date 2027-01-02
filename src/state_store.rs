@@ -8,14 +8,14 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::editor::EditorPreference;
 use crate::fs::{SortColumn, SortDirection, SortSpec};
 use crate::location::{
-    Location, RemotePath, is_ssh_uri, normalize_posix_path, parse_ssh_authority,
+    Location, ParsedSshLocation, RemotePath, RemotePathSpec, parse_ssh_uri_exact,
 };
+use crate::ops;
 use crate::terminal::TerminalPreference;
 
 /// Maximum number of user bookmarks persisted and managed in memory.
@@ -28,7 +28,6 @@ const MIN_WINDOW_SIZE: (u32, u32) = (640, 420);
 const MAX_WINDOW_SIZE: (u32, u32) = (4096, 2560);
 
 const FORMAT_VERSION: u32 = 1;
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Lightweight persistent workspace state saved across launches.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,10 +84,17 @@ pub fn clamp_window_size(width: u32, height: u32) -> (u32, u32) {
 /// Loads persisted state from `path`, falling back cleanly to defaults when missing or unreadable.
 #[must_use]
 pub fn load_from_path(path: &Path) -> PersistedState {
-    let Ok(contents) = fs::read_to_string(path) else {
-        return PersistedState::default();
-    };
-    parse_state(&contents)
+    match fs::read_to_string(path) {
+        Ok(contents) => parse_state(&contents),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => PersistedState::default(),
+        Err(err) => {
+            eprintln!(
+                "zeropane: failed to read state file '{}': {err}",
+                path.display()
+            );
+            PersistedState::default()
+        }
+    }
 }
 
 /// Serializes and writes `state` atomically to `path` via a unique sibling temp file and rename.
@@ -99,34 +105,36 @@ pub fn save_to_path(path: &Path, state: &PersistedState) -> io::Result<()> {
     fs::create_dir_all(parent)?;
 
     let serialized = serialize_state(state);
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("state.conf");
-    let temp_path = parent.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+    let temp_prefix = format!("{file_name}.tmp");
 
-    let write_result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
+    for _ in 0..8 {
+        let mut temp_guard = ops::TempPathGuard::new(ops::unique_temp_path(parent, &temp_prefix));
+        match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(serialized.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
+            .open(temp_guard.path())
+        {
+            Ok(mut file) => {
+                file.write_all(serialized.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(temp_guard.path(), path)?;
+                temp_guard.disarm();
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
 
-    if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
-
-    Ok(())
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary state file",
+    ))
 }
 
 /// Serialized, coalescing off-thread writer for `state.conf`.
@@ -243,7 +251,12 @@ fn drain_async_writes(inner: Arc<Mutex<AsyncWriterInner>>) {
                 }
             }
         };
-        let _ = save_to_path(&next.0, &next.1);
+        if let Err(err) = save_to_path(&next.0, &next.1) {
+            eprintln!(
+                "zeropane: failed to save state file '{}': {err}",
+                next.0.display()
+            );
+        }
     }
 }
 
@@ -445,15 +458,11 @@ fn parse_bookmark_location(raw: &str) -> Option<Location> {
     if unescaped.is_empty() {
         return None;
     }
-    if is_ssh_uri(&unescaped) {
-        let rest = unescaped.get(6..)?;
-        let (authority, path_part) = rest.split_once('/')?;
-        let target = parse_ssh_authority(authority).ok()?;
-        let raw_path = format!("/{path_part}");
-        if raw_path == "/~" || raw_path == "/~/" || raw_path.starts_with("/~/") {
+    if unescaped.starts_with("ssh://") {
+        let ParsedSshLocation { target, path } = parse_ssh_uri_exact(&unescaped).ok()?;
+        let RemotePathSpec::Absolute(normalized) = path else {
             return None;
-        }
-        let normalized = normalize_posix_path(&raw_path);
+        };
         return Some(Location::Ssh(RemotePath::new(target, normalized)));
     }
     let path = PathBuf::from(unescaped);
@@ -496,6 +505,8 @@ fn unescape_value(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
     use crate::test_support::TestDir;
 

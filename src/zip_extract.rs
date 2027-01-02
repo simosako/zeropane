@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{PermissionsExt, symlink as unix_symlink};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune_deflate::{Crc32, Decoder, DeflateError, Format};
@@ -581,9 +581,10 @@ fn open_validated_archive(
         if len == index.fingerprint.len && modified == index.fingerprint.modified {
             return Ok((index, file, len));
         }
-        if let Ok(mut guard) = zip_cache.lock() {
-            guard.invalidate_archive(archive);
-        }
+        zip_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .invalidate_archive(archive);
         if attempt == 1 {
             return Err("ZIP archive changed on disk during extraction".to_owned());
         }
@@ -615,6 +616,397 @@ impl From<RemoteFsError> for ExtractFailure {
     }
 }
 
+struct ExtractContext<'a> {
+    archive_file: &'a mut File,
+    file_len: u64,
+    control: &'a TransferControl,
+    progress: &'a mut TransferProgress,
+    on_progress: &'a mut dyn FnMut(&TransferProgress),
+    /// Reusable heap buffer for local streaming writes (avoids per-file 64 KiB stack arrays).
+    copy_buf: Vec<u8>,
+    /// Set to `true` only after this extraction actually creates the top-level destination entry,
+    /// preventing partial cleanup from deleting a pre-existing destination on TOCTOU collision or
+    /// pre-creation failure.
+    created_root: bool,
+}
+
+impl<'a> ExtractContext<'a> {
+    fn new(
+        archive_file: &'a mut File,
+        file_len: u64,
+        control: &'a TransferControl,
+        progress: &'a mut TransferProgress,
+        on_progress: &'a mut dyn FnMut(&TransferProgress),
+    ) -> Self {
+        Self {
+            archive_file,
+            file_len,
+            control,
+            progress,
+            on_progress,
+            copy_buf: Vec::new(),
+            created_root: false,
+        }
+    }
+}
+
+trait ExtractSink {
+    type Dest: Clone;
+
+    fn join_descendant(
+        &self,
+        root: &Self::Dest,
+        rel_path: &str,
+    ) -> Result<Self::Dest, ExtractFailure>;
+
+    fn create_dir(
+        &mut self,
+        dst: &Self::Dest,
+        unix_mode: Option<u32>,
+        is_top_level: bool,
+    ) -> Result<(), ExtractFailure>;
+
+    fn write_file(
+        &mut self,
+        dst: &Self::Dest,
+        node: &ZipVirtualNode,
+        is_top_level: bool,
+        ctx: &mut ExtractContext<'_>,
+    ) -> Result<(), ExtractFailure>;
+
+    fn create_symlink(
+        &mut self,
+        dst: &Self::Dest,
+        target: &str,
+        is_top_level: bool,
+    ) -> Result<(), ExtractFailure>;
+
+    fn apply_dir_fixup(
+        &mut self,
+        dst: &Self::Dest,
+        unix_mode: Option<u32>,
+        modified: Option<SystemTime>,
+    ) -> Result<(), ExtractFailure>;
+}
+
+struct LocalExtractSink;
+
+impl ExtractSink for LocalExtractSink {
+    type Dest = PathBuf;
+
+    fn join_descendant(&self, root: &PathBuf, rel_path: &str) -> Result<PathBuf, ExtractFailure> {
+        let entry_dst = root.join(rel_path);
+        // Defense in depth: verify the immediate parent is a real directory, never a symlink.
+        if let Some(parent) = entry_dst.parent() {
+            let parent_meta = fs::symlink_metadata(parent)
+                .map_err(|err| ExtractFailure::Message(ops::concise_io_error(&err)))?;
+            if !parent_meta.file_type().is_dir() {
+                return Err(ExtractFailure::Message(format!(
+                    "Refusing to extract through non-directory parent for \"{rel_path}\""
+                )));
+            }
+        }
+        Ok(entry_dst)
+    }
+
+    fn create_dir(
+        &mut self,
+        dst: &PathBuf,
+        unix_mode: Option<u32>,
+        is_top_level: bool,
+    ) -> Result<(), ExtractFailure> {
+        fs::create_dir(dst).map_err(|err| map_local_create_err(err, is_top_level))?;
+        let _ = fs::set_permissions(
+            dst,
+            fs::Permissions::from_mode(safe_dir_mode(unix_mode) | 0o700),
+        );
+        Ok(())
+    }
+
+    fn write_file(
+        &mut self,
+        dst: &PathBuf,
+        node: &ZipVirtualNode,
+        is_top_level: bool,
+        ctx: &mut ExtractContext<'_>,
+    ) -> Result<(), ExtractFailure> {
+        let mut reader = CrcCheckedZipReader::open(ctx.archive_file, ctx.file_len, node)?;
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .map_err(|err| map_local_create_err(err, is_top_level))?;
+        if is_top_level {
+            ctx.created_root = true;
+        }
+
+        if ctx.copy_buf.is_empty() {
+            ctx.copy_buf.resize(EXTRACT_CHUNK_SIZE, 0);
+        }
+        loop {
+            if ctx.control.is_cancelled() {
+                return Err(ExtractFailure::Cancelled);
+            }
+            let n = match reader.read(&mut ctx.copy_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(ExtractFailure::Message(err.to_string())),
+            };
+            if ctx.control.is_cancelled() {
+                return Err(ExtractFailure::Cancelled);
+            }
+            writer
+                .write_all(&ctx.copy_buf[..n])
+                .map_err(|err| ExtractFailure::Message(ops::concise_io_error(&err)))?;
+            ctx.progress.bytes_done = ctx.progress.bytes_done.saturating_add(n as u64);
+            (ctx.on_progress)(ctx.progress);
+        }
+
+        if let Some(mtime) = node.modified {
+            let _ = writer.set_modified(mtime);
+        }
+        drop(writer);
+        let _ = fs::set_permissions(
+            dst,
+            fs::Permissions::from_mode(safe_file_mode(node.unix_mode)),
+        );
+        ctx.progress.files_done = ctx.progress.files_done.saturating_add(1);
+        (ctx.on_progress)(ctx.progress);
+        Ok(())
+    }
+
+    fn create_symlink(
+        &mut self,
+        dst: &PathBuf,
+        target: &str,
+        is_top_level: bool,
+    ) -> Result<(), ExtractFailure> {
+        unix_symlink(target, dst).map_err(|err| map_local_create_err(err, is_top_level))
+    }
+
+    fn apply_dir_fixup(
+        &mut self,
+        dst: &PathBuf,
+        unix_mode: Option<u32>,
+        modified: Option<SystemTime>,
+    ) -> Result<(), ExtractFailure> {
+        if let Some(mtime) = modified
+            && let Ok(dir_file) = File::open(dst)
+        {
+            let _ = dir_file.set_modified(mtime);
+        }
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(safe_dir_mode(unix_mode)));
+        Ok(())
+    }
+}
+
+struct RemoteExtractSink<'a> {
+    backend: &'a dyn RemoteFsBackend,
+}
+
+impl ExtractSink for RemoteExtractSink<'_> {
+    type Dest = RemotePath;
+
+    fn join_descendant(
+        &self,
+        root: &RemotePath,
+        rel_path: &str,
+    ) -> Result<RemotePath, ExtractFailure> {
+        Ok(root.join(rel_path))
+    }
+
+    fn create_dir(
+        &mut self,
+        dst: &RemotePath,
+        unix_mode: Option<u32>,
+        _is_top_level: bool,
+    ) -> Result<(), ExtractFailure> {
+        self.backend
+            .mkdir(dst, Some(safe_dir_mode(unix_mode) | 0o700))
+            .map_err(ExtractFailure::Message)
+    }
+
+    fn write_file(
+        &mut self,
+        dst: &RemotePath,
+        node: &ZipVirtualNode,
+        is_top_level: bool,
+        ctx: &mut ExtractContext<'_>,
+    ) -> Result<(), ExtractFailure> {
+        let mut reader = CrcCheckedZipReader::open(ctx.archive_file, ctx.file_len, node)?;
+        let attrs = SftpAttrs {
+            size: None,
+            permissions: Some(safe_file_mode(node.unix_mode)),
+            mtime: system_time_to_unix_u32(node.modified),
+        };
+        let mut wrote_any = false;
+        let mut chunk_cb = |delta: u64| {
+            wrote_any = true;
+            ctx.progress.bytes_done = ctx.progress.bytes_done.saturating_add(delta);
+            (ctx.on_progress)(ctx.progress);
+        };
+        let res = self.backend.upload_reader(
+            &mut reader,
+            dst,
+            attrs,
+            &|| ctx.control.is_cancelled(),
+            &mut chunk_cb,
+        );
+        if is_top_level && (res.is_ok() || wrote_any) {
+            ctx.created_root = true;
+        }
+        res?;
+        ctx.progress.files_done = ctx.progress.files_done.saturating_add(1);
+        (ctx.on_progress)(ctx.progress);
+        Ok(())
+    }
+
+    fn create_symlink(
+        &mut self,
+        dst: &RemotePath,
+        target: &str,
+        _is_top_level: bool,
+    ) -> Result<(), ExtractFailure> {
+        self.backend
+            .symlink(target, dst)
+            .map_err(ExtractFailure::Message)
+    }
+
+    fn apply_dir_fixup(
+        &mut self,
+        dst: &RemotePath,
+        unix_mode: Option<u32>,
+        modified: Option<SystemTime>,
+    ) -> Result<(), ExtractFailure> {
+        let dir_meta = SftpAttrs {
+            size: None,
+            permissions: Some(safe_dir_mode(unix_mode)),
+            mtime: system_time_to_unix_u32(modified),
+        };
+        self.backend
+            .setstat_best_effort(dst, dir_meta)
+            .map_err(ExtractFailure::Message)
+    }
+}
+
+fn prepare_zip_extraction(
+    zip_cache: &Mutex<ZipIndexCache>,
+    zip_src: &ZipPath,
+) -> Result<(File, u64, ZipSubtreePlan, String), String> {
+    let (index, archive_file, file_len) = open_validated_archive(zip_cache, &zip_src.archive)?;
+    let Some(plan) = index.collect_subtree(&zip_src.inner_path) else {
+        return Err(format!(
+            "Entry not found in ZIP archive: {}",
+            zip_src.archive_relative_label()
+        ));
+    };
+    let target_name = ops::validate_entry_name(&plan.root.name)?.to_owned();
+    Ok((archive_file, file_len, plan, target_name))
+}
+
+fn extract_subtree<S: ExtractSink>(
+    sink: &mut S,
+    plan: &ZipSubtreePlan,
+    dst_root: &S::Dest,
+    ctx: &mut ExtractContext<'_>,
+) -> Result<(), ExtractFailure> {
+    if ctx.control.is_cancelled() {
+        return Err(ExtractFailure::Cancelled);
+    }
+
+    if !plan.root.is_dir {
+        return extract_leaf_entry(sink, &plan.root, "", dst_root, true, ctx);
+    }
+
+    sink.create_dir(dst_root, plan.root.unix_mode, true)?;
+    ctx.created_root = true;
+    let mut dir_fixups: Vec<(S::Dest, Option<u32>, Option<SystemTime>)> =
+        vec![(dst_root.clone(), plan.root.unix_mode, plan.root.modified)];
+
+    for entry in &plan.descendants {
+        if ctx.control.is_cancelled() {
+            return Err(ExtractFailure::Cancelled);
+        }
+        let entry_dst = sink.join_descendant(dst_root, &entry.rel_path)?;
+
+        if entry.node.is_dir {
+            sink.create_dir(&entry_dst, entry.node.unix_mode, false)?;
+            dir_fixups.push((entry_dst, entry.node.unix_mode, entry.node.modified));
+        } else {
+            extract_leaf_entry(sink, &entry.node, &entry.rel_path, &entry_dst, false, ctx)?;
+        }
+    }
+
+    // Apply directory permissions and best-effort mtime bottom-up so read-only directories do not
+    // prevent populating descendants.
+    for (dir_path, unix_mode, modified) in dir_fixups.into_iter().rev() {
+        sink.apply_dir_fixup(&dir_path, unix_mode, modified)?;
+    }
+
+    Ok(())
+}
+
+fn extract_leaf_entry<S: ExtractSink>(
+    sink: &mut S,
+    node: &ZipVirtualNode,
+    rel_entry_path: &str,
+    dst: &S::Dest,
+    is_top_level: bool,
+    ctx: &mut ExtractContext<'_>,
+) -> Result<(), ExtractFailure> {
+    if ctx.control.is_cancelled() {
+        return Err(ExtractFailure::Cancelled);
+    }
+    ctx.progress.current_entry_name = Some(node.name.clone());
+
+    if node.is_symlink {
+        let target = read_symlink_target(ctx.archive_file, ctx.file_len, node, &|| {
+            ctx.control.is_cancelled()
+        })?;
+        if !is_safe_relative_symlink(rel_entry_path, &target) {
+            return Err(ExtractFailure::Message(format!(
+                "Unsafe ZIP symbolic link \"{}\" -> \"{target}\" escapes extraction folder",
+                node.name
+            )));
+        }
+        sink.create_symlink(dst, &target, is_top_level)?;
+        if is_top_level {
+            ctx.created_root = true;
+        }
+        ctx.progress.bytes_done = ctx
+            .progress
+            .bytes_done
+            .saturating_add(node.uncompressed_size);
+        ctx.progress.files_done = ctx.progress.files_done.saturating_add(1);
+        (ctx.on_progress)(ctx.progress);
+        Ok(())
+    } else {
+        sink.write_file(dst, node, is_top_level, ctx)
+    }
+}
+
+fn map_extract_outcome(
+    result: Result<(), ExtractFailure>,
+    zip_src: &ZipPath,
+    dst: Location,
+    target_name: &str,
+    overwritten: bool,
+) -> OpOutcome {
+    match result {
+        Ok(()) => OpOutcome::Transferred {
+            kind: TransferKind::Copy,
+            src: Location::Zip(zip_src.clone()),
+            dst,
+            overwritten,
+        },
+        Err(ExtractFailure::Cancelled) => OpOutcome::Cancelled,
+        Err(ExtractFailure::DestinationAlreadyExists(msg) | ExtractFailure::Message(msg)) => {
+            OpOutcome::Error(format!("Could not copy \"{target_name}\": {msg}"))
+        }
+    }
+}
+
 /// Selectively extracts a single file, symbolic link, or virtual folder subtree from a local
 /// `.zip` archive directly into a local directory off the UI thread.
 #[must_use]
@@ -630,23 +1022,11 @@ pub(crate) fn extract_zip_to_local(
         return OpOutcome::Cancelled;
     }
 
-    let (index, mut archive_file, file_len) =
-        match open_validated_archive(zip_cache, &zip_src.archive) {
+    let (mut archive_file, file_len, plan, target_name) =
+        match prepare_zip_extraction(zip_cache, zip_src) {
             Ok(v) => v,
             Err(err) => return OpOutcome::Error(err),
         };
-
-    let Some(plan) = index.collect_subtree(&zip_src.inner_path) else {
-        return OpOutcome::Error(format!(
-            "Entry not found in ZIP archive: {}",
-            zip_src.archive_relative_label()
-        ));
-    };
-
-    let target_name = match ops::validate_entry_name(&plan.root.name) {
-        Ok(name) => name.to_owned(),
-        Err(msg) => return OpOutcome::Error(msg),
-    };
 
     match fs::metadata(dst_dir) {
         Ok(meta) if meta.is_dir() => {}
@@ -704,18 +1084,20 @@ pub(crate) fn extract_zip_to_local(
     };
     on_progress(&progress);
 
+    let mut sink = LocalExtractSink;
+    let mut ctx = ExtractContext::new(
+        &mut archive_file,
+        file_len,
+        control,
+        &mut progress,
+        on_progress,
+    );
+
     let result = if overwritten {
         let mut stage = ops::TempPathGuard::new(ops::unique_temp_path(dst_dir, ".zeropane-stage"));
         let backup = ops::unique_temp_path(dst_dir, ".zeropane-backup");
-        match extract_subtree_to_local_path(
-            &mut archive_file,
-            file_len,
-            &plan,
-            stage.path(),
-            control,
-            &mut progress,
-            on_progress,
-        ) {
+        let stage_path = stage.path().to_path_buf();
+        match extract_subtree(&mut sink, &plan, &stage_path, &mut ctx) {
             Ok(()) if control.is_cancelled() => Err(ExtractFailure::Cancelled),
             Ok(()) => ops::replace_with_backup(&final_dst, &backup, || {
                 fs::rename(stage.path(), &final_dst)
@@ -725,238 +1107,20 @@ pub(crate) fn extract_zip_to_local(
             Err(err) => Err(err),
         }
     } else {
-        extract_subtree_to_local_path(
-            &mut archive_file,
-            file_len,
-            &plan,
-            &final_dst,
-            control,
-            &mut progress,
-            on_progress,
-        )
-        .inspect_err(|err| {
-            if !matches!(err, ExtractFailure::DestinationAlreadyExists(_)) {
-                let _ = ops::remove_partial_entry(&final_dst);
-            }
-        })
+        let res = extract_subtree(&mut sink, &plan, &final_dst, &mut ctx);
+        if res.is_err() && ctx.created_root {
+            let _ = ops::remove_partial_entry(&final_dst);
+        }
+        res
     };
 
-    match result {
-        Ok(()) => OpOutcome::Transferred {
-            kind: TransferKind::Copy,
-            src: Location::Zip(zip_src.clone()),
-            dst: Location::Local(final_dst),
-            overwritten,
-        },
-        Err(ExtractFailure::Cancelled) => OpOutcome::Cancelled,
-        Err(ExtractFailure::DestinationAlreadyExists(msg) | ExtractFailure::Message(msg)) => {
-            OpOutcome::Error(format!("Could not copy \"{target_name}\": {msg}"))
-        }
-    }
-}
-
-fn extract_subtree_to_local_path(
-    archive_file: &mut File,
-    file_len: u64,
-    plan: &ZipSubtreePlan,
-    dst_root: &Path,
-    control: &TransferControl,
-    progress: &mut TransferProgress,
-    on_progress: &mut dyn FnMut(&TransferProgress),
-) -> Result<(), ExtractFailure> {
-    if control.is_cancelled() {
-        return Err(ExtractFailure::Cancelled);
-    }
-
-    if !plan.root.is_dir {
-        if plan.root.is_symlink {
-            return extract_local_symlink(
-                archive_file,
-                file_len,
-                &plan.root,
-                "",
-                dst_root,
-                true,
-                control,
-                progress,
-                on_progress,
-            );
-        }
-        return extract_local_file(
-            archive_file,
-            file_len,
-            &plan.root,
-            dst_root,
-            true,
-            control,
-            progress,
-            on_progress,
-        );
-    }
-
-    fs::create_dir(dst_root).map_err(|err| map_local_create_err(err, true))?;
-    let _ = fs::set_permissions(
-        dst_root,
-        fs::Permissions::from_mode(safe_dir_mode(plan.root.unix_mode) | 0o700),
-    );
-    let mut dir_fixups: Vec<(PathBuf, Option<u32>, Option<SystemTime>)> = vec![(
-        dst_root.to_path_buf(),
-        plan.root.unix_mode,
-        plan.root.modified,
-    )];
-
-    for entry in &plan.descendants {
-        if control.is_cancelled() {
-            return Err(ExtractFailure::Cancelled);
-        }
-        let entry_dst = dst_root.join(&entry.rel_path);
-        // Defense in depth: verify the immediate parent is a real directory, never a symlink.
-        if let Some(parent) = entry_dst.parent() {
-            let parent_meta = fs::symlink_metadata(parent)
-                .map_err(|err| ExtractFailure::Message(ops::concise_io_error(&err)))?;
-            if !parent_meta.file_type().is_dir() {
-                return Err(ExtractFailure::Message(format!(
-                    "Refusing to extract through non-directory parent for \"{}\"",
-                    entry.rel_path
-                )));
-            }
-        }
-
-        if entry.node.is_dir {
-            fs::create_dir(&entry_dst).map_err(|err| map_local_create_err(err, false))?;
-            let _ = fs::set_permissions(
-                &entry_dst,
-                fs::Permissions::from_mode(safe_dir_mode(entry.node.unix_mode) | 0o700),
-            );
-            dir_fixups.push((entry_dst, entry.node.unix_mode, entry.node.modified));
-        } else if entry.node.is_symlink {
-            extract_local_symlink(
-                archive_file,
-                file_len,
-                &entry.node,
-                &entry.rel_path,
-                &entry_dst,
-                false,
-                control,
-                progress,
-                on_progress,
-            )?;
-        } else {
-            extract_local_file(
-                archive_file,
-                file_len,
-                &entry.node,
-                &entry_dst,
-                false,
-                control,
-                progress,
-                on_progress,
-            )?;
-        }
-    }
-
-    // Apply directory permissions and best-effort mtime bottom-up so read-only directories do not
-    // prevent populating descendants.
-    for (dir_path, unix_mode, modified) in dir_fixups.into_iter().rev() {
-        if let Some(mtime) = modified
-            && let Ok(dir_file) = File::open(&dir_path)
-        {
-            let _ = dir_file.set_modified(mtime);
-        }
-        let _ = fs::set_permissions(
-            &dir_path,
-            fs::Permissions::from_mode(safe_dir_mode(unix_mode)),
-        );
-    }
-
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_local_file(
-    archive_file: &mut File,
-    file_len: u64,
-    node: &ZipVirtualNode,
-    dst: &Path,
-    is_top_level: bool,
-    control: &TransferControl,
-    progress: &mut TransferProgress,
-    on_progress: &mut dyn FnMut(&TransferProgress),
-) -> Result<(), ExtractFailure> {
-    if control.is_cancelled() {
-        return Err(ExtractFailure::Cancelled);
-    }
-    progress.current_entry_name = Some(node.name.clone());
-
-    let mut reader = CrcCheckedZipReader::open(archive_file, file_len, node)?;
-    let mut writer = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)
-        .map_err(|err| map_local_create_err(err, is_top_level))?;
-
-    let mut buf = [0u8; EXTRACT_CHUNK_SIZE];
-    loop {
-        if control.is_cancelled() {
-            return Err(ExtractFailure::Cancelled);
-        }
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(ExtractFailure::Message(err.to_string())),
-        };
-        if control.is_cancelled() {
-            return Err(ExtractFailure::Cancelled);
-        }
-        writer
-            .write_all(&buf[..n])
-            .map_err(|err| ExtractFailure::Message(ops::concise_io_error(&err)))?;
-        progress.bytes_done = progress.bytes_done.saturating_add(n as u64);
-        on_progress(progress);
-    }
-
-    if let Some(mtime) = node.modified {
-        let _ = writer.set_modified(mtime);
-    }
-    drop(writer);
-    let _ = fs::set_permissions(
-        dst,
-        fs::Permissions::from_mode(safe_file_mode(node.unix_mode)),
-    );
-    progress.files_done = progress.files_done.saturating_add(1);
-    on_progress(progress);
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_local_symlink(
-    archive_file: &mut File,
-    file_len: u64,
-    node: &ZipVirtualNode,
-    rel_entry_path: &str,
-    dst: &Path,
-    is_top_level: bool,
-    control: &TransferControl,
-    progress: &mut TransferProgress,
-    on_progress: &mut dyn FnMut(&TransferProgress),
-) -> Result<(), ExtractFailure> {
-    if control.is_cancelled() {
-        return Err(ExtractFailure::Cancelled);
-    }
-    progress.current_entry_name = Some(node.name.clone());
-    let target = read_symlink_target(archive_file, file_len, node, &|| control.is_cancelled())?;
-    if !is_safe_relative_symlink(rel_entry_path, &target) {
-        return Err(ExtractFailure::Message(format!(
-            "Unsafe ZIP symbolic link \"{}\" -> \"{target}\" escapes extraction folder",
-            node.name
-        )));
-    }
-    unix_symlink(&target, dst).map_err(|err| map_local_create_err(err, is_top_level))?;
-    progress.bytes_done = progress.bytes_done.saturating_add(node.uncompressed_size);
-    progress.files_done = progress.files_done.saturating_add(1);
-    on_progress(progress);
-    Ok(())
+    map_extract_outcome(
+        result,
+        zip_src,
+        Location::Local(final_dst),
+        &target_name,
+        overwritten,
+    )
 }
 
 fn map_local_create_err(err: io::Error, is_top_level: bool) -> ExtractFailure {
@@ -983,23 +1147,11 @@ pub(crate) fn extract_zip_to_remote(
         return OpOutcome::Cancelled;
     }
 
-    let (index, mut archive_file, file_len) =
-        match open_validated_archive(zip_cache, &zip_src.archive) {
+    let (mut archive_file, file_len, plan, target_name) =
+        match prepare_zip_extraction(zip_cache, zip_src) {
             Ok(v) => v,
             Err(err) => return OpOutcome::Error(err),
         };
-
-    let Some(plan) = index.collect_subtree(&zip_src.inner_path) else {
-        return OpOutcome::Error(format!(
-            "Entry not found in ZIP archive: {}",
-            zip_src.archive_relative_label()
-        ));
-    };
-
-    let target_name = match ops::validate_entry_name(&plan.root.name) {
-        Ok(name) => name.to_owned(),
-        Err(msg) => return OpOutcome::Error(msg),
-    };
 
     if let Err(err) = remote_ops::ensure_remote_dir_exists(backend, dst_dir) {
         return OpOutcome::Error(err);
@@ -1028,9 +1180,11 @@ pub(crate) fn extract_zip_to_remote(
                 dst_dir,
                 &target_name,
                 plan.root.is_dir,
+                control,
             ) {
                 Ok(sibling) => (sibling, false),
-                Err(err) => return OpOutcome::Error(err),
+                Err(RemoteFsError::Cancelled) => return OpOutcome::Cancelled,
+                Err(RemoteFsError::Message(err)) => return OpOutcome::Error(err),
             }
         }
         (Some(_), Some(ConflictResolution::Overwrite)) => (target, true),
@@ -1044,237 +1198,38 @@ pub(crate) fn extract_zip_to_remote(
     };
     on_progress(&progress);
 
-    let result = if overwritten {
-        let stage = remote_ops::make_remote_stage_path(dst_dir, &target_name);
-        let stage_res = extract_subtree_to_remote_path(
-            backend,
-            &mut archive_file,
-            file_len,
-            &plan,
-            &stage,
-            control,
-            &mut progress,
-            on_progress,
-        );
-        match stage_res {
-            Ok(()) if control.is_cancelled() => {
-                remote_ops::remove_remote_tree_best_effort(backend, &stage);
-                Err(ExtractFailure::Cancelled)
-            }
-            Ok(()) => remote_ops::swap_remote_stage_into_target(
-                backend,
-                &stage,
-                &final_dst,
-                plan.root.is_dir,
-            )
-            .inspect_err(|_| remote_ops::remove_remote_tree_best_effort(backend, &stage))
-            .map_err(ExtractFailure::Message),
-            Err(err) => {
-                remote_ops::remove_remote_tree_best_effort(backend, &stage);
-                Err(err)
-            }
-        }
-    } else {
-        extract_subtree_to_remote_path(
-            backend,
-            &mut archive_file,
-            file_len,
-            &plan,
-            &final_dst,
-            control,
-            &mut progress,
-            on_progress,
-        )
-        .inspect_err(|_| remote_ops::remove_remote_tree_best_effort(backend, &final_dst))
-    };
+    let mut sink = RemoteExtractSink { backend };
+    let mut ctx = ExtractContext::new(
+        &mut archive_file,
+        file_len,
+        control,
+        &mut progress,
+        on_progress,
+    );
 
-    match result {
-        Ok(()) => OpOutcome::Transferred {
-            kind: TransferKind::Copy,
-            src: Location::Zip(zip_src.clone()),
-            dst: Location::Ssh(final_dst),
-            overwritten,
+    let result = remote_ops::run_remote_staged_or_fresh(
+        backend,
+        dst_dir,
+        &final_dst,
+        &target_name,
+        overwritten,
+        plan.root.is_dir,
+        control,
+        |target_dst, created_root| {
+            ctx.created_root = false;
+            let res = extract_subtree(&mut sink, &plan, target_dst, &mut ctx);
+            *created_root = ctx.created_root;
+            res
         },
-        Err(ExtractFailure::Cancelled) => OpOutcome::Cancelled,
-        Err(ExtractFailure::DestinationAlreadyExists(msg) | ExtractFailure::Message(msg)) => {
-            OpOutcome::Error(format!("Could not copy \"{target_name}\": {msg}"))
-        }
-    }
-}
+    );
 
-#[allow(clippy::too_many_arguments)]
-fn extract_subtree_to_remote_path(
-    backend: &dyn RemoteFsBackend,
-    archive_file: &mut File,
-    file_len: u64,
-    plan: &ZipSubtreePlan,
-    dst_root: &RemotePath,
-    control: &TransferControl,
-    progress: &mut TransferProgress,
-    on_progress: &mut dyn FnMut(&TransferProgress),
-) -> Result<(), ExtractFailure> {
-    if control.is_cancelled() {
-        return Err(ExtractFailure::Cancelled);
-    }
-
-    if !plan.root.is_dir {
-        if plan.root.is_symlink {
-            return extract_remote_symlink(
-                backend,
-                archive_file,
-                file_len,
-                &plan.root,
-                "",
-                dst_root,
-                control,
-                progress,
-                on_progress,
-            );
-        }
-        return extract_remote_file(
-            backend,
-            archive_file,
-            file_len,
-            &plan.root,
-            dst_root,
-            control,
-            progress,
-            on_progress,
-        );
-    }
-
-    backend
-        .mkdir(dst_root, Some(safe_dir_mode(plan.root.unix_mode) | 0o700))
-        .map_err(ExtractFailure::Message)?;
-    let mut dir_fixups: Vec<(RemotePath, Option<u32>, Option<SystemTime>)> =
-        vec![(dst_root.clone(), plan.root.unix_mode, plan.root.modified)];
-
-    for entry in &plan.descendants {
-        if control.is_cancelled() {
-            return Err(ExtractFailure::Cancelled);
-        }
-        let mut entry_dst = dst_root.clone();
-        for seg in entry.rel_path.split('/') {
-            entry_dst = entry_dst.join(seg);
-        }
-
-        if entry.node.is_dir {
-            backend
-                .mkdir(
-                    &entry_dst,
-                    Some(safe_dir_mode(entry.node.unix_mode) | 0o700),
-                )
-                .map_err(ExtractFailure::Message)?;
-            dir_fixups.push((entry_dst, entry.node.unix_mode, entry.node.modified));
-        } else if entry.node.is_symlink {
-            extract_remote_symlink(
-                backend,
-                archive_file,
-                file_len,
-                &entry.node,
-                &entry.rel_path,
-                &entry_dst,
-                control,
-                progress,
-                on_progress,
-            )?;
-        } else {
-            extract_remote_file(
-                backend,
-                archive_file,
-                file_len,
-                &entry.node,
-                &entry_dst,
-                control,
-                progress,
-                on_progress,
-            )?;
-        }
-    }
-
-    for (dir_path, unix_mode, modified) in dir_fixups.into_iter().rev() {
-        let dir_meta = SftpAttrs {
-            size: None,
-            permissions: Some(safe_dir_mode(unix_mode)),
-            mtime: system_time_to_unix_u32(modified),
-        };
-        backend
-            .setstat_best_effort(&dir_path, dir_meta)
-            .map_err(ExtractFailure::Message)?;
-    }
-
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_remote_file(
-    backend: &dyn RemoteFsBackend,
-    archive_file: &mut File,
-    file_len: u64,
-    node: &ZipVirtualNode,
-    dst: &RemotePath,
-    control: &TransferControl,
-    progress: &mut TransferProgress,
-    on_progress: &mut dyn FnMut(&TransferProgress),
-) -> Result<(), ExtractFailure> {
-    if control.is_cancelled() {
-        return Err(ExtractFailure::Cancelled);
-    }
-    progress.current_entry_name = Some(node.name.clone());
-
-    let mut reader = CrcCheckedZipReader::open(archive_file, file_len, node)?;
-    let attrs = SftpAttrs {
-        size: None,
-        permissions: Some(safe_file_mode(node.unix_mode)),
-        mtime: system_time_to_unix_u32(node.modified),
-    };
-    let mut chunk_cb = |delta: u64| {
-        progress.bytes_done = progress.bytes_done.saturating_add(delta);
-        on_progress(progress);
-    };
-    backend.upload_reader(
-        &mut reader,
-        dst,
-        attrs,
-        true,
-        &|| control.is_cancelled(),
-        &mut chunk_cb,
-    )?;
-    progress.files_done = progress.files_done.saturating_add(1);
-    on_progress(progress);
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_remote_symlink(
-    backend: &dyn RemoteFsBackend,
-    archive_file: &mut File,
-    file_len: u64,
-    node: &ZipVirtualNode,
-    rel_entry_path: &str,
-    dst: &RemotePath,
-    control: &TransferControl,
-    progress: &mut TransferProgress,
-    on_progress: &mut dyn FnMut(&TransferProgress),
-) -> Result<(), ExtractFailure> {
-    if control.is_cancelled() {
-        return Err(ExtractFailure::Cancelled);
-    }
-    progress.current_entry_name = Some(node.name.clone());
-    let target = read_symlink_target(archive_file, file_len, node, &|| control.is_cancelled())?;
-    if !is_safe_relative_symlink(rel_entry_path, &target) {
-        return Err(ExtractFailure::Message(format!(
-            "Unsafe ZIP symbolic link \"{}\" -> \"{target}\" escapes extraction folder",
-            node.name
-        )));
-    }
-    backend
-        .symlink(&target, dst)
-        .map_err(ExtractFailure::Message)?;
-    progress.bytes_done = progress.bytes_done.saturating_add(node.uncompressed_size);
-    progress.files_done = progress.files_done.saturating_add(1);
-    on_progress(progress);
-    Ok(())
+    map_extract_outcome(
+        result,
+        zip_src,
+        Location::Ssh(final_dst),
+        &target_name,
+        overwritten,
+    )
 }
 
 #[cfg(test)]
@@ -1852,5 +1807,40 @@ mod tests {
             }
         );
         assert_eq!(fs::read(&existing_file).expect("overwritten"), big_payload);
+    }
+
+    #[test]
+    fn failed_pre_creation_extract_preserves_existing_destination() {
+        let dir = TestDir::new("zip-extract-preserve-existing");
+        let archive = dir.join("encrypted.zip");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&out_dir).expect("mkdir out");
+
+        // Pre-existing destination file that must never be deleted on a failed non-overwrite attempt.
+        let existing = out_dir.join("secret.txt");
+        fs::write(&existing, b"original-precious-data").expect("write existing");
+
+        let mut encrypted = ZipBuilderEntry::stored("secret.txt", b"encrypted-bytes");
+        encrypted.flags = 0x0001; // encrypted flag causes immediate failure before destination creation
+        write_real_zip(&archive, &[encrypted]);
+
+        let cache = Mutex::new(ZipIndexCache::default());
+        let control = TransferControl::new();
+        let outcome = extract_zip_to_local(
+            &cache,
+            &ZipPath::new(&archive, "secret.txt"),
+            &out_dir,
+            Some(ConflictResolution::Overwrite),
+            &control,
+            &mut |_| {},
+        );
+        assert!(
+            matches!(outcome, OpOutcome::Error(ref msg) if msg.contains("Encrypted")),
+            "expected encrypted failure, got {outcome:?}"
+        );
+        assert_eq!(
+            fs::read(&existing).expect("existing destination must remain intact"),
+            b"original-precious-data"
+        );
     }
 }

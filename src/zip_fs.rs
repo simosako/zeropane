@@ -8,13 +8,13 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use crate::fs::{DirEntry, DirListing, EntryKind, SortSpec, format_modified, sort_entries};
 use crate::location::{Location, ZipPath};
 use crate::zip_index::{
-    self, ZipIndexEntry, ZipIndexSummary, ZipReadError, read_zip_central_directory_ordered,
+    ZipIndexEntry, ZipIndexSummary, ZipReadError, read_zip_central_directory_ordered,
 };
 
 /// Maximum Central Directory bytes inspected for virtual `.zip` browsing (16 MiB).
@@ -22,6 +22,18 @@ pub(crate) const VIRTUAL_CD_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum Central Directory entries indexed for virtual `.zip` browsing.
 pub(crate) const VIRTUAL_MAX_ENTRIES: usize = 100_000;
+
+/// Maximum path nesting depth allowed for a single normalized `.zip` entry path.
+///
+/// Prevents quadratic `O(depth^2)` memory amplification from a single crafted 64 KiB path full of
+/// nested single-character directories.
+const MAX_ZIP_PATH_DEPTH: usize = 256;
+
+/// Maximum normalized UTF-8 byte length allowed for a single `.zip` entry path.
+const MAX_ZIP_PATH_BYTES: usize = 4_096;
+
+/// Maximum total virtual directory buckets synthesized inside a single [`ZipArchiveIndex`].
+const MAX_SYNTHESIZED_DIRS: usize = 100_000;
 
 /// Maximum number of active `.zip` archive indexes retained in memory simultaneously (one per pane).
 const MAX_CACHED_ARCHIVES: usize = 2;
@@ -78,11 +90,24 @@ pub(crate) fn normalize_zip_entry_path(raw: &str) -> Option<String> {
     }
 
     let mut segments: Vec<&str> = Vec::new();
+    let mut byte_len = 0usize;
     for segment in raw.split(['/', '\\']) {
         match segment {
             "" | "." => {}
             ".." => return None,
-            other => segments.push(other),
+            other => {
+                if segments.len() >= MAX_ZIP_PATH_DEPTH {
+                    return None;
+                }
+                if !segments.is_empty() {
+                    byte_len = byte_len.saturating_add(1);
+                }
+                byte_len = byte_len.saturating_add(other.len());
+                if byte_len > MAX_ZIP_PATH_BYTES {
+                    return None;
+                }
+                segments.push(other);
+            }
         }
     }
 
@@ -117,10 +142,8 @@ pub(crate) struct ZipArchiveIndex {
     pub fingerprint: ZipArchiveFingerprint,
     /// Normalized directory `inner_path` (`""` for root) -> child nodes sorted by `name`.
     dirs: HashMap<String, Vec<ZipVirtualNode>>,
-    #[allow(dead_code)]
-    pub total_entries: u64,
     pub truncated: bool,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub has_encrypted: bool,
 }
 
@@ -133,9 +156,12 @@ impl ZipArchiveIndex {
     ) -> Self {
         let mut dir_maps: HashMap<String, HashMap<String, ZipVirtualNode>> = HashMap::new();
         dir_maps.insert(String::new(), HashMap::new());
+        let mut truncated = summary.truncated;
 
         for entry in summary.entries {
-            insert_entry(&mut dir_maps, entry);
+            if !insert_entry(&mut dir_maps, entry) {
+                truncated = true;
+            }
         }
 
         let mut dirs = HashMap::with_capacity(dir_maps.len());
@@ -148,8 +174,8 @@ impl ZipArchiveIndex {
         Self {
             fingerprint,
             dirs,
-            total_entries: summary.total_entries,
-            truncated: summary.truncated,
+            truncated,
+            #[cfg(test)]
             has_encrypted: summary.has_encrypted,
         }
     }
@@ -200,52 +226,43 @@ impl ZipArchiveIndex {
 
         let mut descendants = Vec::new();
         let mut total_uncompressed_bytes = 0u64;
-        self.collect_subtree_dir(
-            &root.inner_path,
-            "",
-            &mut descendants,
-            &mut total_uncompressed_bytes,
-        );
+        // Iterative pre-order DFS to avoid call-stack overflow on deeply nested archives.
+        let mut stack: Vec<(&str, String, usize)> = vec![(&root.inner_path, String::new(), 0)];
+        while let Some(frame) = stack.last_mut() {
+            let Some(children) = self.dirs.get(frame.0) else {
+                stack.pop();
+                continue;
+            };
+            let Some(child) = children.get(frame.2) else {
+                stack.pop();
+                continue;
+            };
+            frame.2 += 1;
+
+            let rel_path = if frame.1.is_empty() {
+                child.name.clone()
+            } else {
+                format!("{}/{}", frame.1, child.name)
+            };
+            if !child.is_dir {
+                total_uncompressed_bytes =
+                    total_uncompressed_bytes.saturating_add(child.uncompressed_size);
+            }
+            let is_dir = child.is_dir;
+            let child_inner_path = child.inner_path.as_str();
+            descendants.push(ZipSubtreeEntry {
+                rel_path: rel_path.clone(),
+                node: child.clone(),
+            });
+            if is_dir {
+                stack.push((child_inner_path, rel_path, 0));
+            }
+        }
         Some(ZipSubtreePlan {
             root,
             descendants,
             total_uncompressed_bytes,
         })
-    }
-
-    fn collect_subtree_dir(
-        &self,
-        dir_inner_path: &str,
-        rel_prefix: &str,
-        out: &mut Vec<ZipSubtreeEntry>,
-        total_uncompressed_bytes: &mut u64,
-    ) {
-        let Some(children) = self.dirs.get(dir_inner_path) else {
-            return;
-        };
-        for child in children {
-            let rel_path = if rel_prefix.is_empty() {
-                child.name.clone()
-            } else {
-                format!("{rel_prefix}/{}", child.name)
-            };
-            if !child.is_dir {
-                *total_uncompressed_bytes =
-                    total_uncompressed_bytes.saturating_add(child.uncompressed_size);
-            }
-            out.push(ZipSubtreeEntry {
-                rel_path: rel_path.clone(),
-                node: child.clone(),
-            });
-            if child.is_dir {
-                self.collect_subtree_dir(
-                    &child.inner_path,
-                    &rel_path,
-                    out,
-                    total_uncompressed_bytes,
-                );
-            }
-        }
     }
 
     /// Generates a sorted [`DirListing`] for `zip_path` (`inner_path == ""` for archive root).
@@ -300,17 +317,19 @@ impl ZipArchiveIndex {
     }
 }
 
+/// Inserts `entry` into `dir_maps`. Returns `false` if the synthesized directory cap was hit and
+/// the entry had to be truncated.
 fn insert_entry(
     dir_maps: &mut HashMap<String, HashMap<String, ZipVirtualNode>>,
     entry: ZipIndexEntry,
-) {
+) -> bool {
     let Some(norm_path) = normalize_zip_entry_path(&entry.path) else {
-        return;
+        return true;
     };
 
     let segments: Vec<&str> = norm_path.split('/').collect();
     if segments.is_empty() {
-        return;
+        return true;
     }
 
     // Synthesize any missing intermediate virtual directories along the ancestor chain.
@@ -321,7 +340,12 @@ fn insert_entry(
         } else {
             format!("{parent_path}/{seg}")
         };
-        dir_maps.entry(child_path.clone()).or_default();
+        if !dir_maps.contains_key(&child_path) {
+            if dir_maps.len() >= MAX_SYNTHESIZED_DIRS {
+                return false;
+            }
+            dir_maps.insert(child_path.clone(), HashMap::new());
+        }
         let parent_children = dir_maps.entry(parent_path.clone()).or_default();
         match parent_children.get_mut(seg) {
             Some(existing) if existing.is_dir => {}
@@ -361,7 +385,12 @@ fn insert_entry(
 
     let leaf_name = segments[segments.len() - 1];
     if entry.is_dir {
-        dir_maps.entry(norm_path.clone()).or_default();
+        if !dir_maps.contains_key(&norm_path) {
+            if dir_maps.len() >= MAX_SYNTHESIZED_DIRS {
+                return false;
+            }
+            dir_maps.insert(norm_path.clone(), HashMap::new());
+        }
         let parent_children = dir_maps.entry(parent_path).or_default();
         parent_children.insert(
             leaf_name.to_owned(),
@@ -388,7 +417,7 @@ fn insert_entry(
                 .and_then(|children| children.get(leaf_name))
                 .is_some_and(|node| node.is_dir);
         if already_dir {
-            return;
+            return true;
         }
         let parent_children = dir_maps.entry(parent_path).or_default();
         // Last Central Directory entry wins for duplicate files (matching `unzip`/`ditto`).
@@ -410,6 +439,7 @@ fn insert_entry(
             },
         );
     }
+    true
 }
 
 /// Bounded 2-slot cache of parsed [`ZipArchiveIndex`] values keyed by archive path, length, and
@@ -493,6 +523,54 @@ pub(crate) enum ZipQuietRefresh {
     Reloaded(Result<DirListing, String>),
 }
 
+enum ResolvedArchiveIndex {
+    CacheHit(Arc<ZipArchiveIndex>),
+    Parsed(Arc<ZipArchiveIndex>),
+}
+
+fn resolve_cached_archive_index(
+    cache: &Mutex<ZipIndexCache>,
+    archive: &Path,
+    max_entries: usize,
+    max_cd_bytes: usize,
+) -> Result<ResolvedArchiveIndex, String> {
+    let fingerprint = match stat_archive_fingerprint(archive) {
+        Ok(fp) => fp,
+        Err(err) => {
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_archive(archive);
+            return Err(err);
+        }
+    };
+
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_if_fresh(&fingerprint)
+    {
+        return Ok(ResolvedArchiveIndex::CacheHit(cached));
+    }
+
+    let parsed = match parse_archive_index_with_limits(archive, max_entries, max_cd_bytes) {
+        Ok(index) => Arc::new(index),
+        Err(err) => {
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_archive(archive);
+            return Err(err);
+        }
+    };
+
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(Arc::clone(&parsed));
+    Ok(ResolvedArchiveIndex::Parsed(parsed))
+}
+
 /// Loads (or reuses a fresh cached) [`ZipArchiveIndex`] for `archive` off the UI thread.
 pub(crate) fn load_or_get_archive_index(
     cache: &Mutex<ZipIndexCache>,
@@ -507,28 +585,9 @@ pub(crate) fn load_or_get_archive_index_with_limits(
     max_entries: usize,
     max_cd_bytes: usize,
 ) -> Result<Arc<ZipArchiveIndex>, String> {
-    let fingerprint = match stat_archive_fingerprint(archive) {
-        Ok(fp) => fp,
-        Err(err) => {
-            if let Ok(mut guard) = cache.lock() {
-                guard.invalidate_archive(archive);
-            }
-            return Err(err);
-        }
-    };
-
-    if let Ok(mut guard) = cache.lock()
-        && let Some(cached) = guard.get_if_fresh(&fingerprint)
-    {
-        return Ok(cached);
+    match resolve_cached_archive_index(cache, archive, max_entries, max_cd_bytes)? {
+        ResolvedArchiveIndex::CacheHit(index) | ResolvedArchiveIndex::Parsed(index) => Ok(index),
     }
-
-    let parsed = parse_archive_index_with_limits(archive, fingerprint, max_entries, max_cd_bytes)?;
-    let arc = Arc::new(parsed);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(Arc::clone(&arc));
-    }
-    Ok(arc)
 }
 
 /// Lists `zip_path` off the UI thread using `cache`, parsing the Central Directory only on cache
@@ -551,50 +610,38 @@ pub(crate) fn revalidate_zip_directory_quiet(
     zip_path: &ZipPath,
     now: SystemTime,
 ) -> ZipQuietRefresh {
-    let fingerprint = match stat_archive_fingerprint(&zip_path.archive) {
-        Ok(fp) => fp,
-        Err(err) => {
-            if let Ok(mut guard) = cache.lock() {
-                guard.invalidate_archive(&zip_path.archive);
-            }
-            return ZipQuietRefresh::Reloaded(Err(err));
-        }
-    };
-
-    if let Ok(mut guard) = cache.lock()
-        && guard.get_if_fresh(&fingerprint).is_some()
-    {
-        return ZipQuietRefresh::Unchanged;
-    }
-
-    let parsed = match parse_archive_index_with_limits(
+    match resolve_cached_archive_index(
+        cache,
         &zip_path.archive,
-        fingerprint,
         VIRTUAL_MAX_ENTRIES,
         VIRTUAL_CD_MAX_BYTES,
     ) {
-        Ok(index) => Arc::new(index),
-        Err(err) => {
-            if let Ok(mut guard) = cache.lock() {
-                guard.invalidate_archive(&zip_path.archive);
-            }
-            return ZipQuietRefresh::Reloaded(Err(err));
+        Ok(ResolvedArchiveIndex::CacheHit(_)) => ZipQuietRefresh::Unchanged,
+        Ok(ResolvedArchiveIndex::Parsed(parsed)) => {
+            ZipQuietRefresh::Reloaded(parsed.list_directory(zip_path, now))
         }
-    };
-
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(Arc::clone(&parsed));
+        Err(err) => ZipQuietRefresh::Reloaded(Err(err)),
     }
-    ZipQuietRefresh::Reloaded(parsed.list_directory(zip_path, now))
 }
 
 fn parse_archive_index_with_limits(
     archive: &Path,
-    fingerprint: ZipArchiveFingerprint,
     max_entries: usize,
     max_cd_bytes: usize,
 ) -> Result<ZipArchiveIndex, String> {
     let mut file = File::open(archive).map_err(|err| format_archive_io_error(archive, &err))?;
+    // Derive the cached fingerprint from the opened file descriptor to avoid stat/open TOCTOU.
+    let meta = file
+        .metadata()
+        .map_err(|err| format_archive_io_error(archive, &err))?;
+    if !meta.is_file() {
+        return Err(format!("Not a regular ZIP archive: {}", archive.display()));
+    }
+    let fingerprint = ZipArchiveFingerprint {
+        archive: archive.to_path_buf(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    };
     let summary = read_zip_central_directory_ordered(&mut file, max_entries, max_cd_bytes)
         .map_err(|err| format_zip_read_error(archive, err))?;
     Ok(ZipArchiveIndex::from_summary(fingerprint, summary))
@@ -615,12 +662,6 @@ fn format_zip_read_error(archive: &Path, err: ZipReadError) -> String {
         ZipReadError::Io(io_err) => format_archive_io_error(archive, &io_err),
         ZipReadError::Invalid(reason) => format!("Cannot browse {name}: {reason}"),
     }
-}
-
-/// Formats a human-readable compression method label from [`crate::zip_index`].
-#[must_use]
-pub(crate) fn compression_method_label(method: u16) -> String {
-    zip_index::compression_method_name(method)
 }
 
 #[cfg(test)]
@@ -981,5 +1022,26 @@ mod tests {
         );
         // 50 (README.md) + 12 (symlink current) + 200 (lib.rs) + 300 (main.rs) = 562
         assert_eq!(pkg_plan.total_uncompressed_bytes, 562);
+    }
+
+    #[test]
+    fn normalize_zip_entry_path_rejects_excessive_depth_and_byte_length() {
+        let max_ok_depth = vec!["a"; MAX_ZIP_PATH_DEPTH].join("/");
+        assert!(
+            normalize_zip_entry_path(&max_ok_depth).is_some(),
+            "path at exact MAX_ZIP_PATH_DEPTH should be accepted"
+        );
+
+        let too_deep = vec!["a"; MAX_ZIP_PATH_DEPTH + 1].join("/");
+        assert!(
+            normalize_zip_entry_path(&too_deep).is_none(),
+            "path exceeding MAX_ZIP_PATH_DEPTH must be rejected"
+        );
+
+        let too_long = "x".repeat(MAX_ZIP_PATH_BYTES + 1);
+        assert!(
+            normalize_zip_entry_path(&too_long).is_none(),
+            "path exceeding MAX_ZIP_PATH_BYTES must be rejected"
+        );
     }
 }
